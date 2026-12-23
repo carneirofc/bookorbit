@@ -17,7 +17,7 @@ const NO_LIMIT = 'none'
 
 /** The presets, plus a cap set some other way (through the API) so the select can still show it. */
 const lifetimeOptions = computed(() => {
-  const presets = API_KEY_EXPIRY_PRESETS.filter((days): days is number => days !== null)
+  const presets: number[] = API_KEY_EXPIRY_PRESETS.filter((days) => days !== null)
   const current = settings.value?.maxLifetimeDays
   const days = current && !presets.includes(current) ? [...presets, current].sort((a, b) => a - b) : presets
   return [

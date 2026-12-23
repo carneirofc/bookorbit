@@ -234,7 +234,7 @@ export function useDiscovery(path: string, { capped = !path.startsWith('books/')
     asking.value = false
   }
   function more() {
-    if (cursor.value) return load(cursor.value)
+    return cursor.value ? load(cursor.value) : undefined
   }
   /** Opening a shelf: what this session already showed, else the server's saved answers, never a site. */
   function resume() {
