@@ -25,7 +25,7 @@ local logger = require("logger")
 local lfs = require("libs/libkoreader-lfs")
 local util = require("util")
 local T = ffiutil.template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BookOrbitAnnotations = require("bookorbit_annotations")
 local BookOrbitBookmarks = require("bookorbit_bookmarks")
@@ -207,15 +207,10 @@ local function finish(ctx, err)
         elseif not err and ctx.had_errors then
             ctx.plugin:recordSyncError("sweep", "partial_failure")
         elseif not err and ctx.plugin.recordSyncSuccess then
-            local message = T(_("%1 books, %2 reading events, %3 highlights"),
-                ctx.counts.books_matched, ctx.counts.page_stats, ctx.counts.annotations)
-            if (ctx.counts.stats_ambiguous or 0) > 0 then
-                message = message .. ". " .. T(_("%1 books need to be opened and synced once to recover their reading history."),
-                    ctx.counts.stats_ambiguous)
-            end
             ctx.plugin:recordSyncSuccess(
                 "sweep",
-                message)
+                require("bookorbit_activity").detail("library", ctx.counts.books_matched, ctx.counts.page_stats,
+                    ctx.counts.annotations, ctx.counts.stats_ambiguous or 0))
         end
     end
 
@@ -278,7 +273,7 @@ local function finish(ctx, err)
             table.insert(notes, _("Some books failed and will retry on the next sync."))
         end
         if (ctx.counts.stats_ambiguous or 0) > 0 then
-            table.insert(notes, T(_("%1 books need to be opened and synced once to recover their reading history."),
+            table.insert(notes, T(_.ngettext("1 book needs to be opened and synced once to recover its reading history.", "%1 books need to be opened and synced once to recover their reading history.", ctx.counts.stats_ambiguous),
                 ctx.counts.stats_ambiguous))
         end
         report(ctx, {
@@ -690,7 +685,7 @@ local function stepMatchNext(ctx)
         -- stored, so these books stay on the fast path after the sweep records
         -- a changed library version.
         ctx.state:setMatched(match.hash, match.bookFileId, match.bookId,
-            cand and cand.file or nil, body.libraryVersion)
+            cand and cand.file or nil, body.libraryVersion, match.positionCompatible)
     end
     for _, md5 in ipairs(batch) do
         if not matched[md5] then
@@ -1063,7 +1058,8 @@ local function stepAnnotationsNext(ctx)
 
     local bookmarks_done = exchangeBookmarksForEntry(ctx, entry, apply_mode, pending)
     if aborted(ctx) then return end
-    if bookmarks_done and not result.had_errors and apply_mode == "sidecar" and entry.sidecar_marked == false
+    if bookmarks_done and not result.had_errors and not result.incompatible
+            and apply_mode == "sidecar" and entry.sidecar_marked == false
             and BookOrbitSidecar.markFile(entry.file) and pending then
         -- The marker is this sweep's own write; without this the next sweep would
         -- see a changed sidecar and exchange the book again for nothing.
@@ -1283,7 +1279,11 @@ local function stepDone(ctx)
             if ann_done and state_done and progress_done then
                 book.sidecarMtime = pending.mtime
                 book.annCount = pending.ann_count
-                BookOrbitAnnotations.advanceWatermark(book, pending.ann_max_datetime, device_now)
+                -- A copy the server cannot place highlights in sent none, so its
+                -- watermark stays behind them for a later compatible match.
+                if not book.positionIncompatible then
+                    BookOrbitAnnotations.advanceWatermark(book, pending.ann_max_datetime, device_now)
+                end
                 if state_done and pending.need_state then
                     if not pending.state_used_server then
                         book.statusSyncedModified = pending.status_modified or book.statusSyncedModified

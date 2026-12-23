@@ -1,4 +1,5 @@
-import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
+import { ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import {
   CoverMedia,
   MetadataCacheServedProvider,
@@ -13,9 +14,11 @@ import { filter, from, map, merge, Observable, switchMap } from 'rxjs';
 import { canonicalId } from '../../common/provider-cache/canonicalize';
 import { DEFAULT_CACHE_DIRECTIVE, type CacheDirective } from '../../common/provider-cache/provider-cache-spec';
 import type { RequestUser } from '../../common/types/request-user';
+import { resolveTextMediaKind } from '../../common/utils/book-media.utils';
 import { ProviderOperationExecutor } from '../metadata-cache/provider-operation-executor.service';
-import { filterAndRank } from './candidate-relevance';
+import { filterAndRank, matchesAudibleId } from './candidate-relevance';
 import { MetadataFetchRepository, StoredProviderIdsRow } from './metadata-fetch.repository';
+import { ProviderIdStore } from './provider-ids/provider-id.store';
 import { ProviderRun, type RunOperation } from './metadata-provider-run';
 import { canonicalizeSearchParams } from './metadata-search-canonical';
 import { ProviderThrottleTracker } from './provider-throttle.tracker';
@@ -76,6 +79,8 @@ export interface StoredProviderContext {
   seriesIndex: string | null;
   providerIds: Partial<Record<MetadataProviderKey, string>>;
   coverMedia: CoverMedia;
+  /** What the book is read as, audio aside; undefined when no file says. */
+  textMediaKind: 'ebook' | 'comic' | undefined;
 }
 
 @Injectable()
@@ -88,6 +93,8 @@ export class MetadataFetchService {
     private readonly throttleTracker: ProviderThrottleTracker,
     private readonly metadataFetchRepository: MetadataFetchRepository,
     private readonly executor: ProviderOperationExecutor,
+    private readonly libraryScope: LibraryScopeService,
+    @Optional() private readonly providerIdStore?: ProviderIdStore,
   ) {}
 
   search(params: MetadataSearchParams, keys?: MetadataProviderKey[], options?: MetadataSearchOptions): Observable<MetadataSearchEvent> {
@@ -142,8 +149,9 @@ export class MetadataFetchService {
       title: row.title,
       seriesName: row.seriesName,
       seriesIndex: row.seriesIndex,
-      providerIds: this.mapStoredProviderIds(row),
+      providerIds: { ...this.mapStoredProviderIds(row), ...(await this.providerIdStore?.read(bookId)) },
       coverMedia: row.coverMedia,
+      textMediaKind: resolveTextMediaKind(row.mediaFiles, row.primaryFileId),
     };
   }
 
@@ -153,11 +161,8 @@ export class MetadataFetchService {
       throw new NotFoundException(`Book ${bookId} not found`);
     }
 
-    if (!user.isSuperuser) {
-      const hasAccess = await this.metadataFetchRepository.hasLibraryAccess(user.id, row.libraryId);
-      if (!hasAccess) {
-        throw new ForbiddenException(`No access to book ${bookId}`);
-      }
+    if (!(await this.libraryScope.canSee(user, row.libraryId))) {
+      throw new ForbiddenException(`No access to book ${bookId}`);
     }
 
     return row;
@@ -258,7 +263,10 @@ export class MetadataFetchService {
     if (isIdentifiable(provider) && existingProviderId) {
       const lookup = await run.lookup(existingProviderId, params);
       if (lookup.value) {
-        const rankedLookup = filterAndRank([lookup.value], params, 1);
+        const rankedLookup =
+          params.preferStoredAudibleId && provider.key === MetadataProviderKey.AUDIBLE
+            ? [lookup.value].filter((candidate) => matchesAudibleId(candidate, existingProviderId))
+            : filterAndRank([lookup.value], params, 1);
         if (rankedLookup.length > 0) return withCacheInfo(rankedLookup, lookup);
       }
       if (lookup.stopped || params.existingProviderIdsOnly) return [];

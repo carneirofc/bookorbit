@@ -1,4 +1,6 @@
-import { deleteBooksWithHashInvalidation } from '../../db/book-file-hash-history';
+import type { PatternTokenMetadata } from '../../common/utils/pattern-tokens.utils';
+import { patternSeriesMemberships } from '../../db/book-pattern-series';
+import { bumpKoreaderHashRevisions, deleteBooksWithHashInvalidation } from '../../db/book-file-hash-history';
 import { Inject, Injectable } from '@nestjs/common';
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -42,6 +44,7 @@ export interface MoveBookFile {
 export interface MoveBookData {
   bookId: number;
   status: string;
+  readOnly?: boolean;
   libraryId: number;
   libraryFolderId: number;
   libraryFolderPath: string;
@@ -49,23 +52,14 @@ export interface MoveBookData {
   folderPath: string;
   primaryFileId: number | null;
   title: string | null;
-  metadata: {
-    title: string | null;
-    subtitle: string | null;
-    publisher: string | null;
-    language: string | null;
-    isbn10: string | null;
-    isbn13: string | null;
-    publishedYear: number | null;
-    seriesName: string | null;
-    seriesIndex: string | null;
-  };
+  metadata: PatternTokenMetadata & { title: string | null };
   authors: string[];
   narrators: string[];
   files: MoveBookFile[];
 }
 
 export interface MoveTargetLibrary {
+  readOnly?: boolean;
   libraryId: number;
   libraryName: string;
   organizationMode: string;
@@ -95,6 +89,8 @@ export interface ApplyBookMoveInput {
   fileUpdates: BookFileMoveUpdate[];
   /** When set, this book in the target library is replaced by the moved book. */
   mergeDuplicateBookId?: number | null;
+  /** Folds the replaced book into the moved one when readers have data on it; false leaves it to be deleted. */
+  absorbDuplicate?: (tx: Parameters<Parameters<Db['transaction']>[0]>[0], duplicateBookId: number) => Promise<boolean>;
 }
 
 @Injectable()
@@ -104,6 +100,7 @@ export class BookMoveRepository {
   async findTargetLibrary(targetLibraryId: number, targetFolderId: number): Promise<MoveTargetLibrary | null> {
     const [row] = await this.db
       .select({
+        readOnly: libraries.readOnly,
         libraryId: libraries.id,
         libraryName: libraries.name,
         organizationMode: libraries.organizationMode,
@@ -134,6 +131,7 @@ export class BookMoveRepository {
         .select({
           bookId: books.id,
           status: books.status,
+          readOnly: libraries.readOnly,
           libraryId: books.libraryId,
           libraryFolderId: books.libraryFolderId,
           libraryFolderPath: libraryFolders.path,
@@ -147,6 +145,8 @@ export class BookMoveRepository {
           isbn10: bookMetadata.isbn10,
           isbn13: bookMetadata.isbn13,
           publishedYear: bookMetadata.publishedYear,
+          originalPublishedYear: bookMetadata.originalPublishedYear,
+          seriesMemberships: patternSeriesMemberships,
           seriesName: bookMetadata.seriesName,
           seriesIndex: bookMetadata.seriesIndex,
         })
@@ -228,6 +228,7 @@ export class BookMoveRepository {
         rows.push({
           bookId: row.bookId,
           status: row.status,
+          readOnly: row.readOnly,
           libraryId: row.libraryId,
           libraryFolderId: row.libraryFolderId,
           libraryFolderPath: row.libraryFolderPath,
@@ -243,6 +244,8 @@ export class BookMoveRepository {
             isbn10: row.isbn10,
             isbn13: row.isbn13,
             publishedYear: row.publishedYear,
+            originalPublishedYear: row.originalPublishedYear,
+            seriesMemberships: row.seriesMemberships,
             seriesName: row.seriesName,
             seriesIndex: row.seriesIndex,
           },
@@ -374,7 +377,8 @@ export class BookMoveRepository {
           .limit(1);
 
         if (duplicate && duplicate.libraryId === input.targetLibraryId) {
-          await deleteBooksWithHashInvalidation(tx, eq(books.id, duplicate.id));
+          const absorbed = input.absorbDuplicate ? await input.absorbDuplicate(tx, duplicate.id) : false;
+          if (!absorbed) await deleteBooksWithHashInvalidation(tx, eq(books.id, duplicate.id));
           mergedBookId = duplicate.id;
         }
       }
@@ -409,6 +413,7 @@ export class BookMoveRepository {
       }
 
       await reselectPrimaryFile(tx, input.bookId, input.targetLibraryId);
+      await bumpKoreaderHashRevisions(tx, [current.libraryId, input.targetLibraryId]);
 
       return { moved: true, mergedBookId };
     });
@@ -488,23 +493,6 @@ export class BookMoveRepository {
       id: row.id,
       libraryIds: [...new Set([row.targetLibraryId, ...(row.sourceLibraryIds ?? [])])],
     }));
-  }
-
-  async findLibraryFolders(libraryIds: number[]): Promise<{ libraryId: number; path: string }[]> {
-    if (libraryIds.length === 0) return [];
-    return this.db
-      .select({ libraryId: libraryFolders.libraryId, path: libraryFolders.path })
-      .from(libraryFolders)
-      .where(inArray(libraryFolders.libraryId, libraryIds));
-  }
-
-  async findWatchedLibraryIds(libraryIds: number[]): Promise<number[]> {
-    if (libraryIds.length === 0) return [];
-    const rows = await this.db
-      .select({ id: libraries.id })
-      .from(libraries)
-      .where(and(inArray(libraries.id, libraryIds), eq(libraries.watch, true)));
-    return rows.map((row) => row.id);
   }
 }
 

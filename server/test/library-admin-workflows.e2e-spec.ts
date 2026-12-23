@@ -1,11 +1,12 @@
 import { randomUUID } from 'crypto';
-import { access, mkdir, readFile, stat, utimes, writeFile } from 'fs/promises';
-import { basename, join } from 'path';
+import { access, mkdir, readdir, readFile, rename, stat, symlink, utimes, writeFile } from 'fs/promises';
+import { basename, dirname, join } from 'path';
 
 import { and, eq, sql } from 'drizzle-orm';
 import { Permission } from '@bookorbit/types';
 import type { AddedAtRecomputeJob, RegexMetadataConfig } from '@bookorbit/types';
 
+import { LibraryOperationGate } from '../src/common/services/library-operation-gate.service';
 import * as schema from '../src/db/schema';
 import { waitForCondition, waitForScanCompletion } from './e2e/app-harness';
 import {
@@ -701,6 +702,57 @@ describe('Library admin workflows (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () =
       expect(read.json().markAsFinishedPercentComplete).toBe(98.05);
     });
 
+    it('refuses folders that overlap another library folder, and keeps saving a library whose folders overlapped before', async () => {
+      const { body: books } = await createLibraryViaApi(ctx, manager.accessToken);
+      const booksFolder = books.folders[0]!.path;
+      const nested = join(booksFolder, 'comics');
+      const sibling = `${booksFolder}-extra`;
+      await mkdir(nested, { recursive: true });
+      await mkdir(sibling, { recursive: true });
+      const create = (folders: string[]) =>
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/libraries',
+          headers: authHeader(manager.accessToken),
+          payload: { name: `Overlap ${randomUUID()}`, icon: 'library', folders },
+        });
+
+      for (const folders of [[nested], [booksFolder], [dirname(booksFolder)]]) {
+        const refused = await create(folders);
+        expect(refused.statusCode, refused.body).toBe(409);
+        expect(refused.json()).toMatchObject({
+          errorCode: 'LIBRARY_FOLDER_OVERLAP',
+          errorMeta: { path: folders[0], overlapPath: expect.any(String) },
+        });
+      }
+      const nestedInRequest = await create([sibling, join(sibling, 'inside')]);
+      expect(nestedInRequest.statusCode, nestedInRequest.body).toBe(409);
+
+      // A folder that only shares a name prefix is a different folder.
+      const accepted = await create([sibling]);
+      expect(accepted.statusCode, accepted.body).toBe(201);
+
+      await grantLibraryAccess(ctx, manager.userId, books.id, 'owner');
+      const addNested = await ctx.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/libraries/${books.id}`,
+        headers: authHeader(manager.accessToken),
+        payload: { folders: [booksFolder, nested] },
+      });
+      expect(addNested.statusCode, addNested.body).toBe(409);
+      expect(await ctx.db.select().from(schema.libraryFolders).where(eq(schema.libraryFolders.libraryId, books.id))).toHaveLength(1);
+
+      // A library saved before the rule, with a second folder inside its first.
+      await ctx.db.insert(schema.libraryFolders).values({ libraryId: books.id, path: nested });
+      const resave = await ctx.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/libraries/${books.id}`,
+        headers: authHeader(manager.accessToken),
+        payload: { name: `Renamed ${randomUUID()}`, folders: [booksFolder, nested] },
+      });
+      expect(resave.statusCode, resave.body).toBe(200);
+    });
+
     it('creates a library with the requested settings, requires explicit access rows, and reflects grant/update/revoke changes', async () => {
       const { body: createdLibrary } = await createLibraryViaApi(ctx, manager.accessToken, {
         name: `library-contract-${randomUUID()}`,
@@ -841,6 +893,87 @@ describe('Library admin workflows (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () =
       });
       expectError(revokedLibraryResponse, 403, 'No library access');
     });
+  });
+
+  it('protects a writable source directory when its library becomes read-only', async () => {
+    const folderPath = join(ctx.fixture.rootPath, 'network-library');
+    const { body: library } = await createLibraryViaApi(ctx, ctx.adminToken, { folders: [folderPath] });
+    await waitForNoRunningScans(ctx, library.id);
+    const headers = authHeader(ctx.adminToken);
+    const path = await createEpubFixture(folderPath, 'original.epub', { title: 'Read Only' });
+    const bytes = await readFile(path);
+    const libraryUrl = `/api/v1/libraries/${library.id}`;
+    await waitForCondition(async () => {
+      const changed = await ctx.app.inject({
+        method: 'PATCH',
+        url: libraryUrl,
+        headers,
+        payload: {
+          readOnly: true,
+          fileWriteEnabled: true,
+          fileRenameEnabled: true,
+        },
+      });
+      expect(changed.statusCode, changed.body).toBe(200);
+      expect(changed.json()).toMatchObject({ readOnly: true });
+    }, 15_000);
+    await startLibraryScanAs(ctx, ctx.adminToken, library.id);
+    const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, path);
+
+    const editedTitle = 'Database-only edit';
+    const edited = await ctx.app.inject({ method: 'PATCH', url: `/api/v1/books/${bookId}/metadata`, headers, payload: { title: editedTitle } });
+    expect(edited.statusCode, edited.body).toBe(200);
+    const metadata = await ctx.db.query.bookMetadata.findFirst({ where: eq(schema.bookMetadata.bookId, bookId) });
+    expect(metadata?.title).toBe(editedTitle);
+
+    const fileUrl = `/api/v1/books/files/${bookFileId}`;
+    for (const response of [
+      await ctx.app.inject({ method: 'POST', url: `/api/v1/books/${bookId}/write-and-rename`, headers }),
+      await ctx.app.inject({ method: 'PATCH', url: fileUrl, headers, payload: { filename: 'renamed.epub' } }),
+      await ctx.app.inject({ method: 'DELETE', url: fileUrl, headers }),
+      await ctx.app.inject({ method: 'POST', url: '/api/v1/path', headers, payload: { parentPath: folderPath, name: 'new-folder' } }),
+      await uploadLibraryFileWithRawQuery(ctx, {
+        token: ctx.adminToken,
+        libraryId: library.id,
+        file: { fileName: 'new.epub', content: bytes },
+      }),
+    ]) {
+      expect(response.statusCode, response.body).toBe(403);
+      expect(response.json()).toMatchObject({ errorCode: 'LIBRARY_READ_ONLY' });
+    }
+    const deleted = await ctx.app.inject({ method: 'DELETE', url: '/api/v1/books', headers, payload: { bookIds: [bookId] } });
+    expect(deleted.statusCode, deleted.body).toBe(204);
+    expect(await ctx.db.select({ id: schema.books.id }).from(schema.books).where(eq(schema.books.id, bookId))).toEqual([]);
+    expect(await readFile(path)).toEqual(bytes);
+    expect(await readdir(folderPath)).toEqual(['original.epub']);
+    await startLibraryScanAs(ctx, ctx.adminToken, library.id);
+    expect((await locateBookByAbsolutePath(ctx, path)).bookId).not.toBe(bookId);
+  });
+
+  it('refuses writes through an indexed writable book whose parent now points into a protected library', async () => {
+    const writable = await createLibraryWithFolder(ctx);
+    const archive = await createLibraryWithFolder(ctx);
+    await ctx.db.update(schema.libraries).set({ readOnly: true }).where(eq(schema.libraries.id, archive.libraryId));
+    const indexed = await createEpubFixture(writable.folderPath, 'nested/book.epub', { title: 'Writable' });
+    const protectedFile = await createEpubFixture(archive.folderPath, 'book.epub', { title: 'Archive' });
+    const bytes = await readFile(protectedFile);
+    await startLibraryScanAs(ctx, ctx.adminToken, writable.libraryId);
+    const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, indexed);
+    await rename(dirname(indexed), join(writable.folderPath, 'original'));
+    await symlink(archive.folderPath, dirname(indexed), 'dir');
+    const headers = authHeader(ctx.adminToken);
+    const fileUrl = `/api/v1/books/files/${bookFileId}`;
+    const sync = await ctx.app.inject({ method: 'POST', url: `/api/v1/books/${bookId}/write-and-rename`, headers });
+    expect(sync.json()).toMatchObject({ write: { status: 'failed' } });
+    for (const response of [
+      await ctx.app.inject({ method: 'PATCH', url: fileUrl, headers, payload: { filename: 'renamed.epub' } }),
+      await ctx.app.inject({ method: 'DELETE', url: fileUrl, headers }),
+      await ctx.app.inject({ method: 'DELETE', url: '/api/v1/books', headers, payload: { bookIds: [bookId] } }),
+    ])
+      expect(response.statusCode, response.body).toBe(403);
+    expect(await readFile(protectedFile)).toEqual(bytes);
+    expect(await readdir(archive.folderPath)).toEqual(['book.epub']);
+    expect((await locateBookByAbsolutePath(ctx, indexed)).bookId).toBe(bookId);
   });
 
   describe('upload, scan, and stats', () => {
@@ -1001,21 +1134,20 @@ describe('Library admin workflows (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () =
       });
       expect(statsResponse.statusCode).toBe(200);
 
-      const primaryFiles = await ctx.db
+      const presentBookFiles = await ctx.db
         .select({
           sizeBytes: schema.bookFiles.sizeBytes,
         })
         .from(schema.books)
-        .innerJoin(schema.bookFiles, eq(schema.bookFiles.id, schema.books.primaryFileId))
+        .innerJoin(schema.bookFiles, eq(schema.bookFiles.bookId, schema.books.id))
         .where(and(eq(schema.books.libraryId, createdLibrary.id), eq(schema.books.status, 'present')));
-      const expectedTotalSize = primaryFiles.reduce((sum, row) => sum + Number(row.sizeBytes ?? 0), 0);
+      const expectedTotalSize = presentBookFiles.reduce((sum, row) => sum + Number(row.sizeBytes ?? 0), 0);
 
       expect(statsResponse.json()).toEqual({
         totalBooks: 2,
         totalSizeBytes: expectedTotalSize,
-        formatCounts: {
-          epub: 2,
-        },
+        formatCounts: { epub: 2 },
+        heldFormatCounts: { epub: 2 },
       });
 
       const revokeScopedAccess = await ctx.app.inject({
@@ -1031,6 +1163,64 @@ describe('Library admin workflows (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () =
         headers: authHeader(scopedUser.accessToken),
       });
       expectError(revokedStatsResponse, 403, 'No library access');
+    });
+
+    it('counts each book once per held format, groups primary formats separately, and sizes every file', async () => {
+      const library = await createLibraryWithFolder(ctx, { mode: 'book_per_folder', name: `multi-file-stats-${randomUUID()}` });
+      await grantLibraryAccess(ctx, manager.userId, library.libraryId, 'owner');
+
+      const trackFolder = join(library.folderPath, 'Sam Whitfield - Harbour Lights');
+      await mkdir(trackFolder, { recursive: true });
+      const filePaths: string[] = [];
+      for (const track of ['01', '02', '03']) {
+        const trackPath = join(trackFolder, `${track}.mp3`);
+        await writeFile(trackPath, Buffer.concat([Buffer.from(`ID3 track ${track} ${randomUUID()}`), Buffer.alloc(Number(track) * 4096)]));
+        filePaths.push(trackPath);
+      }
+      filePaths.push(await createEpubFixture(library.folderPath, 'Sam Whitfield - The Long Tide/The Long Tide.epub', { title: 'The Long Tide' }));
+      filePaths.push(await createEpubFixture(library.folderPath, 'Sam Whitfield - The Long Tide/The Long Tide.kepub', { title: 'The Long Tide' }));
+      const supplement = join(trackFolder, 'notes.txt');
+      await writeFile(supplement, 'Track notes');
+      filePaths.push(supplement);
+      // Older than the scanner's stability window, so the scan does not wait for the files to settle.
+      const settled = new Date(Date.now() - 5 * 60_000);
+      for (const filePath of filePaths) await utimes(filePath, settled, settled);
+
+      await startLibraryScanAs(ctx, manager.accessToken, library.libraryId);
+      await waitForNoRunningScans(ctx, library.libraryId);
+      await waitForCondition(async () => {
+        const [row] = await ctx.db
+          .select({ books: sql<number>`count(distinct ${schema.books.id})::int`, files: sql<number>`count(${schema.bookFiles.id})::int` })
+          .from(schema.books)
+          .innerJoin(schema.bookFiles, eq(schema.bookFiles.bookId, schema.books.id))
+          .where(and(eq(schema.books.libraryId, library.libraryId), eq(schema.books.status, 'present')));
+        expect(row).toEqual({ books: 2, files: 6 });
+      }, 10_000);
+
+      const sizesOnDisk = await Promise.all(filePaths.map(async (filePath) => (await stat(filePath)).size));
+      const expected = {
+        totalBooks: 2,
+        totalSizeBytes: sizesOnDisk.reduce((sum, size) => sum + size, 0),
+        formatCounts: { mp3: 1, epub: 1 },
+        heldFormatCounts: { mp3: 1, epub: 1, kepub: 1 },
+      };
+
+      const statsResponse = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/v1/libraries/${library.libraryId}/stats`,
+        headers: authHeader(manager.accessToken),
+      });
+      expect(statsResponse.statusCode).toBe(200);
+      expect(statsResponse.json()).toEqual(expected);
+
+      const overviewResponse = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/v1/libraries/overview',
+        headers: authHeader(manager.accessToken),
+      });
+      expect(overviewResponse.statusCode).toBe(200);
+      const entry = (overviewResponse.json() as Array<{ libraryId: number }>).find((row) => row.libraryId === library.libraryId);
+      expect(entry).toMatchObject(expected);
     });
   });
 
@@ -1160,6 +1350,34 @@ describe('Library admin workflows (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () =
       await expect(access(join(ctx.fixture.booksPath, 'covers', String(uploadedBookId)))).rejects.toMatchObject({
         code: 'ENOENT',
       });
+    });
+
+    it('refuses to delete a library while a scan, move, rename or merge holds it, and deletes it once that finishes', async () => {
+      const busyLibrary = await createLibraryWithFolder(ctx, { name: `library-busy-${randomUUID()}` });
+      const releaseMove = ctx.app.get(LibraryOperationGate).tryAcquire(busyLibrary.libraryId, 'book_move');
+      expect(releaseMove).not.toBeNull();
+
+      const refused = await ctx.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/libraries/${busyLibrary.libraryId}`,
+        headers: authHeader(ctx.adminToken),
+      });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toMatchObject({ errorCode: 'LIBRARY_BUSY' });
+      const stillThere = await ctx.db
+        .select({ id: schema.libraries.id })
+        .from(schema.libraries)
+        .where(eq(schema.libraries.id, busyLibrary.libraryId));
+      expect(stillThere).toHaveLength(1);
+
+      releaseMove!();
+      const deleted = await ctx.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/libraries/${busyLibrary.libraryId}`,
+        headers: authHeader(ctx.adminToken),
+      });
+      expect(deleted.statusCode).toBe(204);
+      expect(ctx.app.get(LibraryOperationGate).isHeld(busyLibrary.libraryId)).toBe(false);
     });
   });
 });

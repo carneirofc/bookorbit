@@ -1,56 +1,102 @@
 import { flushPromises } from '@vue/test-utils'
-import type { UploadSessionResponse, UploadTarget } from '@bookorbit/types'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SessionUploadOptions } from '@/lib/upload-session'
+import { folderEntry, unreadableFile } from '@/lib/__tests__/helpers/epub-folder'
 
-interface SessionCall {
-  file: File
-  target: UploadTarget
-  onProgress?: (percent: number) => void
-  resolve: () => void
-  reject: (err: unknown) => void
-}
+const { getValidTokenMock } = vi.hoisted(() => ({ getValidTokenMock: vi.fn<() => Promise<string | null>>() }))
 
-const { calls, uploadViaSessionMock } = vi.hoisted(() => {
-  const calls: SessionCall[] = []
-  type Options = { file: File; target: UploadTarget; onProgress?: (percent: number) => void }
-  const uploadViaSessionMock = vi.fn<(options: Options) => Promise<UploadSessionResponse>>(
-    (options) =>
-      new Promise<UploadSessionResponse>((resolve, reject) => {
-        calls.push({ ...options, resolve: () => resolve({} as UploadSessionResponse), reject })
-      }),
-  )
-  return { calls, uploadViaSessionMock }
-})
+vi.mock('@/lib/api', () => ({
+  api: vi.fn<() => Promise<Response>>(),
+  getValidToken: getValidTokenMock,
+}))
 
-vi.mock('@/features/upload/uploadSession', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/features/upload/uploadSession')>()),
-  uploadViaSession: uploadViaSessionMock,
+const sessionMocks = vi.hoisted(() => ({
+  uploadWithSession: vi.fn<(options: SessionUploadOptions) => Promise<unknown>>(),
+  cancelUploadSession: vi.fn<(sessionId: string) => void>(),
+}))
+
+vi.mock('@/lib/upload-session', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/upload-session')>()),
+  needsUploadSession: (file: File) => file.name.startsWith('large'),
+  uploadWithSession: sessionMocks.uploadWithSession,
+  cancelUploadSession: sessionMocks.cancelUploadSession,
 }))
 
 const MB = 1024 * 1024
+
+class FakeXhr {
+  static sent: FakeXhr[] = []
+  method = ''
+  url = ''
+  headers: Record<string, string> = {}
+  body: FormData | null = null
+  status = 0
+  responseText = ''
+  upload: { onprogress: ((event: ProgressEvent) => void) | null } = { onprogress: null }
+  onloadend: (() => void) | null = null
+
+  open(method: string, url: string) {
+    this.method = method
+    this.url = url
+  }
+
+  setRequestHeader(name: string, value: string) {
+    this.headers[name] = value
+  }
+
+  send(body: FormData) {
+    this.body = body
+    FakeXhr.sent.push(this)
+  }
+
+  respond(status: number, body: string | object) {
+    this.status = status
+    this.responseText = typeof body === 'string' ? body : JSON.stringify(body)
+    this.onloadend?.()
+  }
+
+  /** What a browser reports for a dropped connection, an abort and a timeout alike. */
+  drop() {
+    this.status = 0
+    this.onloadend?.()
+  }
+
+  progress(loaded: number, total: number) {
+    this.upload.onprogress?.({ lengthComputable: true, loaded, total } as ProgressEvent)
+  }
+}
+
+function bookOrbitError(statusCode: number, message: string, errorCode?: string) {
+  return {
+    statusCode,
+    message,
+    path: '/api/v1/book-dock/upload',
+    timestamp: '2026-10-12T00:00:00.000Z',
+    requestId: 'req-1',
+    ...(errorCode ? { errorCode } : {}),
+  }
+}
 
 function book(name: string, sizeBytes = 16): File {
   return new File([new Uint8Array(sizeBytes)], name, { type: 'application/epub+zip' })
 }
 
-// Modules are reset per test, so the error class must come from the same load as the composable.
-let UploadSessionError: typeof import('@/features/upload/uploadSession').UploadSessionError
-
-function serverError(status: number, serverMessage: string | null, errorCode?: string, fromBookOrbit = true) {
-  return new UploadSessionError(serverMessage ?? `Upload failed (${status})`, status, errorCode, serverMessage, fromBookOrbit)
-}
-
 async function loadComposable() {
   const module = await import('../useBookDockUpload')
   const { useAppInfo } = await import('@/features/settings/composables/useAppInfo')
-  ;({ UploadSessionError } = await import('@/features/upload/uploadSession'))
   return { upload: module.useBookDockUpload(), useBookDockUpload: module.useBookDockUpload, appInfo: useAppInfo() }
 }
 
 beforeEach(() => {
   vi.resetModules()
-  calls.length = 0
-  uploadViaSessionMock.mockClear()
+  FakeXhr.sent = []
+  getValidTokenMock.mockReset()
+  getValidTokenMock.mockResolvedValue('token')
+  vi.stubGlobal('XMLHttpRequest', FakeXhr)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
 })
 
 describe('useBookDockUpload client-side validation', () => {
@@ -60,7 +106,7 @@ describe('useBookDockUpload client-side validation', () => {
     upload.addFiles([book('notes.docx')])
     await flushPromises()
 
-    expect(calls).toHaveLength(0)
+    expect(FakeXhr.sent).toHaveLength(0)
     expect(upload.failures.value.map((f) => f.failure)).toEqual([{ kind: 'unsupported', extension: 'docx' }])
     expect(upload.isUploading.value).toBe(false)
   })
@@ -79,7 +125,7 @@ describe('useBookDockUpload client-side validation', () => {
     upload.addFiles([book('Dune.EPUB')])
     await flushPromises()
 
-    expect(calls).toHaveLength(1)
+    expect(FakeXhr.sent).toHaveLength(1)
     expect(upload.failures.value).toHaveLength(0)
   })
 
@@ -87,7 +133,7 @@ describe('useBookDockUpload client-side validation', () => {
     const { upload } = await loadComposable()
     upload.addFiles([book('DjVuLibre-book.DJVU')])
     await flushPromises()
-    expect(calls).toHaveLength(1)
+    expect(FakeXhr.sent).toHaveLength(1)
     expect(upload.failures.value).toHaveLength(0)
   })
 
@@ -98,7 +144,7 @@ describe('useBookDockUpload client-side validation', () => {
     upload.addFiles([book('huge.epub', 2 * MB)])
     await flushPromises()
 
-    expect(calls).toHaveLength(0)
+    expect(FakeXhr.sent).toHaveLength(0)
     expect(upload.failures.value[0]?.failure).toEqual({ kind: 'tooLarge', limitBytes: MB })
   })
 
@@ -108,22 +154,35 @@ describe('useBookDockUpload client-side validation', () => {
     upload.addFiles([book('good.epub'), book('cover.jpg')])
     await flushPromises()
 
-    expect(calls).toHaveLength(1)
+    expect(FakeXhr.sent).toHaveLength(1)
     expect(upload.failures.value.map((f) => f.file.name)).toEqual(['cover.jpg'])
   })
 })
 
 describe('useBookDockUpload requests', () => {
-  it('sends the file to the Book Dock through an upload session', async () => {
+  it('posts the file to the Book Dock with the session token', async () => {
     const { upload } = await loadComposable()
     const file = book('dune.epub')
 
     upload.addFiles([file])
     await flushPromises()
 
-    expect(calls[0]?.file).toBe(file)
-    expect(calls[0]?.target).toEqual({ kind: 'book_dock' })
+    const [xhr] = FakeXhr.sent
+    expect(xhr?.method).toBe('POST')
+    expect(xhr?.url).toBe('/api/v1/book-dock/upload')
+    expect(xhr?.headers.Authorization).toBe('Bearer token')
+    expect(xhr?.body?.get('file')).toBe(file)
     expect(upload.isUploading.value).toBe(true)
+  })
+
+  it('omits the authorization header when there is no session token', async () => {
+    getValidTokenMock.mockResolvedValue(null)
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('dune.epub')])
+    await flushPromises()
+
+    expect(FakeXhr.sent[0]?.headers).toEqual({})
   })
 
   it('reports upload progress while the file is sending', async () => {
@@ -131,7 +190,7 @@ describe('useBookDockUpload requests', () => {
 
     upload.addFiles([book('dune.epub')])
     await flushPromises()
-    calls[0]?.onProgress?.(25)
+    FakeXhr.sent[0]?.progress(25, 100)
 
     expect(upload.files.value[0]?.status).toBe('uploading')
     expect(upload.files.value[0]?.progress).toBe(25)
@@ -142,7 +201,7 @@ describe('useBookDockUpload requests', () => {
 
     upload.addFiles([book('dune.epub')])
     await flushPromises()
-    calls[0]?.resolve()
+    FakeXhr.sent[0]?.respond(201, { id: 7, fileName: 'dune.epub' })
     await flushPromises()
 
     expect(upload.files.value).toHaveLength(0)
@@ -155,13 +214,13 @@ describe('useBookDockUpload requests', () => {
 
     upload.addFiles(['a', 'b', 'c', 'd', 'e'].map((name) => book(`${name}.epub`)))
     await flushPromises()
-    expect(calls).toHaveLength(3)
+    expect(FakeXhr.sent).toHaveLength(3)
 
-    for (const call of calls) call.resolve()
+    for (const xhr of FakeXhr.sent) xhr.respond(201, {})
     await flushPromises()
-    expect(calls).toHaveLength(5)
+    expect(FakeXhr.sent).toHaveLength(5)
 
-    for (const call of calls.slice(3)) call.resolve()
+    for (const xhr of FakeXhr.sent.slice(3)) xhr.respond(201, {})
     await flushPromises()
     expect(upload.files.value).toHaveLength(0)
     expect(upload.isUploading.value).toBe(false)
@@ -172,9 +231,9 @@ describe('useBookDockUpload requests', () => {
 
     upload.addFiles([book('a.epub'), book('b.epub'), book('c.epub')])
     await flushPromises()
-    calls[0]?.reject(serverError(500, 'Internal server error'))
-    calls[1]?.resolve()
-    calls[2]?.resolve()
+    FakeXhr.sent[0]?.respond(500, bookOrbitError(500, 'Internal server error'))
+    FakeXhr.sent[1]?.respond(201, {})
+    FakeXhr.sent[2]?.respond(201, {})
     await flushPromises()
 
     expect(upload.failures.value.map((f) => f.file.name)).toEqual(['a.epub'])
@@ -189,7 +248,7 @@ describe('useBookDockUpload server failures', () => {
 
     upload.addFiles([book('dune.epub')])
     await flushPromises()
-    calls[0]?.reject(serverError(413, 'File exceeds the 1 MB upload limit', 'UPLOAD_TOO_LARGE'))
+    FakeXhr.sent[0]?.respond(413, bookOrbitError(413, 'File exceeds the 1 MB upload limit', 'UPLOAD_TOO_LARGE'))
     await flushPromises()
 
     expect(upload.failures.value[0]?.failure).toEqual({
@@ -201,15 +260,48 @@ describe('useBookDockUpload server failures', () => {
     })
   })
 
-  it('marks an error page from in front of BookOrbit as such', async () => {
+  it('takes the first message from a validation error list', async () => {
     const { upload } = await loadComposable()
 
     upload.addFiles([book('dune.epub')])
     await flushPromises()
-    calls[0]?.reject(serverError(413, null, undefined, false))
+    FakeXhr.sent[0]?.respond(400, { ...bookOrbitError(400, ''), message: ['file must be provided', 'second'] })
+    await flushPromises()
+
+    expect(upload.failures.value[0]?.failure).toMatchObject({ kind: 'server', status: 400, message: 'file must be provided' })
+  })
+
+  it('marks an HTML error page as coming from in front of BookOrbit', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('dune.epub')])
+    await flushPromises()
+    FakeXhr.sent[0]?.respond(413, '<html><body><h1>413 Request Entity Too Large</h1></body></html>')
     await flushPromises()
 
     expect(upload.failures.value[0]?.failure).toEqual({ kind: 'server', status: 413, errorCode: null, message: null, fromBookOrbit: false })
+  })
+
+  it('does not trust a JSON body that lacks the BookOrbit error envelope', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('dune.epub')])
+    await flushPromises()
+    FakeXhr.sent[0]?.respond(502, { error: 'bad gateway' })
+    await flushPromises()
+
+    expect(upload.failures.value[0]?.failure).toEqual({ kind: 'server', status: 502, errorCode: null, message: null, fromBookOrbit: false })
+  })
+
+  it('treats a blank message as no message', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('dune.epub')])
+    await flushPromises()
+    FakeXhr.sent[0]?.respond(500, bookOrbitError(500, '   '))
+    await flushPromises()
+
+    expect(upload.failures.value[0]?.failure).toMatchObject({ message: null, fromBookOrbit: true })
   })
 })
 
@@ -219,7 +311,7 @@ describe('useBookDockUpload requests that never complete', () => {
 
     upload.addFiles([book('a.epub')])
     await flushPromises()
-    calls[0]?.reject(serverError(0, null, undefined, false))
+    FakeXhr.sent[0]?.drop()
     await flushPromises()
 
     expect(upload.failures.value[0]?.failure).toEqual({ kind: 'network' })
@@ -227,15 +319,32 @@ describe('useBookDockUpload requests that never complete', () => {
 
     upload.addFiles([book('b.epub')])
     await flushPromises()
-    expect(calls).toHaveLength(2)
+    expect(FakeXhr.sent).toHaveLength(2)
   })
 
-  it('fails the file instead of hanging when the request cannot be made', async () => {
+  it('fails the file instead of hanging when the session token cannot be refreshed', async () => {
+    getValidTokenMock.mockRejectedValueOnce(new Error('refresh failed'))
     const { upload } = await loadComposable()
 
     upload.addFiles([book('a.epub')])
     await flushPromises()
-    calls[0]?.reject(new TypeError('Failed to fetch'))
+
+    expect(FakeXhr.sent).toHaveLength(0)
+    expect(upload.failures.value[0]?.failure).toEqual({ kind: 'network' })
+    expect(upload.isUploading.value).toBe(false)
+
+    upload.addFiles([book('b.epub')])
+    await flushPromises()
+    expect(FakeXhr.sent).toHaveLength(1)
+  })
+
+  it('fails the file when the browser refuses to send the request', async () => {
+    vi.spyOn(FakeXhr.prototype, 'send').mockImplementationOnce(() => {
+      throw new DOMException('The object is in an invalid state.', 'InvalidStateError')
+    })
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('a.epub')])
     await flushPromises()
 
     expect(upload.failures.value[0]?.failure).toEqual({ kind: 'network' })
@@ -249,16 +358,16 @@ describe('useBookDockUpload retry and dismiss', () => {
 
     upload.addFiles([book('a.epub')])
     await flushPromises()
-    calls[0]?.reject(serverError(503, 'Service unavailable'))
+    FakeXhr.sent[0]?.respond(503, bookOrbitError(503, 'Service unavailable'))
     await flushPromises()
     const id = upload.failures.value[0]!.id
 
     upload.retryFailure(id)
     await flushPromises()
-    expect(calls).toHaveLength(2)
+    expect(FakeXhr.sent).toHaveLength(2)
     expect(upload.failures.value).toHaveLength(0)
 
-    calls[1]?.resolve()
+    FakeXhr.sent[1]?.respond(201, {})
     await flushPromises()
     expect(upload.files.value).toHaveLength(0)
   })
@@ -268,17 +377,17 @@ describe('useBookDockUpload retry and dismiss', () => {
 
     upload.addFiles([book('a.epub')])
     await flushPromises()
-    calls[0]?.reject(new TypeError('Failed to fetch'))
+    FakeXhr.sent[0]?.drop()
     await flushPromises()
     upload.addFiles([book('b.epub')])
     await flushPromises()
 
     upload.retryFailure(upload.failures.value[0]!.id)
-    calls[1]?.resolve()
+    FakeXhr.sent[1]?.respond(201, {})
     await flushPromises()
 
-    expect(calls).toHaveLength(3)
-    expect(calls[2]?.file.name).toBe('a.epub')
+    expect(FakeXhr.sent).toHaveLength(3)
+    expect(FakeXhr.sent[2]?.body?.get('file')).toMatchObject({ name: 'a.epub' })
   })
 
   it('refuses to retry failures that would fail the same way again', async () => {
@@ -286,13 +395,13 @@ describe('useBookDockUpload retry and dismiss', () => {
 
     upload.addFiles([book('notes.docx'), book('a.epub')])
     await flushPromises()
-    calls[0]?.reject(serverError(413, 'File exceeds the 1 MB upload limit', 'UPLOAD_TOO_LARGE'))
+    FakeXhr.sent[0]?.respond(413, bookOrbitError(413, 'File exceeds the 1 MB upload limit', 'UPLOAD_TOO_LARGE'))
     await flushPromises()
 
     for (const failure of upload.failures.value) upload.retryFailure(failure.id)
     await flushPromises()
 
-    expect(calls).toHaveLength(1)
+    expect(FakeXhr.sent).toHaveLength(1)
     expect(upload.failures.value).toHaveLength(2)
   })
 
@@ -302,7 +411,7 @@ describe('useBookDockUpload retry and dismiss', () => {
     upload.retryFailure('missing')
     await flushPromises()
 
-    expect(calls).toHaveLength(0)
+    expect(FakeXhr.sent).toHaveLength(0)
     expect(upload.isUploading.value).toBe(false)
   })
 
@@ -339,5 +448,173 @@ describe('useBookDockUpload retry and dismiss', () => {
     expect(other.failures.value).toHaveLength(1)
     other.dismissAllFailures()
     expect(upload.failures.value).toHaveLength(0)
+  })
+})
+
+describe('useBookDockUpload into a library dock', () => {
+  const fiction = { dockId: 7, libraryId: 3, libraryName: 'Fiction', allowedFormats: ['epub'] }
+
+  it("sends the file to the viewed dock's library", async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('Dune.epub')], fiction)
+    await flushPromises()
+
+    expect(FakeXhr.sent.map((xhr) => xhr.url)).toEqual(['/api/v1/book-dock/upload?libraryId=3'])
+  })
+
+  it('refuses a format the library does not take, without sending it', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('Saga.cbz')], fiction)
+    await flushPromises()
+
+    expect(FakeXhr.sent).toHaveLength(0)
+    expect(upload.failures.value[0]?.failure).toEqual({ kind: 'notAllowed', extension: 'cbz', library: 'Fiction' })
+  })
+
+  it('takes every supported format into a library that names none', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('Saga.cbz')], { ...fiction, allowedFormats: [] })
+    await flushPromises()
+
+    expect(FakeXhr.sent).toHaveLength(1)
+  })
+
+  it('sends to Unsorted without a target', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('Dune.epub')])
+    await flushPromises()
+
+    expect(FakeXhr.sent[0]?.url).toBe('/api/v1/book-dock/upload')
+  })
+})
+
+describe('useBookDockUpload with a large file', () => {
+  beforeEach(() => {
+    sessionMocks.uploadWithSession.mockReset()
+    sessionMocks.cancelUploadSession.mockReset()
+  })
+
+  it('sends it as a session to Unsorted or to the library dock it was dropped on', async () => {
+    sessionMocks.uploadWithSession.mockResolvedValue({ ok: true, session: { status: 'completed', bookDockFileId: 12 } })
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('large-unsorted.m4b')])
+    upload.addFiles([book('large-dock.m4b')], { dockId: 7, libraryId: 3, libraryName: 'Main', allowedFormats: [] })
+    await flushPromises()
+
+    expect(sessionMocks.uploadWithSession.mock.calls.map(([options]) => options.target)).toEqual([
+      { kind: 'book_dock' },
+      { kind: 'book_dock', libraryId: 3 },
+    ])
+    expect(FakeXhr.sent).toHaveLength(0)
+    expect(upload.files.value).toEqual([])
+    expect(upload.isUploading.value).toBe(false)
+  })
+
+  it('lists a failed session with its reason, retries it, and cancels it when dismissed', async () => {
+    sessionMocks.uploadWithSession.mockResolvedValue({ ok: false, sessionId: 'session-1', failure: { kind: 'network' } })
+    const { upload } = await loadComposable()
+
+    upload.addFiles([book('large.m4b')])
+    await flushPromises()
+    const failed = upload.failures.value[0]!
+    expect(failed).toMatchObject({ failure: { kind: 'network' }, uploadSessionId: 'session-1' })
+
+    upload.retryFailure(failed.id)
+    await flushPromises()
+    expect(sessionMocks.uploadWithSession).toHaveBeenCalledTimes(2)
+    const keys = sessionMocks.uploadWithSession.mock.calls.map(([options]) => options.resumeKey)
+    expect(keys[0]).toBe(keys[1])
+
+    upload.dismissFailure(failed.id)
+    expect(sessionMocks.cancelUploadSession).toHaveBeenCalledWith('session-1')
+    expect(upload.failures.value).toEqual([])
+  })
+})
+
+describe('useBookDockUpload with an EPUB folder', () => {
+  async function loadWithFolder(pack: (maxBytes?: number) => Promise<File>) {
+    const loaded = await loadComposable()
+    const { PackagedEpub, PackagedEpubError } = await import('@/lib/packaged-epub')
+    const packSpy = vi.spyOn(PackagedEpub.prototype, 'pack').mockImplementation(pack)
+    return { ...loaded, packSpy, PackagedEpubError, folder: () => PackagedEpub.fromFolder(folderEntry('Dune.epub')) }
+  }
+
+  it('sends the packed book to the dock it was dropped on, never the folder itself', async () => {
+    const packed = book('Dune.epub', 64)
+    const { upload, folder, packSpy } = await loadWithFolder(async () => packed)
+
+    upload.addFiles([folder()], { dockId: 1, libraryId: 7, libraryName: 'Fiction', allowedFormats: ['epub'] })
+    expect(upload.isUploading.value).toBe(true)
+    await vi.waitFor(() => expect(FakeXhr.sent).toHaveLength(1))
+
+    expect(packSpy).toHaveBeenCalledExactlyOnceWith(500 * MB)
+    expect(FakeXhr.sent[0]!.url).toBe('/api/v1/book-dock/upload?libraryId=7')
+    expect((FakeXhr.sent[0]!.body!.get('file') as File).size).toBe(64)
+    expect((FakeXhr.sent[0]!.body!.get('file') as File).name).toBe('Dune.epub')
+
+    FakeXhr.sent[0]!.respond(201, { id: 1 })
+    await flushPromises()
+    expect(upload.failures.value).toHaveLength(0)
+    expect(upload.isUploading.value).toBe(false)
+  })
+
+  it('sends a large packed book as a session', async () => {
+    const packed = book('large.epub', 64)
+    const { upload, folder } = await loadWithFolder(async () => packed)
+    sessionMocks.uploadWithSession.mockReset().mockResolvedValue({ ok: true, session: {} })
+
+    upload.addFiles([folder()])
+    await flushPromises()
+
+    expect(sessionMocks.uploadWithSession.mock.calls[0]![0].file).toBe(packed)
+    expect(FakeXhr.sent).toHaveLength(0)
+  })
+
+  it('packs once, so a retry after a lost connection sends the same bytes', async () => {
+    const packed = book('Dune.epub', 64)
+    const { upload, folder, packSpy } = await loadWithFolder(async () => packed)
+    upload.addFiles([folder()])
+    await vi.waitFor(() => expect(FakeXhr.sent).toHaveLength(1))
+    FakeXhr.sent[0]!.drop()
+    await vi.waitFor(() => expect(upload.failures.value.map((item) => item.failure)).toEqual([{ kind: 'network' }]))
+
+    upload.retryFailure(upload.failures.value[0]!.id)
+    await vi.waitFor(() => expect(FakeXhr.sent).toHaveLength(2))
+
+    expect(packSpy).toHaveBeenCalledTimes(1)
+    expect((FakeXhr.sent[1]!.body!.get('file') as File).size).toBe(64)
+  })
+
+  it.each([
+    ['incomplete', { kind: 'incompleteEpub' }],
+    ['tooLarge', { kind: 'tooLarge', limitBytes: 500 * MB }],
+    ['unreadable', { kind: 'unreadable' }],
+  ] as const)('names a folder that is %s and still sends the books beside it', async (problem, failure) => {
+    const { upload, folder, PackagedEpubError } = await loadWithFolder(async () => {
+      throw new PackagedEpubError(problem)
+    })
+
+    upload.addFiles([folder(), book('Emma.epub')])
+    await vi.waitFor(() => expect(FakeXhr.sent).toHaveLength(1))
+    FakeXhr.sent[0]!.respond(201, { id: 1 })
+    await flushPromises()
+
+    expect(upload.failures.value.map((item) => [item.file.name, item.failure])).toEqual([['Dune.epub', failure]])
+    expect(upload.isUploading.value).toBe(false)
+  })
+
+  it('says a file could not be read when that is what ended its upload', async () => {
+    const { upload } = await loadComposable()
+
+    upload.addFiles([unreadableFile('Dune.epub')])
+    await vi.waitFor(() => expect(FakeXhr.sent).toHaveLength(1))
+    FakeXhr.sent[0]!.drop()
+    await vi.waitFor(() => expect(upload.failures.value.map((item) => item.failure)).toEqual([{ kind: 'unreadable' }]))
+    expect(upload.isUploading.value).toBe(false)
   })
 })

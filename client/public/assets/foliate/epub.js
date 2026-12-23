@@ -625,13 +625,17 @@ const deobfuscate = async (key, length, blob) => {
   return new Blob([array, blob.slice(length)], { type: blob.type })
 }
 
-const WebCryptoSHA1 = async (str) => {
+const sha1Digest = async (str) => {
   const data = new TextEncoder().encode(str)
-  const buffer = await globalThis.crypto.subtle.digest('SHA-1', data)
-  return new Uint8Array(buffer)
+  const subtle = globalThis.crypto?.subtle
+  if (subtle) return new Uint8Array(await subtle.digest('SHA-1', data))
+
+  // Plain HTTP LAN origins lack Web Crypto, but IDPF font obfuscation still requires SHA-1.
+  const { sha1 } = await import('./vendor/sha1.js')
+  return sha1(data)
 }
 
-const deobfuscators = (sha1 = WebCryptoSHA1) => ({
+const deobfuscators = (sha1 = sha1Digest) => ({
   'http://www.idpf.org/2008/embedding': {
     key: (opf) =>
       sha1(
@@ -889,6 +893,9 @@ class Loader {
         item.mediaType = MIME.HTML
         doc = new DOMParser().parseFromString(str, item.mediaType)
       }
+      // The app's CSP already refuses a book's inline and blob: scripts, but not one at a same-origin
+      // URL such as the server's own book-file route, which would run with the reader's session.
+      for (const el of doc.querySelectorAll('script')) el.remove()
       // replace hrefs in XML processing instructions
       // this is mainly for SVGs that use xml-stylesheet
       if ([MIME.XHTML, MIME.SVG].includes(item.mediaType)) {

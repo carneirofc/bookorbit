@@ -21,7 +21,7 @@ local Widget = require("ui/widget/widget")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local BD = require("ui/bidi")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BoardMetrics = require("bookorbit_board_metrics")
 local BoardUI = require("bookorbit_board_ui")
@@ -49,7 +49,7 @@ end
 -- decimal, so a 600 dp screen measures 599.9994; thresholds compare the
 -- rounded value, as the design mock does.
 local function screenW()
-    return math.floor(BoardMetrics.get().W * 1000 + 0.5) / 1000
+    return BoardMetrics.layoutW()
 end
 
 local function wOf(widget) return widget:getSize().w end
@@ -155,7 +155,15 @@ DetailView.linesNeeded = linesNeeded
 -- one word on its last line.
 local function balancedWidth(str, o, width, lines)
     if lines <= 1 then return width end
-    local lo, hi = math.floor(width * 0.5 + 0.5), width
+    -- Never narrower than the widest word with its punctuation, or a line
+    -- would start on the comma after it.
+    local widest = 0
+    for word in tostring(str or ""):gmatch("%S+") do
+        local w = text(word, o)
+        widest = math.max(widest, wOf(w))
+        if w.free then w:free() end
+    end
+    local lo, hi = math.min(width, math.max(math.floor(width * 0.5 + 0.5), widest + px(2))), width
     while hi - lo > 4 do
         local mid = math.floor((lo + hi) / 2 + 0.5)
         if linesNeeded(str, o, mid) <= lines then hi = mid else lo = mid end
@@ -397,7 +405,7 @@ local function columnStanding(d, w)
     if d.status == "read" then
         if not d.finished or not d.finished.date then return nil end
         local j = d.journal
-        local tail = j and firstFitting({ T(_("%1 over %2 days"), j.time, j.days), j.time }, { s = 12 }, w) or nil
+        local tail = j and firstFitting({ T(_.ngettext("%1 over 1 day", "%1 over %2 days", j.days), j.time, j.days), j.time }, { s = 12 }, w) or nil
         return two(T(_("Finished %1"), d.finished.date), tail)
     end
     if not p then
@@ -408,7 +416,7 @@ local function columnStanding(d, w)
             table.insert(options, T(_("about %1 at your pace"), ns.estimate))
             table.insert(options, T(_("about %1"), ns.estimate))
         end
-        table.insert(options, T(_("%1 pages"), ns.pages))
+        table.insert(options, T(_.ngettext("1 page", "%1 pages", ns.pages), ns.pages))
         return two(_("Not started"), firstFitting(options, { s = 12 }, w))
     end
     local big = text(p.label, { s = 26, b = true })
@@ -630,7 +638,7 @@ local function seriesPath(s, w, o)
             table.insert(layers, { widget = region(node, { kind = "detail", book_id = b.id }, "series"), x = x, y = px(4) })
         end
         if caps and (b.current or (s.next and b.id == s.next.id)) then
-            local cap = text(b.current and _("This book") or _("Next"), { s = 11, b = b.current, col = b.current and INK.black or INK.g4 })
+            local cap = text(b.current and _("This book") or _.pgettext("Next book", "Next"), { s = 11, b = b.current, col = b.current and INK.black or INK.g4 })
             local cw = wOf(cap)
             table.insert(layers, { widget = cap, x = math.floor(clamp(x + D / 2 - cw / 2, 0, w - cw)), y = px(4) + D + px(8) })
         end
@@ -732,8 +740,8 @@ local function shelfHead(d, w)
 end
 
 local function shelfCount(w)
-    if w >= px(600) then return 6 end
-    if w >= px(480) then return 5 end
+    if w >= BoardMetrics.lpx(600) then return 6 end
+    if w >= BoardMetrics.lpx(480) then return 5 end
     return 4
 end
 
@@ -1046,10 +1054,11 @@ local function detailsParts(d, w, lw, rw, two_col)
     local steps = { 0 }
     if desc then for v = 3, math.min(total, 30) do table.insert(steps, v) end end
     table.insert(parts, { id = "about", col = "l", required = true, grow = true, grow_value = 10, min = 0, max = steps[#steps], steps = steps, node = about, h = measured(about) })
-    -- Genres and tags sit under About, when the page has room left for them.
+    -- Genres and tags sit under About; the description shortens to keep them,
+    -- so they show at every interface size.
     if #(d.chips or {}) > 0 then
         local function chips_part(v) return vstack({ w = lw }, { head(lw, _("Genres and tags")), space(nil, px(10)), chipRows(d, lw, v or 2, "details-chips") }) end
-        table.insert(parts, { id = "chips", col = "l", value = 40, late = true, min = 2, node = chips_part, h = measured(chips_part) })
+        table.insert(parts, { id = "chips", col = "l", value = 40, min = 2, node = chips_part, h = measured(chips_part) })
     end
     -- Your reading: time on this device and highlights.
     local hl = d.highlights
@@ -1057,7 +1066,7 @@ local function detailsParts(d, w, lw, rw, two_col)
     if j or hl then
         local jw = two_col and rw or w
         local done = d.status == "read"
-        local n4 = jw >= px(480) and 4 or 3
+        local n4 = jw >= BoardMetrics.lpx(480) and 4 or 3
         local sw = math.floor((jw - (n4 - 1) * px(12)) / n4)
         local stats = {}
         if j then
@@ -1068,16 +1077,19 @@ local function detailsParts(d, w, lw, rw, two_col)
             end
         end
         local function one_line()
-            local tail_opts = done and { T(_(" over %1 days, finished %2"), j.days, j.finished_on or ""), T(_(" over %1 days"), j.days) }
-                or { T(_(" over %1 days since %2, last read %3"), j.days, j.started or "", j.last_read or ""), T(_(" over %1 days since %2"), j.days, j.started or ""), T(_(" over %1 days"), j.days) }
-            local tail = tail_opts[#tail_opts]
-            for _i, t in ipairs(tail_opts) do
-                if textWidth(j.time, { s = 13, b = true }) + textWidth(t, { s = 13 }) <= jw then tail = t; break end
+            -- TRANSLATORS: %1 is the time read, shown bold; %2 the number of reading days; %3 and %4 dates.
+            local templates = done and { _.ngettext("%1 over 1 day, finished %3", "%1 over %2 days, finished %3", j.days), _.ngettext("%1 over 1 day", "%1 over %2 days", j.days) }
+                or { _.ngettext("%1 over 1 day since %3, last read %4", "%1 over %2 days since %3, last read %4", j.days), _.ngettext("%1 over 1 day since %3", "%1 over %2 days since %3", j.days), _.ngettext("%1 over 1 day", "%1 over %2 days", j.days) }
+            local values = { { t = j.time, b = true, col = INK.black }, tostring(j.days), (done and j.finished_on or j.started) or "", j.last_read or "" }
+            for i, template in ipairs(templates) do
+                local line = runs(BoardUI.styled(template, values), { s = 13, col = INK.g3 })
+                if i == #templates or line:getSize().w <= jw then
+                    return i == #templates and runs(BoardUI.styled(template, values), { s = 13, col = INK.g3, w = jw }) or line
+                end
             end
-            return runs({ { t = j.time, b = true }, { t = tail, col = INK.g3 } }, { s = 13, w = jw })
         end
         local chartable = j and d.progress and not done and j.path and #j.path > 0
-        local right = hl and (hl.count == 1 and _("1 highlight") or T(_("%1 highlights"), hl.count)) or nil
+        local right = hl and T(_.ngettext("1 highlight", "%1 highlights", hl.count), hl.count) or nil
         local function yours(v)
             local items = {}
             local h_ = sectionHead(jw, j and _("Your reading on this device") or _("Your highlights"), right, 15)
@@ -1324,7 +1336,7 @@ function DetailView.build(ctx)
     local m = BoardMetrics.get()
     local d = ctx.d
     local screen_w, screen_h = ctx.screen_w, ctx.screen_h
-    local W = math.floor(screen_w / m.dp * 1000 + 0.5) / 1000
+    local W = math.floor(screen_w / m.layout_dp * 1000 + 0.5) / 1000
     local mx = px(W >= 900 and 28 or W >= 700 and 24 or W >= 560 and 20 or 16)
     local w = screen_w - 2 * mx
     local top = px(6)

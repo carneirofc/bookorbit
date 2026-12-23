@@ -1,7 +1,12 @@
-import { BadRequestException, ConflictException, PreconditionFailedException } from '@nestjs/common';
-import { AUDIOBOOK_MANIFEST_SCHEMA, AUDIOBOOK_MANIFEST_VERSION } from '@bookorbit/types';
+import { FileLockService } from '../../common/services/file-lock.service';
+import { createHash } from 'node:crypto';
 
+import { BadRequestException, ConflictException, PreconditionFailedException } from '@nestjs/common';
+import { AUDIOBOOK_MANIFEST_SCHEMA, AUDIOBOOK_MANIFEST_VERSION, type AudiobookChapter } from '@bookorbit/types';
+
+import { computeLayoutManifestRevision, computeAudiobookManifestRevision } from '../../common/utils/audiobook-chapters.utils';
 import type { RequestUser } from '../../common/types/request-user';
+import { AudiobookChaptersService } from '../audiobook-chapters/audiobook-chapters.service';
 import { AudiobookService } from './audiobook.service';
 
 const FIRST_PUBLIC_ID = '11111111-1111-4111-8111-111111111111';
@@ -50,6 +55,23 @@ function makeFixture() {
       updatedAt: new Date('2026-01-01T00:00:00.000Z'),
     },
   ];
+  const stored: { chapters: AudiobookChapter[] | null } = {
+    chapters: [
+      { title: 'Opening', startMs: 0 },
+      { title: 'Second Part', startMs: 10_125 },
+    ],
+  };
+  const revisions = new Map<string, string>();
+  const chaptersRepo = {
+    findTrackRows: vi.fn().mockImplementation(() => repo.findAudioFiles()),
+    findChapterState: vi.fn().mockImplementation(() => Promise.resolve({ chapters: stored.chapters, source: 'embedded' })),
+    writeChapters: vi.fn(),
+    recordManifestRevision: vi.fn().mockImplementation((_bookId: number, revision: string, positionsKey: string) => {
+      if (!revisions.has(revision)) revisions.set(revision, positionsKey);
+      return Promise.resolve();
+    }),
+    findPositionsKey: vi.fn().mockImplementation((_bookId: number, revision: string) => Promise.resolve(revisions.get(revision) ?? null)),
+  };
   const repo = {
     findAudioFiles: vi.fn().mockResolvedValue(files),
     findAsset: vi.fn(),
@@ -75,10 +97,7 @@ function makeFixture() {
       audioMetadata: {
         durationSeconds: 30.125,
         narrators: [{ name: 'Narrator' }],
-        chapters: [
-          { title: 'Opening', startMs: 0 },
-          { title: 'Second Part', startMs: 10_125 },
-        ],
+        chapters: stored.chapters,
       },
     }),
     autoUpdateReadStatusForProgress: vi.fn().mockResolvedValue(undefined),
@@ -87,7 +106,35 @@ function makeFixture() {
   return {
     repo,
     bookService,
-    service: new AudiobookService(repo as never, bookService as never),
+    stored,
+    chaptersRepo,
+    service: new AudiobookService(repo as never, bookService as never, new AudiobookChaptersService(chaptersRepo as never, new FileLockService()), {
+      emit: vi.fn(),
+    } as never),
+  };
+}
+
+function playbackRow(fields: { percentage: number; manifestRevision: string | null }) {
+  return {
+    userId: 7,
+    bookId: 30,
+    currentFileId: 12,
+    positionSeconds: 12,
+    capturedAt: new Date('2026-01-31T00:00:00.000Z'),
+    revision: 4,
+    operationId: '77777777-7777-4777-8777-777777777777',
+    ...fields,
+  };
+}
+
+function writeFor(manifest: { assets: { assetId: string }[] }, manifestRevision: string, operationId: string) {
+  return {
+    assetId: manifest.assets[0]!.assetId,
+    positionMs: 1_000,
+    capturedAt: '2026-02-01T00:00:00.000Z',
+    operationId,
+    baseRevision: 0,
+    manifestRevision,
   };
 }
 
@@ -111,6 +158,86 @@ describe('AudiobookService', () => {
     ]);
   });
 
+  it('resumes and saves an older download on the equivalent track without accepting other layouts', async () => {
+    const { service, repo, stored, bookService } = makeFixture();
+    const [second, first] = await repo.findAudioFiles();
+    const m4b = { ...first, format: 'm4b', absolutePath: 'Book.m4b', durationSeconds: 20 };
+    const opus = { ...second, format: 'opus', absolutePath: 'Book.opus', durationSeconds: 20 };
+    repo.findAudioFiles.mockResolvedValue([m4b, opus]);
+    const oldRevision = computeLayoutManifestRevision([m4b, opus], stored.chapters!);
+    const oldAsset = `aud_${SECOND_PUBLIC_ID}`;
+    const assetId = `aud_${FIRST_PUBLIC_ID}`;
+    const current = await service.getManifest(30, makeUser());
+    expect(current.revision).not.toBe(oldRevision);
+    const previous = playbackRow({ percentage: 80, manifestRevision: oldRevision });
+    repo.findPlaybackState.mockResolvedValue(previous);
+    const expected = { assetId, positionMs: 12000, percentage: 60, manifestRevision: current.revision };
+    expect(await service.getPlaybackState(30, makeUser())).toMatchObject(expected);
+    const dto = { ...writeFor(current, oldRevision, previous.operationId), assetId: oldAsset, positionMs: 12000, baseRevision: 4 };
+    expect(await service.putPlaybackState(30, dto, makeUser())).toMatchObject(expected);
+    expect(repo.updatePlaybackState).not.toHaveBeenCalled();
+    expect(bookService.syncEbookProgressForAudiobookPlayback).toHaveBeenCalledWith(makeUser(), 30, 12, 12, 60, previous.capturedAt);
+
+    repo.updatePlaybackState.mockResolvedValue({ revision: 5, capturedAt: previous.capturedAt, percentage: 60 });
+    for (const manifestRevision of [
+      oldRevision,
+      computeAudiobookManifestRevision([m4b, opus], stored.chapters!),
+      computeLayoutManifestRevision([opus], []),
+    ]) {
+      expect(await service.putPlaybackState(30, { ...dto, operationId: 'new', manifestRevision }, makeUser())).toMatchObject(expected);
+    }
+    expect(repo.updatePlaybackState).toHaveBeenCalledWith(
+      7,
+      30,
+      4,
+      expect.objectContaining({ currentFileId: 11, positionSeconds: 12, percentage: 60 }),
+    );
+    const stale = computeLayoutManifestRevision([m4b, { ...opus, durationSeconds: 21 }], []);
+    await expect(service.putPlaybackState(30, { ...dto, manifestRevision: stale }, makeUser())).rejects.toThrow(PreconditionFailedException);
+    await expect(service.putPlaybackState(30, { ...dto, assetId: 'other', manifestRevision: current.revision }, makeUser())).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('does not count a corrected percentage as a reread and accepts the shorter copy’s rounded end', async () => {
+    const { service, repo, bookService } = makeFixture();
+    const [second, first] = await repo.findAudioFiles();
+    repo.findAudioFiles.mockResolvedValue([
+      { ...first, format: 'm4b', absolutePath: 'Book.m4b', durationSeconds: 21 },
+      { ...second, format: 'opus', absolutePath: 'Book.opus', durationSeconds: 20 },
+    ]);
+    const manifest = await service.getManifest(30, makeUser());
+    const previous = playbackRow({ percentage: 80, manifestRevision: null });
+    repo.findPlaybackState.mockResolvedValue(previous);
+    repo.updatePlaybackState.mockResolvedValue({ capturedAt: previous.capturedAt, revision: 5 });
+    const dto = { ...writeFor(manifest, manifest.revision, 'new'), baseRevision: 4, assetId: `aud_${SECOND_PUBLIC_ID}`, positionMs: 12000 };
+    await service.putPlaybackState(30, dto, makeUser());
+    expect(bookService.autoUpdateReadStatusForProgress).toHaveBeenCalledWith(7, { bookId: 30, libraryId: 4 }, expect.any(Number), {});
+    expect(await service.putPlaybackState(30, { ...dto, positionMs: 20000 }, makeUser())).toMatchObject({
+      positionMs: 21000,
+      percentage: 100,
+      completed: true,
+    });
+    await expect(service.putPlaybackState(30, { ...dto, positionMs: 21001 }, makeUser())).rejects.toThrow(BadRequestException);
+  });
+
+  it('maps old absolute bookmarks back to the recording', async () => {
+    const { service, repo } = makeFixture();
+    const [second, first] = await repo.findAudioFiles();
+    repo.findAudioFiles.mockResolvedValue([
+      { ...first, format: 'm4b', absolutePath: 'Book.m4b', durationSeconds: 20 },
+      { ...second, format: 'opus', absolutePath: 'Book.opus', durationSeconds: 20 },
+    ]);
+    const row = { createdAt: new Date(), updatedAt: new Date(), positionSeconds: 27 };
+    repo.findAudioBookmarks.mockResolvedValue([{ ...row, positionSeconds: 15 }, row]);
+    expect((await service.listBookmarks(30, makeUser())).map((mark) => mark.positionMs)).toEqual([7000, 15000]);
+    repo.createAudioBookmark.mockResolvedValue(row);
+    const dto = { title: 'Mark', clientId: 'mark', positionMs: 27000 };
+    expect((await service.createBookmark(30, dto, makeUser())).positionMs).toBe(7000);
+    expect(repo.createAudioBookmark).toHaveBeenCalledWith(7, 30, expect.objectContaining({ positionSeconds: 7 }));
+    await expect(service.createBookmark(30, { ...dto, positionMs: 41001 }, makeUser())).rejects.toThrow(BadRequestException);
+  });
+
   it('keeps the manifest revision independent of the file ids it exposes', async () => {
     const { service, repo } = makeFixture();
     const before = await service.getManifest(30, makeUser());
@@ -121,6 +248,72 @@ describe('AudiobookService', () => {
 
     expect(after.assets.map((asset) => asset.fileId)).toEqual([911, 912]);
     expect(after.revision).toBe(before.revision);
+  });
+
+  it('preserves the released revision formula in the legacy registry while serving an opaque layout revision', async () => {
+    const { service, repo, stored, chaptersRepo } = makeFixture();
+    const files = [...(await repo.findAudioFiles())].sort((left, right) => left.sortOrder - right.sortOrder);
+    const released = createHash('sha256')
+      .update(
+        JSON.stringify({
+          files: files.map((file) => [file.publicId, file.sizeBytes, file.durationSeconds, file.mtime?.toISOString(), file.updatedAt.toISOString()]),
+          chapters: stored.chapters,
+        }),
+      )
+      .digest('hex');
+
+    const manifest = await service.getManifest(30, makeUser());
+
+    expect(manifest.revision).toMatch(/^[0-9a-f]{64}$/);
+    expect(chaptersRepo.recordManifestRevision).toHaveBeenCalledWith(30, released, expect.any(String));
+  });
+
+  it('accepts a playback write from before a chapter edit and hands back the current revision', async () => {
+    const { service, repo, stored, bookService } = makeFixture();
+    const before = await service.getManifest(30, makeUser());
+    stored.chapters = [
+      { title: 'Prologue', startMs: 0 },
+      { title: 'Chapter One', startMs: 4_000 },
+    ];
+    const detail = await bookService.getDetail();
+    bookService.getDetail.mockResolvedValue({ ...detail, audioMetadata: { ...detail.audioMetadata, chapters: stored.chapters } });
+    const after = await service.getManifest(30, makeUser());
+    repo.createPlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 1 });
+
+    const saved = await service.putPlaybackState(30, writeFor(before, before.revision, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'), makeUser());
+
+    expect(after.revision).not.toBe(before.revision);
+    expect(saved.manifestRevision).toBe(after.revision);
+    expect(repo.createPlaybackState).toHaveBeenCalledWith(7, 30, expect.objectContaining({ manifestRevision: after.revision }));
+  });
+
+  it('accepts a revision recorded just before a chapter write even if no client fetched it since', async () => {
+    const { service, repo, stored, chaptersRepo } = makeFixture();
+    await new AudiobookChaptersService(chaptersRepo as never, new FileLockService()).recordCurrentRevision(30);
+    const heldRevision = chaptersRepo.recordManifestRevision.mock.calls[0]![1] as string;
+    stored.chapters = [{ title: 'Only chapter', startMs: 0 }];
+    repo.createPlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 1 });
+
+    const saved = await service.putPlaybackState(
+      30,
+      writeFor({ assets: [{ assetId: `aud_${FIRST_PUBLIC_ID}` }] }, heldRevision, 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'),
+      makeUser(),
+    );
+
+    expect(saved.manifestRevision).not.toBe(heldRevision);
+    expect(saved.revision).toBe(1);
+  });
+
+  it('still rejects a revision whose track layout has since changed', async () => {
+    const { service, repo } = makeFixture();
+    const before = await service.getManifest(30, makeUser());
+    const files = await repo.findAudioFiles();
+    repo.findAudioFiles.mockResolvedValue(files.map((file) => (file.id === 12 ? { ...file, durationSeconds: 25 } : file)));
+
+    await expect(service.putPlaybackState(30, writeFor(before, before.revision, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'), makeUser())).rejects.toThrow(
+      PreconditionFailedException,
+    );
+    expect(repo.createPlaybackState).not.toHaveBeenCalled();
   });
 
   it('derives percentage and creates revision one from a matching manifest write', async () => {
@@ -175,15 +368,38 @@ describe('AudiobookService', () => {
     expect(manifest.totalDurationMs).toBe(30_125);
   });
 
-  it('does not derive false completion while any asset duration is missing', async () => {
+  it('estimates progress against the book total while a track has no measured duration', async () => {
     const { service, repo, bookService } = makeFixture();
     const files = await repo.findAudioFiles();
-    repo.findAudioFiles.mockResolvedValue(files.map((file, index) => (index === 0 ? { ...file, durationSeconds: null } : file)));
+    repo.findAudioFiles.mockResolvedValue(files.map((file) => (file.id === 12 ? { ...file, durationSeconds: null } : file)));
     const manifest = await service.getManifest(30, makeUser());
-    repo.createPlaybackState.mockResolvedValue({
-      capturedAt: new Date('2026-02-01T00:00:00.000Z'),
-      revision: 1,
-    });
+    repo.createPlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 1 });
+
+    const saved = await service.putPlaybackState(
+      30,
+      { ...writeFor(manifest, manifest.revision, '99999999-9999-4999-8999-999999999999'), positionMs: 5_000 },
+      makeUser(),
+    );
+
+    expect(saved.percentage).toBeCloseTo((5_000 / 30_125) * 100);
+    expect(saved.completed).toBe(false);
+    expect(repo.createPlaybackState).toHaveBeenCalledWith(7, 30, expect.objectContaining({ percentage: saved.percentage }));
+    expect(bookService.syncEbookProgressForAudiobookPlayback).toHaveBeenCalledWith(
+      makeUser(),
+      30,
+      11,
+      5,
+      saved.percentage,
+      new Date('2026-02-01T00:00:00.000Z'),
+    );
+  });
+
+  it('keeps an estimate short of completion and out of the read status', async () => {
+    const { service, repo, bookService } = makeFixture();
+    const files = await repo.findAudioFiles();
+    repo.findAudioFiles.mockResolvedValue(files.map((file) => (file.id === 12 ? { ...file, durationSeconds: null } : file)));
+    const manifest = await service.getManifest(30, makeUser());
+    repo.createPlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 1 });
 
     const saved = await service.putPlaybackState(
       30,
@@ -198,9 +414,80 @@ describe('AudiobookService', () => {
       makeUser(),
     );
 
-    expect(saved.percentage).toBe(0);
+    expect(saved.percentage).toBe(99);
     expect(saved.completed).toBe(false);
-    expect(bookService.autoUpdateReadStatusForProgress).toHaveBeenCalledWith(7, { bookId: 30, libraryId: 4 }, 0, {});
+    expect(bookService.autoUpdateReadStatusForProgress).not.toHaveBeenCalled();
+  });
+
+  it('keeps the stored percentage while the book has no known length', async () => {
+    const { service, repo, bookService } = makeFixture();
+    const files = await repo.findAudioFiles();
+    repo.findAudioFiles.mockResolvedValue(files.map((file) => ({ ...file, durationSeconds: null })));
+    const detail = await bookService.getDetail();
+    bookService.getDetail.mockResolvedValue({ ...detail, audioMetadata: { ...detail.audioMetadata, durationSeconds: null } });
+    const manifest = await service.getManifest(30, makeUser());
+    repo.findPlaybackState.mockResolvedValue(playbackRow({ percentage: 42, manifestRevision: manifest.revision }));
+    repo.updatePlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 5 });
+
+    const saved = await service.putPlaybackState(
+      30,
+      { ...writeFor(manifest, manifest.revision, 'abababab-abab-4bab-8bab-abababababab'), baseRevision: 4 },
+      makeUser(),
+    );
+
+    expect(saved.percentage).toBe(42);
+    expect(bookService.autoUpdateReadStatusForProgress).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { savedThrough: 'the same tracks', sameTracks: true },
+    { savedThrough: 'the older progress endpoint', sameTracks: false },
+  ])('reads a fall of ten points saved through $savedThrough as a reread', async ({ sameTracks }) => {
+    const { service, repo, bookService } = makeFixture();
+    const manifest = await service.getManifest(30, makeUser());
+    repo.findPlaybackState.mockResolvedValue(playbackRow({ percentage: 80, manifestRevision: sameTracks ? manifest.revision : null }));
+    repo.updatePlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 5 });
+
+    await service.putPlaybackState(
+      30,
+      { ...writeFor(manifest, manifest.revision, 'abababab-abab-4bab-8bab-abababababab'), baseRevision: 4 },
+      makeUser(),
+    );
+
+    expect(bookService.autoUpdateReadStatusForProgress).toHaveBeenCalledWith(
+      7,
+      { bookId: 30, libraryId: 4 },
+      expect.closeTo((1_000 / 30_125) * 100),
+      {
+        origin: 'bookorbit',
+        strongRereadEvidence: true,
+      },
+    );
+  });
+
+  it('does not read the fall from an estimate to the measured percentage as a reread', async () => {
+    const { service, repo, bookService } = makeFixture();
+    const files = await repo.findAudioFiles();
+    repo.findAudioFiles.mockResolvedValue(files.map((file) => (file.id === 12 ? { ...file, durationSeconds: null } : file)));
+    const estimated = await service.getManifest(30, makeUser());
+    repo.findAudioFiles.mockResolvedValue(files);
+    const measured = await service.getManifest(30, makeUser());
+    repo.findPlaybackState.mockResolvedValue(playbackRow({ percentage: 80, manifestRevision: estimated.revision }));
+    repo.updatePlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 5 });
+
+    await service.putPlaybackState(
+      30,
+      { ...writeFor(measured, measured.revision, 'abababab-abab-4bab-8bab-abababababab'), baseRevision: 4 },
+      makeUser(),
+    );
+
+    expect(estimated.revision).not.toBe(measured.revision);
+    expect(bookService.autoUpdateReadStatusForProgress).toHaveBeenCalledWith(
+      7,
+      { bookId: 30, libraryId: 4 },
+      expect.closeTo((1_000 / 30_125) * 100),
+      {},
+    );
   });
 
   it('syncs EPUB progress only after the revision-controlled write is accepted', async () => {
@@ -261,6 +548,56 @@ describe('AudiobookService', () => {
     expect(repo.createPlaybackState).not.toHaveBeenCalled();
     expect(repo.updatePlaybackState).not.toHaveBeenCalled();
     expect(bookService.syncEbookProgressForAudiobookPlayback).toHaveBeenCalledWith(makeUser(), 30, 11, 2, 6.63, capturedAt);
+  });
+
+  it('stores which kind of client saved a position and hands it back', async () => {
+    const { service, repo } = makeFixture();
+    const manifest = await service.getManifest(30, makeUser());
+    repo.createPlaybackState.mockResolvedValue({ capturedAt: new Date('2026-02-01T00:00:00.000Z'), revision: 1 });
+    const dto = writeFor(manifest, manifest.revision, 'c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1');
+
+    const fromBrowser = await service.putPlaybackState(30, dto, makeUser(), 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Safari/605.1.15');
+    const fromApp = await service.putPlaybackState(30, dto, makeUser(), 'BookOrbit/412 CFNetwork/1568.100.1 Darwin/24.0.0');
+    const unnamed = await service.putPlaybackState(30, dto, makeUser());
+
+    expect([fromBrowser.clientKind, fromApp.clientKind, unnamed.clientKind]).toEqual(['browser', 'app', 'other']);
+    expect(repo.createPlaybackState.mock.calls.map((call) => (call[2] as { clientKind: string }).clientKind)).toEqual(['browser', 'app', 'other']);
+  });
+
+  it('reads the saving client back from the stored position, and null for one saved before it was kept', async () => {
+    const { service, repo } = makeFixture();
+    const manifest = await service.getManifest(30, makeUser());
+    const stored = { ...playbackRow({ percentage: 40, manifestRevision: manifest.revision }), currentFileId: 11, positionSeconds: 2 };
+
+    repo.findPlaybackState.mockResolvedValue({ ...stored, clientKind: 'app' });
+    expect(await service.getPlaybackState(30, makeUser())).toMatchObject({ clientKind: 'app' });
+
+    repo.findPlaybackState.mockResolvedValue(stored);
+    expect(await service.getPlaybackState(30, makeUser())).toMatchObject({ clientKind: null });
+  });
+
+  it('keeps the stored client kind when an idempotent replay comes from another client', async () => {
+    const { service, repo } = makeFixture();
+    const manifest = await service.getManifest(30, makeUser());
+    const operationId = 'd2d2d2d2-d2d2-4d2d-8d2d-d2d2d2d2d2d2';
+    repo.findPlaybackState.mockResolvedValue({
+      ...playbackRow({ percentage: 6.63, manifestRevision: manifest.revision }),
+      currentFileId: 11,
+      positionSeconds: 2,
+      operationId,
+      clientKind: 'app',
+    });
+
+    const replayed = await service.putPlaybackState(
+      30,
+      { ...writeFor(manifest, manifest.revision, operationId), baseRevision: 3 },
+      makeUser(),
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0 Safari/537.36',
+    );
+
+    expect(replayed.clientKind).toBe('app');
+    expect(repo.createPlaybackState).not.toHaveBeenCalled();
+    expect(repo.updatePlaybackState).not.toHaveBeenCalled();
   });
 
   it('rejects stale manifests, unknown assets, and revision conflicts', async () => {
@@ -328,14 +665,38 @@ describe('AudiobookService', () => {
     await expect(service.createBookmark(30, { ...dto, positionMs: 31_126 }, makeUser())).rejects.toThrow(BadRequestException);
   });
 
+  it('keeps a bookmark whose chapter id belongs to an earlier manifest, without the chapter', async () => {
+    const { service, repo } = makeFixture();
+    repo.createAudioBookmark.mockResolvedValue({
+      clientId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      bookId: 30,
+      positionSeconds: 3,
+      chapterId: null,
+      title: 'Mark',
+      note: null,
+      createdAt: new Date('2026-02-01T00:00:00.000Z'),
+      updatedAt: new Date('2026-02-01T00:00:00.000Z'),
+    });
+
+    await service.createBookmark(
+      30,
+      { clientId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', positionMs: 3_000, title: 'Mark', chapterId: 'ch_stale' },
+      makeUser(),
+    );
+
+    expect(repo.createAudioBookmark).toHaveBeenCalledWith(7, 30, expect.objectContaining({ chapterId: null }));
+  });
+
   it('resolves asset content through the access-checked file path', async () => {
     const { service, repo, bookService } = makeFixture();
     repo.findAsset.mockResolvedValue({ id: 11, format: 'mp3' });
-    bookService.getFileInfo.mockResolvedValue({ path: '/library/Part 1.mp3', size: 1_234, format: 'mp3' });
+    bookService.getFileInfo.mockResolvedValue({ path: '/library/Part 1.mp3', size: 1_234, mtimeMs: 9_876, format: 'mp3' });
 
     await expect(service.getAsset(30, `aud_${FIRST_PUBLIC_ID}`, makeUser())).resolves.toEqual({
-      absolutePath: '/library/Part 1.mp3',
-      sizeBytes: 1_234,
+      id: 11,
+      path: '/library/Part 1.mp3',
+      size: 1_234,
+      mtimeMs: 9_876,
       format: 'mp3',
     });
     expect(bookService.getFileInfo).toHaveBeenCalledWith(11, expect.objectContaining({ id: 7 }));

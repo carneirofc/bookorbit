@@ -1,42 +1,43 @@
 <script setup lang="ts">
 import type { AnnotationItem } from '@bookorbit/types'
+import PdfBookmarksPanel from './PdfBookmarksPanel.vue'
 import PdfNotesPanel from './PdfNotesPanel.vue'
-import PdfOutlineTree from './PdfOutlineTree.vue'
+import PdfOutlinePane from './PdfOutlinePane.vue'
 import PdfSearchPanel from './PdfSearchPanel.vue'
 import PdfThumbnailGrid from './PdfThumbnailGrid.vue'
-import type { FlatPdfBookmark } from '../pdf-viewer-utils'
+import type { PdfPageBookmark } from '../composables/usePdfBookmarks'
 import type { PdfSidebarTab } from '../composables/usePdfSidebarLayout'
 
 defineProps<{
-  documentId: string
   activeTab: PdfSidebarTab
   active: boolean
   currentPage: number
   totalPages: number
-  bookmarks: FlatPdfBookmark[]
-  bookmarksLoading: boolean
   annotations: AnnotationItem[]
   loadError?: boolean
   loading?: boolean
   loadingMore?: boolean
   hasMore?: boolean
+  bookmarks: PdfPageBookmark[]
+  visiblePages: readonly number[]
+  bookmarksLoading?: boolean
+  bookmarksLoadError?: boolean
 }>()
 
 const emit = defineEmits<{
   selectPage: [pageIndex: number]
-  navigateBookmark: [entry: FlatPdfBookmark]
   navigateHighlight: [annotation: AnnotationItem]
   deleteHighlight: [id: number]
   retryHighlights: []
   loadMoreHighlights: []
+  navigateBookmark: [bookmark: PdfPageBookmark]
+  editBookmark: [bookmark: PdfPageBookmark]
+  deleteBookmark: [id: number]
+  retryBookmarks: []
 }>()
 
 function handleSelectPage(pageIndex: number) {
   emit('selectPage', pageIndex)
-}
-
-function handleNavigateBookmark(entry: FlatPdfBookmark) {
-  emit('navigateBookmark', entry)
 }
 
 function handleNavigateHighlight(annotation: AnnotationItem) {
@@ -54,24 +55,39 @@ function handleRetryHighlights() {
 function handleLoadMoreHighlights() {
   emit('loadMoreHighlights')
 }
+
+function handleNavigateBookmark(bookmark: PdfPageBookmark) {
+  emit('navigateBookmark', bookmark)
+}
+
+function handleEditBookmark(bookmark: PdfPageBookmark) {
+  emit('editBookmark', bookmark)
+}
+
+function handleDeleteBookmark(id: number) {
+  emit('deleteBookmark', id)
+}
+
+function handleRetryBookmarks() {
+  emit('retryBookmarks')
+}
 </script>
 
 <template>
-  <PdfThumbnailGrid
-    v-if="activeTab === 'thumbnails'"
-    :document-id="documentId"
-    :current-page="currentPage"
-    :total-pages="totalPages"
-    @select="handleSelectPage"
-  />
-  <PdfOutlineTree
-    v-else-if="activeTab === 'contents'"
+  <PdfThumbnailGrid v-if="activeTab === 'thumbnails'" :current-page="currentPage" :total-pages="totalPages" @select="handleSelectPage" />
+  <PdfOutlinePane v-else-if="activeTab === 'contents'" :current-page="currentPage" />
+  <PdfSearchPanel v-else-if="activeTab === 'search'" :active="active" />
+  <PdfBookmarksPanel
+    v-else-if="activeTab === 'bookmarks'"
     :bookmarks="bookmarks"
+    :visible-pages="visiblePages"
     :loading="bookmarksLoading"
-    :current-page="currentPage"
+    :load-error="bookmarksLoadError"
     @navigate="handleNavigateBookmark"
+    @edit="handleEditBookmark"
+    @delete="handleDeleteBookmark"
+    @retry="handleRetryBookmarks"
   />
-  <PdfSearchPanel v-else-if="activeTab === 'search'" :document-id="documentId" :active="active" />
   <PdfNotesPanel
     v-else
     :annotations="annotations"

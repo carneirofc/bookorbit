@@ -10,6 +10,7 @@
     "loading": "Yükleniyor...",
     "search": "Ara",
     "back": "Geri",
+    "openInNewTab": "Yeni sekmede aç",
     "next": "Sıradaki",
     "previous": "Önceki",
     "retry": "Tekrar Dene",
@@ -18,6 +19,10 @@
     "show": "Göster",
     "hide": "Gizle",
     "undo": "Geri Al",
+    "appStores": {
+      "appStore": "App Store'dan indirin",
+      "googlePlay": "Google Play'den indirin"
+    },
     "pagination": {
       "label": "Sayfalandırma",
       "pageOf": "Sayfa {page} / {totalPages}",
@@ -80,10 +85,13 @@
         "empty": "Hiçbir yönetici paylaşılan okuma profilinizi görüntülemedi.",
         "paginationLabel": "Profil erişim geçmişi sayfaları"
       },
+      "durationMinutes": "{count, plural, one {# dakika} other {# dakika}}",
+      "durationHours": "{count, plural, one {# saat} other {# saat}}",
       "unknownTitle": "İsimsiz kitap",
       "errors": {
         "load": "Paylaşım ayarları yüklenemedi.",
-        "save": "Paylaşım ayarları güncellenemedi."
+        "save": "Paylaşım ayarları güncellenemedi.",
+        "preview": "Paylaşılan profil önizlemesi yüklenemedi."
       }
     },
     "appearance": {
@@ -94,8 +102,107 @@
         "loadError": "Seçilen dil yüklenemedi",
         "saveError": "Dil terchileri kaydedilemedi"
       },
+      "pageTitle": "Ekran",
+      "pageSubtitle": "Temaları, kapakları, düzeni ve kitaplığınızın görünümünü kontrol edin.",
+      "mobileSummary": "Tema: {theme} • Vurgu: {accent} • Arka plan: {background}",
+      "themeMode": {
+        "light": "Aydınlık",
+        "dark": "Karanlık",
+        "system": "Sistem"
+      },
       "theme": {
+        "title": "Tema",
+        "style": {
+          "label": "Stil",
+          "hint": "Uygulamanın genel görünümü. Mod, vurgu, köşeler ve arka plan kendi ayarlarını korur.",
+          "bookorbit": {
+            "label": "BookOrbit",
+            "description": "Renkli yüzeyler, cam paneller ve tırnaklı başlıklar."
+          },
+          "nostalgia": {
+            "label": "Nostalji",
+            "description": "Nötr zeminler, sistem türü, düz paneller ve üst parlama."
+          }
+        },
+        "colorScheme": {
+          "label": "Renk Şeması",
+          "hint": "Aydınlık veya karanlık arayüz"
+        },
+        "surfacePalette": {
+          "label": "Yüzey",
+          "hint": "Panellerin ve kartların arkasındaki nötr zemin.",
+          "palettes": {
+            "onyx": "Oniks",
+            "carbon": "Karbon",
+            "neutral": "Nötr",
+            "zinc": "Çinko",
+            "iron": "Demir",
+            "steel": "Çelik",
+            "ash": "Kül",
+            "smoke": "Duman",
+            "charcoal": "Kömür",
+            "slate": "Arduvaz",
+            "midnight-blue": "Gece yarısı mavisi",
+            "ocean": "Okyanus",
+            "pine": "Çam",
+            "olive": "Zeytin yeşili",
+            "stone": "Taş",
+            "sepia": "Sepya",
+            "crimson": "Koyu Kırmızı",
+            "plum": "Mürdüm"
+          }
+        },
+        "topGlow": {
+          "label": "Üst ışık",
+          "hint": "Vurgu ışığının sayfaya ne kadar yayıldığıdır. Kapatmak için tamamen sola kaydırın.",
+          "hintSpill": "Vurgu ışığının ne kadar parlak olduğunu etkiler. %100’ü aştığında, ışığı altındaki kartlara da yansır. Kapatmak için kaydırıcıyı tamamen sola kaydırın.",
+          "value": "{value}%",
+          "off": "Kapat"
+        },
+        "glowTexture": {
+          "label": "Parlama dokusu",
+          "hint": "Üstteki parlamanın altındaki çizim. Işıltıyla birlikte giderek kaybolduğu için, daha uzun bir mesafeden bakıldığında çizimin daha fazla kısmı görünür.",
+          "options": {
+            "warp": "Yamult",
+            "starfield": "Yıldız alanı",
+            "constellations": "Takımyıldızlar",
+            "star-trails": "Yıldız yolları",
+            "milky-way": "Samanyolu",
+            "galaxy": "Galaksi",
+            "squares": "Kareler",
+            "none": "Yok"
+          }
+        },
         "accents": {
+          "grey": "Gri",
+          "scarlet": "Kırmızı",
+          "vermilion": "Parlak Kırmızı",
+          "rose": "Gül",
+          "copper": "Bakır",
+          "orange": "Turuncu",
+          "chartreuse": "Açık Yeşil",
+          "marigold": "Kadife",
+          "wasabi": "Vasabi",
+          "amber": "Kehribar",
+          "malachite": "Malakit",
+          "yellow": "Sarı",
+          "viridian": "Viridian",
+          "turquoise": "Turkuaz",
+          "lime": "Limon yeşili",
+          "green": "Yeşil",
+          "acid-green": "Asit yeşili",
+          "emerald": "Zümrüt",
+          "teal": "Deniz mavisi",
+          "electric-blue": "Elektrik Mavisi",
+          "cyan": "Camgöbeği",
+          "jade": "Yeşim",
+          "ultramarine": "Ultramarin",
+          "iris": "İris",
+          "purple": "Mor",
+          "blue": "Mavi",
+          "indigo": "Çivit",
+          "violet": "Menekşe",
+          "amethyst": "Ametist",
           "fuchsia": "Fuşya",
           "raspberry": "Ahududu",
           "pink": "Pembe",
@@ -137,7 +244,13 @@
         },
         "cornerRadius": {
           "label": "Köşe yuvarlaklığı",
-          "hint": "Kartların ve arayüz öğelerinin yuvarlaklığı"
+          "hint": "Kartların ve arayüz öğelerinin yuvarlaklığı",
+          "options": {
+            "sharp": "Keskin",
+            "default": "Varsayılan",
+            "rounded": "Yuvarlatılmış",
+            "pill": "Kapsül"
+          }
         },
         "surfaceBrightness": {
           "label": "Yüzey parlaklığı",
@@ -156,11 +269,94 @@
           "structural": "Yapısal",
           "ambient": "Ambiyans",
           "refractive": "Kırılma"
-        }
+        },
+        "syncSaveFailed": "Tema tercihleri kaydedilemedi"
       },
       "storage": {
         "title": "Görünüş tercihlerini kaydetme yeri",
-        "active": "Aktif"
+        "active": "Aktif",
+        "notAvailable": "Mevcut değil",
+        "device": {
+          "title": "Yalnızca bu cihaz",
+          "description": "Tercihleriniz tarayıcınızda kalır. Eğer cihaya göre farklı tasarım tercihleri arıyorsanız önerilir."
+        },
+        "account": {
+          "title": "Hesabım",
+          "description": "Tercihleriniz hesabınıza kaydedilir. Her cihazda aynı görünümü arıyorsanız önerilir."
+        },
+        "toasts": {
+          "synced": "Tercihleriniz şimdi eşitlenecektir",
+          "local": "Tercihleriniz bu cihazda kalacaktır"
+        },
+        "errors": {
+          "demoRestricted": "Deneme hesapları temaların depolanma modunu değiştiremez",
+          "update": "Depolama modunun güncellemesi başarısız oldu",
+          "generic": "Depolama modunun güncellenmesi esnasında bir hata meydana geldi"
+        }
+      },
+      "bookCovers": {
+        "title": "Kitap kapağı",
+        "coverSearch": {
+          "label": "Varsayılan kapak arama motoru",
+          "hint": "“Çevrimiçi kapak bul” penceresi açıldığında seçilen kaynağı seçin. Hesabınıza kaydedilir, böylece tüm cihazlarda geçerli olur.",
+          "loadError": "Varsayılan kapak arama motoru yüklenemedi",
+          "saveError": "Varsayılan kapak arama motoru kaydedilemedi"
+        },
+        "placeholderStyle": {
+          "title": "Placeholder tarzı",
+          "hint": "Kapak resmi olmayan kitaplar bu tarzda çizilir.",
+          "options": {
+            "bauhaus": "Bauhaus",
+            "constructivist": "Konstrüktivist",
+            "memphis": "Memphis",
+            "clothbound": "Ciltli",
+            "poster": "Poster",
+            "aurora": "Kuzey Işıkları",
+            "vista": "Manzara",
+            "marbled": "Mermer",
+            "paperback": "Ciltsiz"
+          }
+        },
+        "displayMode": {
+          "title": "Kapak görüntüleme modu",
+          "hint": "En-boy oranları farklı olduğunda gerçek kapakların kitap yuvalarına nasıl sığacağını belirler",
+          "blurredFit": {
+            "label": "Bulanık sığdır",
+            "hint": "Bütün kapağı buğulu bir arkaplan ile birlikte tamamen göster"
+          },
+          "fillCrop": {
+            "label": "Doldur",
+            "hint": "En-boy oranları farklı olduğunda kenarları kırparak yuvanın tamamını doldurun"
+          },
+          "naturalBottom": {
+            "label": "Doğal taban",
+            "hint": "Orjinal kapak oranlarını koruyup kapağı tabana sabitler"
+          }
+        },
+        "spine": {
+          "title": "Kitap sırtı görünümü",
+          "hint": "Stilize edilmiş bir kitap sırtı ve kapak kartlarına parlama efekti ekler",
+          "off": {
+            "label": "Kapalı",
+            "hint": "Kapaklarda sırt/parlama efektlerini kaldırın"
+          },
+          "subtle": {
+            "label": "Hafif",
+            "hint": "Görece hafif bir sırt ve parlaklık; varsayılan görünüme daha yakın"
+          },
+          "strong": {
+            "label": "Güçlü",
+            "hint": "Daha belirgin sırt ve parlaklık düzenlemeleri"
+          }
+        },
+        "showSpineOnComics": {
+          "label": "Çizgi romanlarda sırt göster",
+          "hint": "Sırt ve parıltı efektlerini çizgi romanlara da uygula (cbz, cbr, cb7)"
+        },
+        "detailCoverTint": {
+          "title": "Kapakta kitap ayrıntı rengi",
+          "hint": "Kitap ayrıntıları sayfasında, kapaktan alınan renkler, resim ve başlığın arka planında soluk bir şekilde görünür"
+        }
       }
     }
   }

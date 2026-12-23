@@ -1,7 +1,10 @@
 import { ref } from 'vue'
 import { toast } from 'vue-sonner'
 import { api } from '@/lib/api'
+import { i18n } from '@/i18n'
 import type { BookCard, CustomMetadataBookValue, ReadStatus } from '@bookorbit/types'
+import { patchCardIssue } from '@/features/series/lib/issue-patch'
+import { savePersonalRating } from '../lib/personal-rating'
 import type { ColumnId } from './tableColumnSchema'
 import { COLUMN_DEF_MAP, isCustomColumnId, parseCustomFieldId } from './tableColumnSchema'
 
@@ -12,7 +15,6 @@ const METADATA_FIELD_MAP: Partial<Record<ColumnId, string>> = {
   seriesIndex: 'seriesIndex',
   publishedYear: 'publishedYear',
   language: 'language',
-  rating: 'rating',
   genres: 'genres',
   tags: 'tags',
   subtitle: 'subtitle',
@@ -101,6 +103,9 @@ export function useTableCellEditor() {
           updatedReadStatus = { status, source: 'manual', startedAt: null, finishedAt: null, updatedAt: new Date().toISOString() }
         }
         onSuccess({ readStatus: updatedReadStatus })
+      } else if (columnId === 'rating') {
+        const { rating, ratingExact } = await savePersonalRating(bookId, newValue as number | null)
+        onSuccess({ rating, ratingExact: ratingExact ?? null })
       } else if (isCustomColumnId(columnId)) {
         const fieldId = parseCustomFieldId(columnId)
         if (fieldId === null) {
@@ -142,13 +147,20 @@ export function useTableCellEditor() {
         if (!res.ok) throw new Error(await getApiErrorMessage(res as Response))
         onSuccess(
           columnId === 'publishedYear'
-            ? ({ publishedDate: null, publishedYear: newValue as number | null } satisfies Partial<BookCard>)
-            : ({ [columnId as keyof BookCard]: newValue } as Partial<BookCard>),
+            ? ({
+                publishedDate: null,
+                publishedYear: newValue as number | null,
+                ...(currentBook && patchCardIssue(currentBook, { year: newValue as number | null })),
+              } satisfies Partial<BookCard>)
+            : ({
+                [columnId as keyof BookCard]: newValue,
+                ...(currentBook && columnId === 'seriesIndex' && patchCardIssue(currentBook, { number: newValue as string | null })),
+              } as Partial<BookCard>),
         )
       }
       if (activeCellKey.value === sourceCellKey) cancelCellIfActive(bookId, columnId)
     } catch (err) {
-      toast.error(getToastErrorMessage(err))
+      toast.error(columnId === 'rating' ? i18n.global.t('book.bulkActions.ratingFailed') : getToastErrorMessage(err))
       if (activeCellKey.value === sourceCellKey) cancelCellIfActive(bookId, columnId)
     } finally {
       isSaving.value = false

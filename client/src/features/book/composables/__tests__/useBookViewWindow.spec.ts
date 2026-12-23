@@ -1,4 +1,4 @@
-import { defineComponent, nextTick, ref } from 'vue'
+import { defineComponent, nextTick, ref, type Ref } from 'vue'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BookCard, BooksPage, GroupRule, JumpBucket, SortSpec } from '@bookorbit/types'
@@ -15,6 +15,7 @@ vi.mock('@/lib/api', () => ({
 
 vi.mock('../useBookEvents', () => ({
   useBookEvents: () => ({
+    onBooksChanged: () => () => undefined,
     onBookProgressChanged: (callback: () => void) => {
       bookEventsMock.progressChangedCallback = callback
       return () => undefined
@@ -22,6 +23,15 @@ vi.mock('../useBookEvents', () => ({
   }),
 }))
 
+const elementSizeMock = vi.hoisted(() => ({ height: null as unknown as Ref<number> }))
+
+vi.mock('@vueuse/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@vueuse/core')>()
+  const vue = await import('vue')
+  return { ...actual, useElementSize: () => ({ width: vue.ref(0), height: elementSizeMock.height }) }
+})
+
+import { SHARED_VIEW_SCOPE } from '@/lib/view-scope'
 import { BOOK_WINDOW_BLOCK_SIZE } from '../useBookWindow'
 import { useBookViewWindow } from '../useBookViewWindow'
 import { useEffectiveSeriesCollapse } from '../useEffectiveSeriesCollapse'
@@ -101,6 +111,7 @@ function setup(
     railEnabled?: boolean
     enabled?: boolean
     defaultSort?: SortSpec[]
+    collapseLinked?: boolean
   } = {},
 ) {
   const scopeId = ref<number | null>(options.scope === undefined ? 1 : options.scope)
@@ -121,6 +132,7 @@ function setup(
     q,
     enabled,
     defaultSort: options.defaultSort,
+    collapseLinked: options.collapseLinked,
   })
   return { win, scopeId, viewMode, railEnabled, enabled, collapsePreference, selectionMode, collapseEnabled, q }
 }
@@ -145,6 +157,8 @@ describe('useBookViewWindow', () => {
   beforeEach(() => {
     fetchMock.mockReset()
     bookEventsMock.progressChangedCallback = null
+    // Each test's views stay alive, so each gets its own height to move.
+    elementSizeMock.height = ref(0)
   })
 
   afterEach(() => {
@@ -215,6 +229,26 @@ describe('useBookViewWindow', () => {
 
     expect(fetchMock).not.toHaveBeenCalled()
     expect(win.total.value).toBe(0)
+  })
+
+  it('lists a page with no entity id under the shared scope, following the endpoint the host builds', async () => {
+    mockApi(3)
+    const lens = ref('missing:pages')
+    const win = useBookViewWindow({
+      scopeId: ref<typeof SHARED_VIEW_SCOPE>(SHARED_VIEW_SCOPE),
+      listEndpoint: () => `/api/v1/statistics/books/query?lens=${lens.value}`,
+      bucketsEndpoint: () => `/api/v1/statistics/books/jump-buckets?lens=${lens.value}`,
+      viewMode: ref('grid'),
+    })
+    await flush()
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/v1/statistics/books/query?lens=missing:pages'])
+    expect(win.total.value).toBe(3)
+
+    lens.value = 'missing:isbn'
+    await flush()
+
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/v1/statistics/books/query?lens=missing:isbn')
   })
 
   it('waits until enabled and sends only the prepared sort', async () => {
@@ -291,6 +325,22 @@ describe('useBookViewWindow', () => {
       q: 'dune',
       filter,
     })
+  })
+
+  it('asks the server to collapse linked books only when the view opts in', async () => {
+    mockApi(120)
+    const collapsed = setup({ collapseLinked: true })
+    await flush()
+
+    expect(collapsed.win.query.value).toMatchObject({ collapseLinked: true })
+    expect(listRequestBodies()[0]).toMatchObject({ collapseLinked: true, pagination: { page: 0 } })
+
+    fetchMock.mockClear()
+    const plain = setup()
+    await flush()
+
+    expect(plain.win.query.value).not.toHaveProperty('collapseLinked')
+    expect(listRequestBodies()[0]).not.toHaveProperty('collapseLinked')
   })
 
   it('reloads uncollapsed books for selection mode and restores collapse afterward', async () => {
@@ -404,6 +454,42 @@ describe('useBookViewWindow', () => {
     expect(listRequests()).toContain(1)
 
     win.releaseRailGutter()
+  })
+
+  it('asks for no buckets while a kept-alive view is hidden, and asks once when a resize settles', async () => {
+    vi.useFakeTimers()
+    elementSizeMock.height.value = 800
+    mockApi(250, [bucket('A', 0), bucket('B', 120)])
+    setup({ viewMode: 'grid' })
+    await flush()
+    await flush()
+    expect(jumpRequestCount()).toBe(1)
+
+    elementSizeMock.height.value = 0
+    await flush()
+    vi.advanceTimersByTime(1000)
+    await flush()
+    elementSizeMock.height.value = 800
+    await flush()
+    vi.advanceTimersByTime(1000)
+    await flush()
+    expect(jumpRequestCount()).toBe(1)
+
+    for (const height of [760, 720, 680, 640]) {
+      elementSizeMock.height.value = height
+      await flush()
+      vi.advanceTimersByTime(50)
+    }
+    await flush()
+    expect(jumpRequestCount()).toBe(1)
+
+    vi.advanceTimersByTime(300)
+    await flush()
+    expect(jumpRequestCount()).toBe(2)
+    const jumpBodies = fetchMock.mock.calls
+      .filter(([url]) => url.includes('jump-buckets'))
+      .map(([, init]) => JSON.parse(String(init?.body)) as { maxBuckets: number })
+    expect(jumpBodies.map((body) => body.maxBuckets)).toEqual([33, 26])
   })
 
   it('omits the shuffle seed until a sort tier is random', async () => {

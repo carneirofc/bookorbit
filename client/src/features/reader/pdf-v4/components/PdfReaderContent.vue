@@ -1,35 +1,41 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { AlertTriangle, ExternalLink, LoaderCircle } from '@lucide/vue'
-import type { DocumentState } from '@embedpdf/core'
-import { PdfErrorCode } from '@embedpdf/models'
-import { useAnnotationCapability } from '@embedpdf/plugin-annotation/vue'
-import { DocumentContent } from '@embedpdf/plugin-document-manager/vue'
-import { useRotate } from '@embedpdf/plugin-rotate/vue'
-import { ScrollStrategy, useScroll, useScrollCapability } from '@embedpdf/plugin-scroll/vue'
-import { useSelectionCapability } from '@embedpdf/plugin-selection/vue'
-import { SpreadMode, useSpread } from '@embedpdf/plugin-spread/vue'
-import { ZoomMode, useZoom, type ZoomLevel } from '@embedpdf/plugin-zoom/vue'
+import { AlertTriangle, ExternalLink } from '@lucide/vue'
+import { toast } from 'vue-sonner'
+import { DocumentGate, useDocument, usePageList } from '@embedpdf/vue/runtime'
+import { SelectionMenu } from '@embedpdf/vue/selection'
+import {
+  useScrollMetrics,
+  useStage,
+  useStageEvent,
+  useStageState,
+  type StageCapability,
+  type StageSettings,
+  type StageSettingsChangedEvent,
+} from '@embedpdf/vue/stage'
 import type { AnnotationItem, PdfReaderSettings } from '@bookorbit/types'
+import { formatNumber } from '@/i18n/formatters'
 import { useFullscreen } from '../../shared/composables/useFullscreen'
+import PdfLoading from './PdfLoading.vue'
 import PdfDocumentViewport from './PdfDocumentViewport.vue'
 import PdfPasswordPrompt from './PdfPasswordPrompt.vue'
 import PdfReaderSettingsPanel from './PdfReaderSettingsPanel.vue'
 import PdfReaderSidebar from './PdfReaderSidebar.vue'
 import PdfReaderToolbar from './PdfReaderToolbar.vue'
-import { fromRotation, safeExternalPdfUrl } from '../pdf-viewer-utils'
+import { toPageRange } from '../pdf-pagination'
+import { pdfSpaceKeyAction, planScreenScroll } from '../pdf-keyboard-scroll'
+import { fromStageZoom, fromStageZoomMode, pdfStageRules, toStageFlow, toStageSpread } from '../pdf-viewer-utils'
+import { usePdfBookmarks, type PdfPageBookmark } from '../composables/usePdfBookmarks'
 import { usePdfFullscreenChrome } from '../composables/usePdfFullscreenChrome'
 import { usePdfHighlights } from '../composables/usePdfHighlights'
 import { usePdfInteractionMode } from '../composables/usePdfInteractionMode'
-import { usePdfPagination } from '../composables/usePdfPagination'
-import { usePdfResponsiveSpread } from '../composables/usePdfResponsiveSpread'
 import { usePdfSidebarLayout, type PdfSidebarTab } from '../composables/usePdfSidebarLayout'
+import BookmarkEditDialog from '../../epub/components/BookmarkEditDialog.vue'
 import NoteDialog from '../../shared/components/NoteDialog.vue'
 import PdfSelectionPopup from './PdfSelectionPopup.vue'
 
 const props = defineProps<{
-  documentId: string
   bookId: number
   fileId: number
   initialPage: number | null
@@ -43,83 +49,137 @@ const { t } = useI18n()
 const emit = defineEmits<{
   back: []
   pageChange: [pageNumber: number, totalPages: number, restored: boolean]
+  /** The last page in view, also for a document that opens on its only page and never changes. */
+  pageShown: [pageNumber: number, totalPages: number]
   retry: []
   settingsChange: [patch: Partial<PdfReaderSettings>]
   startReading: []
 }>()
 
-const { state: scrollState, provides: scroll } = useScroll(() => props.documentId)
-const { provides: scrollCapability } = useScrollCapability()
-const { state: zoomState, provides: zoom } = useZoom(() => props.documentId)
-const { provides: spread } = useSpread(() => props.documentId)
-const { rotation, provides: rotate } = useRotate(() => props.documentId)
-const { isPanning, togglePan, activateTextSelection } = usePdfInteractionMode(() => props.documentId)
-const { provides: selectionCapability } = useSelectionCapability()
-const { provides: annotationCapability } = useAnnotationCapability()
+const stage = useStage()
+const { zoomLevel, zoomMode, currentPageIndex, pageCount, viewRotation } = useStageState()
+const { scrollTop, scrollHeight, clientHeight, scrollableY } = useScrollMetrics()
+const documentStatus = useDocument((document) => document.status)
+const documentPageCount = useDocument((document) => document.pageCount)
+const pages = usePageList()
+const documentReady = computed(() => documentStatus.value === 'ready' && documentPageCount.value > 0)
+const firstPictureShown = ref(false)
+const opening = computed(() => {
+  if (documentStatus.value === 'locked' || documentStatus.value === 'error') return false
+  return documentStatus.value !== 'ready' || (documentPageCount.value > 0 && !firstPictureShown.value)
+})
+
+function handlePresented() {
+  firstPictureShown.value = true
+}
+
+const { isPanning, togglePan, activateTextSelection } = usePdfInteractionMode()
 const { isFullscreen, isFullscreenSupported, toggleFullscreen } = useFullscreen()
 
 const sidebar = usePdfSidebarLayout()
 const settingsOpen = ref(false)
 const pendingExternalUrl = ref<URL | null>(null)
-const restoredInitialPage = ref(false)
-let restoringPage: number | null = null
-const viewerSurface = ref<HTMLElement | null>(null)
-const selectionPopup = ref<{ getElement: () => HTMLElement | null } | null>(null)
 const currentScrollMode = ref<PdfReaderSettings['scrollMode']>(props.settings.scrollMode)
 const currentSpreadPreference = ref<PdfReaderSettings['spread']>(props.settings.spread)
+const currentPageIndexes = ref<number[]>([])
+const editingBookmark = ref<PdfPageBookmark | null>(null)
+let initialPageRestored = false
+let restoringPage: number | null = null
 let previewingZoom = false
-const zoomPercent = computed(() => Math.round(zoomState.value.currentZoomLevel * 100))
-const currentZoomMode = computed<PdfReaderSettings['zoomMode']>(() => {
-  if (zoomState.value.zoomLevel === ZoomMode.FitPage) return 'fit-page'
-  if (zoomState.value.zoomLevel === ZoomMode.FitWidth) return 'fit-width'
-  if (zoomState.value.zoomLevel === ZoomMode.Automatic) return 'automatic'
-  return 'custom'
+let pointerFocusedElement: EventTarget | null = null
+
+const pageRange = computed(() => toPageRange(currentPageIndexes.value, currentPageIndex.value + 1, pageCount.value))
+const pageLabel = computed(() => {
+  const { start, end } = pageRange.value
+  const startLabel = pages.value[start - 1]?.label
+  const endLabel = pages.value[end - 1]?.label
+  if ((!startLabel || startLabel === String(start)) && (!endLabel || endLabel === String(end))) return null
+  if (start === end) return startLabel
+  return t('reader.pdf.toolbar.pageLabelRange', { start: startLabel || formatNumber(start), end: endLabel || formatNumber(end) })
 })
-const currentRotation = computed(() => fromRotation(rotation.value))
+const zoomPercent = computed(() => Math.round(zoomLevel.value * 100))
+const currentZoomMode = computed(() => fromStageZoomMode(zoomMode.value))
 const externalHost = computed(() => pendingExternalUrl.value?.hostname ?? '')
-const hasOpenUi = computed(() => sidebar.open.value || settingsOpen.value || pendingExternalUrl.value !== null)
+const visiblePageIndexes = computed(() => {
+  const { start, end } = pageRange.value
+  return Array.from({ length: end - start + 1 }, (_, offset) => start - 1 + offset)
+})
+const hasOpenUi = computed(() => sidebar.open.value || settingsOpen.value || pendingExternalUrl.value !== null || editingBookmark.value !== null)
 const {
   pinned: headerPinned,
   visible: headerVisible,
   reveal: revealHeader,
+  revealFromTop: revealHeaderFromTop,
+  trackPointer: trackHeaderPointer,
   togglePinned: toggleHeaderPinned,
 } = usePdfFullscreenChrome(isFullscreen, hasOpenUi)
-const {
-  pageRange,
-  getPageRange,
-  goToPage: handleGoToPage,
-  previousPage: handlePreviousPage,
-  nextPage: handleNextPage,
-  handleWheel: handleViewportWheel,
-  handleTouchStart,
-  handleTouchEnd,
-  handleTouchCancel,
-} = usePdfPagination({
-  mode: currentScrollMode,
-  scrollState,
-  scroll,
-  touchPageTurningEnabled: isPanning,
-  onActivity: revealHeader,
+const floatingHeader = computed(() => isFullscreen.value && !headerPinned.value)
+const highlights = usePdfHighlights({ bookId: props.bookId, fileId: props.fileId })
+const hasModalOpen = computed(() => pendingExternalUrl.value !== null || editingBookmark.value !== null || highlights.showNoteDialog.value)
+const bookmarks = usePdfBookmarks({
+  bookId: () => props.bookId,
+  fileId: () => props.fileId,
+  visiblePages: visiblePageIndexes,
 })
-const { apply: applyResponsiveSpread } = usePdfResponsiveSpread(viewerSurface, currentSpreadPreference, spread)
-const highlights = usePdfHighlights({
-  bookId: props.bookId,
-  fileId: props.fileId,
-  documentId: () => props.documentId,
-  getSurface: () => viewerSurface.value,
-  getPopup: () => selectionPopup.value?.getElement() ?? null,
-})
+
+// Every Stage call throws while no document is open: a button pressed during opening does nothing.
+function withStage(action: (capability: StageCapability) => void) {
+  try {
+    action(stage)
+  } catch {
+    return
+  }
+}
+
+function refreshPageRange() {
+  try {
+    currentPageIndexes.value = stage.listCurrentPages().map((page) => page.index)
+  } catch {
+    currentPageIndexes.value = []
+  }
+}
 
 function handleBack() {
   emit('back')
 }
 
+function handlePreviousPage() {
+  withStage((capability) => capability.previousPage())
+}
+
+function handleNextPage() {
+  withStage((capability) => capability.nextPage())
+}
+
+// Turning back lands on the end of the previous page, the way the Stage's own overscroll turn does,
+// so reading upward continues through that page instead of starting it over.
+function scrollByScreen(back: boolean) {
+  const plan = planScreenScroll(
+    { scrollTop: scrollTop.value, scrollHeight: scrollHeight.value, clientHeight: clientHeight.value, scrollableY: scrollableY.value },
+    back,
+  )
+  withStage((capability) => {
+    if (plan.action === 'scroll') capability.scrollBy({ top: plan.top })
+    else if (back) capability.previousPage({ arrivalAlign: { y: 'end' } })
+    else capability.nextPage()
+  })
+}
+
+function handleGoToPage(page: number) {
+  const clamped = Math.min(Math.max(page, 1), pageCount.value || 1)
+  withStage((capability) => capability.goToPage(clamped - 1))
+}
+
+function handleSelectPage(pageIndex: number) {
+  handleGoToPage(pageIndex + 1)
+}
+
 function handleZoomOut() {
-  zoom.value?.zoomOut()
+  withStage((capability) => capability.zoomOut())
 }
 
 function handleZoomIn() {
-  zoom.value?.zoomIn()
+  withStage((capability) => capability.zoomIn())
 }
 
 function handleToggleSidebar() {
@@ -195,47 +255,109 @@ function handleLoadMoreHighlights() {
   void highlights.loadMore()
 }
 
-function handleSelectionPopupResize() {
-  highlights.repositionPopup()
+async function loadBookmarks() {
+  await bookmarks.load()
+  if (bookmarks.loadError.value) toast.error(t('reader.toast.marksLoadFailed'))
+}
+
+function handleRetryBookmarks() {
+  void bookmarks.load()
+}
+
+async function toggleBookmark() {
+  const { action, ok } = await bookmarks.toggleVisible(t('reader.pdf.sidebar.page', { page: pageRange.value.start }))
+  if (ok) return
+  if (action === 'remove') toast.error(t('reader.toast.bookmarkDeleteFailed'))
+  else toast.error(t('reader.toast.bookmarkSaveFailed'))
+}
+
+function handleToggleBookmark() {
+  void toggleBookmark()
+}
+
+function handleNavigateBookmark(bookmark: PdfPageBookmark) {
+  handleSelectPage(bookmark.pageIndex)
+  if (sidebar.layout.value === 'sheet') sidebar.close()
+}
+
+function handleEditBookmark(bookmark: PdfPageBookmark) {
+  editingBookmark.value = bookmark
+}
+
+async function saveBookmarkEdit(id: number, title: string, note: string | null) {
+  if (!(await bookmarks.update(id, title, note))) toast.error(t('reader.toast.bookmarkUpdateFailed'))
+}
+
+function handleBookmarkEditSave(title: string, note: string | null) {
+  const bookmark = editingBookmark.value
+  editingBookmark.value = null
+  if (bookmark) void saveBookmarkEdit(bookmark.id, title, note)
+}
+
+function handleBookmarkEditCancel() {
+  editingBookmark.value = null
+}
+
+async function deleteBookmark(id: number) {
+  if (!(await bookmarks.remove(id))) toast.error(t('reader.toast.bookmarkDeleteFailed'))
+}
+
+function handleDeleteBookmark(id: number) {
+  void deleteBookmark(id)
 }
 
 function handleScrollMode(mode: PdfReaderSettings['scrollMode']) {
   currentScrollMode.value = mode
-  scroll.value?.setScrollStrategy(mode === 'horizontal' ? ScrollStrategy.Horizontal : ScrollStrategy.Vertical)
+  withStage((capability) => capability.updateSettings(toStageFlow(mode)))
   emit('settingsChange', { scrollMode: mode })
-  handleGoToPage(pageRange.value.start)
 }
 
 function handleSpread(mode: PdfReaderSettings['spread']) {
   currentSpreadPreference.value = mode
+  withStage((capability) => {
+    capability.setResponsiveRules(pdfStageRules(mode))
+    capability.updateSettings({ spread: toStageSpread(mode) })
+  })
   emit('settingsChange', { spread: mode })
-  if (mode === 'auto') applyResponsiveSpread()
-  else spread.value?.setSpreadMode(mode === 'odd' ? SpreadMode.Odd : mode === 'even' ? SpreadMode.Even : SpreadMode.None)
 }
 
 function handleZoom(mode: PdfReaderSettings['zoomMode'], scale?: number) {
-  let value: ZoomLevel = ZoomMode.FitPage
-  if (mode === 'fit-width') value = ZoomMode.FitWidth
-  if (mode === 'automatic') value = ZoomMode.Automatic
-  if (mode === 'custom') value = scale ?? zoomState.value.currentZoomLevel
-  zoom.value?.requestZoom(value)
+  withStage((capability) => {
+    if (mode === 'fit-width') capability.fitWidth()
+    else if (mode === 'automatic') capability.fitAutomatic()
+    else if (mode === 'custom') capability.zoomTo(scale ?? zoomLevel.value)
+    else capability.fitPage()
+    // A slider commit lands on the level its preview already set, which changes no setting.
+    saveZoom(capability.getSettings().zoom)
+  })
 }
 
 function handleZoomPreview(scale: number) {
   previewingZoom = true
   try {
-    zoom.value?.requestZoom(scale)
+    withStage((capability) => capability.zoomTo(scale))
   } finally {
     previewingZoom = false
   }
 }
 
+function rotateView(delta: 90 | -90) {
+  withStage((capability) => {
+    capability.rotateViewBy(delta)
+    emit('settingsChange', { rotation: capability.getViewRotation() })
+  })
+}
+
 function handleRotateBackward() {
-  rotate.value?.rotateBackward()
+  rotateView(-90)
 }
 
 function handleRotateForward() {
-  rotate.value?.rotateForward()
+  rotateView(90)
+}
+
+function handleExternalLink(url: URL) {
+  pendingExternalUrl.value = url
 }
 
 function handleCancelExternalLink() {
@@ -263,16 +385,83 @@ function resolveInitialPage(totalPages: number) {
   return Math.min(Math.max(page, 1), total)
 }
 
-function hasDocumentPages(documentState: DocumentState) {
-  return (documentState.document?.pageCount ?? 0) > 0
+// The Stage opens wherever the last navigation before it showed asked for, without scrolling
+// there, so the saved page is requested as soon as the document is ready.
+function restoreInitialPage() {
+  if (initialPageRestored) return
+  initialPageRestored = true
+  const page = resolveInitialPage(documentPageCount.value)
+  restoringPage = page
+  if (page > 1) withStage((capability) => capability.goToPage(page - 1, { behavior: 'instant' }))
+  refreshPageRange()
 }
 
-function handleReaderActivity() {
+function handlePageChanged() {
+  refreshPageRange()
+  if (!initialPageRestored) return
+  const range = pageRange.value
+  const restored = restoringPage !== null && range.start <= restoringPage && restoringPage <= range.end
+  restoringPage = null
+  emit('pageChange', range.end, pageCount.value, restored)
+}
+
+watch(
+  () => [pageRange.value.end, pageCount.value] as const,
+  ([end, total]) => {
+    if (initialPageRestored && total > 0) emit('pageShown', end, total)
+  },
+)
+
+function saveZoom(zoom: StageSettings['zoom']) {
+  const patch = fromStageZoom(zoom)
+  if (!patch) return
+  const { zoomMode, customScale } = props.settings
+  if (patch.zoomMode === zoomMode && (zoomMode !== 'custom' || patch.customScale === customScale)) return
+  emit('settingsChange', patch)
+}
+
+// The zoom setting, not onZoomChanged: a step zoom moves the camera before it turns a fit mode
+// into a level, so the zoom event still names the fit mode.
+function handleStageSettingsChanged(event: StageSettingsChangedEvent) {
+  refreshPageRange()
+  if (!previewingZoom && event.changedKeys.includes('zoom')) saveZoom(event.settings.zoom)
+}
+
+// A touch only produces a pointermove while dragging, which is reading, not reaching for the toolbar.
+function handlePointerMove(event: PointerEvent) {
+  if (event.pointerType === 'touch') return
+  trackHeaderPointer(event.clientY)
+}
+
+function handlePointerDown(event: PointerEvent) {
+  revealHeaderFromTop(event.clientY)
+}
+
+function handleToolbarKeydown() {
   revealHeader()
+}
+
+// Chromium reports every focused element as :focus-visible once a key arrives, so whether a pointer
+// or the keyboard moved focus is read when focus arrives.
+function handleFocusIn(event: FocusEvent) {
+  const target = event.target
+  pointerFocusedElement = target instanceof Element && !target.matches(':focus-visible') ? target : null
+}
+
+function handleScreenScrollKey(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || hasModalOpen.value) return false
+  const target = event.target
+  const action = pdfSpaceKeyAction(target, target === pointerFocusedElement)
+  if (action === 'ignore') return false
+  event.preventDefault()
+  if (action === 'release-and-scroll' && target instanceof HTMLElement) target.blur()
+  scrollByScreen(event.shiftKey)
+  return true
 }
 
 function handleKeydown(event: KeyboardEvent) {
-  revealHeader()
+  if (!documentReady.value) return
+  if (event.key === 'Tab') revealHeader()
   const target = event.target as HTMLElement | null
   const editing = target?.matches('input, textarea, select, button, a, [role="button"], [role="menuitem"], [contenteditable="true"]') === true
 
@@ -281,11 +470,8 @@ function handleKeydown(event: KeyboardEvent) {
     sidebar.selectTab('search')
     return
   }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && !editing) {
-    selectionCapability.value?.forDocument(props.documentId).copyToClipboard()
-    return
-  }
-  if (editing) return
+  if (event.key === ' ' && handleScreenScrollKey(event)) return
+  if (editing || editingBookmark.value) return
 
   if (event.key === 'Escape') {
     if (pendingExternalUrl.value) handleCancelExternalLink()
@@ -303,7 +489,7 @@ function handleKeydown(event: KeyboardEvent) {
     handleGoToPage(1)
   } else if (event.key === 'End') {
     event.preventDefault()
-    handleGoToPage(scrollState.value.totalPages)
+    handleGoToPage(pageCount.value)
   } else if (event.key === '+' || event.key === '=') {
     event.preventDefault()
     handleZoomIn()
@@ -313,8 +499,25 @@ function handleKeydown(event: KeyboardEvent) {
   } else if (event.key === '0') {
     event.preventDefault()
     handleZoom(currentZoomMode.value === 'custom' ? 'fit-page' : currentZoomMode.value)
+  } else if (event.key.toLowerCase() === 'b' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault()
+    handleToggleBookmark()
   }
 }
+
+useStageEvent((capability) => capability.onPageChanged, handlePageChanged)
+useStageEvent((capability) => capability.onZoomChanged, refreshPageRange)
+useStageEvent((capability) => capability.onSettingsChanged, handleStageSettingsChanged)
+
+watch(
+  documentStatus,
+  (status) => {
+    if (status === 'ready') restoreInitialPage()
+  },
+  { immediate: true },
+)
+
+watch([() => props.bookId, () => props.fileId], () => void loadBookmarks(), { immediate: true })
 
 watch(
   () => props.settings.scrollMode,
@@ -327,110 +530,30 @@ watch(
   () => props.settings.spread,
   (mode) => {
     currentSpreadPreference.value = mode
-    if (mode === 'auto') applyResponsiveSpread()
   },
-)
-
-watch(
-  scrollCapability,
-  (capability, _previous, onCleanup) => {
-    if (!capability) return
-    const unsubscribeLayout = capability.onLayoutReady((event) => {
-      if (event.documentId !== props.documentId || !event.isInitial) return
-      highlights.renderAll()
-      if (restoredInitialPage.value) return
-      const page = resolveInitialPage(event.totalPages)
-      restoredInitialPage.value = true
-      if (page > 1) {
-        restoringPage = page
-        // Instant, because a fit zoom refits on the first viewport resize (a classic scrollbar
-        // appearing) from the current offset, which cancels a smooth scroll that has not started
-        // and strands the reader on page 1, so the next scroll saves page 1 over the position.
-        scroll.value?.scrollToPage({ pageNumber: page, behavior: 'instant' })
-      }
-    })
-    const unsubscribePage = capability.onPageChange((event) => {
-      if (event.documentId !== props.documentId || !restoredInitialPage.value) return
-      const restored = event.pageNumber === restoringPage
-      restoringPage = null
-      const range = getPageRange(event.pageNumber, event.totalPages)
-      emit('pageChange', range.end, event.totalPages, restored)
-    })
-    onCleanup(() => {
-      unsubscribeLayout()
-      unsubscribePage()
-    })
-  },
-  { immediate: true },
-)
-
-watch(
-  zoom,
-  (scope, _previous, onCleanup) => {
-    if (!scope) return
-    const unsubscribe = scope.onZoomChange((event) => {
-      if (previewingZoom) return
-      if (event.level === ZoomMode.FitPage) emit('settingsChange', { zoomMode: 'fit-page' })
-      else if (event.level === ZoomMode.FitWidth) emit('settingsChange', { zoomMode: 'fit-width' })
-      else if (event.level === ZoomMode.Automatic) emit('settingsChange', { zoomMode: 'automatic' })
-      else emit('settingsChange', { zoomMode: 'custom', customScale: event.newZoom })
-    })
-    onCleanup(unsubscribe)
-  },
-  { immediate: true },
-)
-
-watch(
-  spread,
-  (scope, _previous, onCleanup) => {
-    if (!scope) return
-    const unsubscribe = scope.onSpreadChange((mode) => {
-      if (currentSpreadPreference.value === 'auto') return
-      emit('settingsChange', { spread: mode === SpreadMode.Odd ? 'odd' : mode === SpreadMode.Even ? 'even' : 'none' })
-    })
-    onCleanup(unsubscribe)
-  },
-  { immediate: true },
-)
-
-watch(
-  rotate,
-  (scope, _previous, onCleanup) => {
-    if (!scope) return
-    const unsubscribe = scope.onRotateChange((value) => emit('settingsChange', { rotation: fromRotation(value) }))
-    onCleanup(unsubscribe)
-  },
-  { immediate: true },
-)
-
-watch(
-  annotationCapability,
-  (capability, _previous, onCleanup) => {
-    if (!capability) return
-    const unsubscribe = capability.forDocument(props.documentId).onNavigate((event) => {
-      if (event.result.outcome !== 'uri') return
-      pendingExternalUrl.value = safeExternalPdfUrl(event.result.uri)
-    })
-    onCleanup(unsubscribe)
-  },
-  { immediate: true },
 )
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('focusin', handleFocusIn)
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('focusin', handleFocusIn)
 })
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col overflow-hidden bg-background" @mousemove="handleReaderActivity" @pointerdown="handleReaderActivity">
+  <div class="relative flex h-full min-h-0 flex-col overflow-hidden bg-background" @pointermove="handlePointerMove" @pointerdown="handlePointerDown">
+    <PdfLoading v-if="opening" />
     <PdfReaderToolbar
+      v-if="documentReady"
+      :inert="opening || undefined"
       v-show="headerVisible"
       :current-page-start="pageRange.start"
       :current-page-end="pageRange.end"
-      :total-pages="scrollState.totalPages"
+      :page-label="pageLabel"
+      :total-pages="pageCount"
       :zoom-percent="zoomPercent"
       :sidebar-open="sidebar.open.value"
       :show-sidebar-toggle="sidebar.layout.value === 'sheet'"
@@ -439,7 +562,9 @@ onUnmounted(() => {
       :fullscreen="isFullscreen"
       :fullscreen-supported="isFullscreenSupported"
       :header-pinned="headerPinned"
+      :bookmarked="bookmarks.currentBookmarked.value"
       :peek-mode="props.peekMode"
+      @keydown="handleToolbarKeydown"
       @back="handleBack"
       @previous-page="handlePreviousPage"
       @next-page="handleNextPage"
@@ -451,6 +576,7 @@ onUnmounted(() => {
       @select-tool="handleSelectTool"
       @toggle-fullscreen="toggleFullscreen"
       @toggle-header-pin="toggleHeaderPinned"
+      @toggle-bookmark="handleToggleBookmark"
       @update:settings-open="handleSettingsOpen"
       @start-reading="handleStartReading"
     >
@@ -458,9 +584,9 @@ onUnmounted(() => {
         <PdfReaderSettingsPanel
           :scroll-mode="currentScrollMode"
           :spread="currentSpreadPreference"
-          :rotation="currentRotation"
+          :rotation="viewRotation"
           :zoom-mode="currentZoomMode"
-          :custom-scale="zoomState.currentZoomLevel"
+          :custom-scale="zoomLevel"
           @preview-zoom="handleZoomPreview"
           @set-scroll-mode="handleScrollMode"
           @set-spread="handleSpread"
@@ -471,53 +597,50 @@ onUnmounted(() => {
       </template>
     </PdfReaderToolbar>
 
-    <div class="relative flex min-h-0 flex-1 overflow-hidden">
+    <div :inert="opening || undefined" class="relative flex min-h-0 flex-1 overflow-hidden">
       <PdfReaderSidebar
-        :document-id="props.documentId"
+        v-if="documentReady"
+        :floating-header="floatingHeader"
         :active-tab="sidebar.activeTab.value"
         :open="sidebar.open.value"
         :layout="sidebar.layout.value"
         :width="sidebar.width.value"
+        :current-page="currentPageIndex + 1"
+        :total-pages="pageCount"
         :annotations="highlights.annotations.value"
         :load-error="highlights.loadError.value"
         :loading="highlights.loading.value"
         :loading-more="highlights.loadingMore.value"
         :has-more="highlights.hasMore.value"
+        :bookmarks="bookmarks.bookmarks.value"
+        :visible-pages="visiblePageIndexes"
+        :bookmarks-loading="bookmarks.loading.value"
+        :bookmarks-load-error="bookmarks.loadError.value"
         @close="handleSidebarClose"
         @update:active-tab="handleSidebarTab"
         @update:width="handleSidebarWidth"
+        @select-page="handleSelectPage"
         @navigate-highlight="handleNavigateHighlight"
         @delete-highlight="handleDeleteHighlight"
         @retry-highlights="handleRetryHighlights"
         @load-more-highlights="handleLoadMoreHighlights"
+        @navigate-bookmark="handleNavigateBookmark"
+        @edit-bookmark="handleEditBookmark"
+        @delete-bookmark="handleDeleteBookmark"
+        @retry-bookmarks="handleRetryBookmarks"
       />
 
-      <div
-        ref="viewerSurface"
-        class="relative min-w-0 flex-1 overflow-hidden"
-        @wheel="handleViewportWheel"
-        @touchstart="handleTouchStart"
-        @touchend="handleTouchEnd"
-        @touchcancel="handleTouchCancel"
-      >
-        <DocumentContent :document-id="props.documentId">
-          <template #default="{ documentState, isLoading, isError, isLoaded }">
-            <div v-if="isLoading" class="absolute inset-0 flex items-center justify-center bg-background">
-              <div class="flex flex-col items-center gap-3 text-muted-foreground" role="status" aria-live="polite">
-                <LoaderCircle :size="28" class="animate-spin text-primary" />
-                <span class="text-sm">{{ t('reader.pdf.loading') }}</span>
-              </div>
-            </div>
-            <PdfPasswordPrompt
-              v-else-if="isError && documentState.errorCode === PdfErrorCode.Password"
-              :document-state="documentState"
-              @back="handleBack"
-            />
-            <div v-else-if="isError" class="absolute inset-0 flex items-center justify-center p-6">
+      <div class="relative min-w-0 flex-1 overflow-hidden">
+        <DocumentGate>
+          <template #locked="{ document }">
+            <PdfPasswordPrompt :document="document" @back="handleBack" />
+          </template>
+          <template #error="{ document }">
+            <div class="absolute inset-0 flex items-center justify-center p-6">
               <div class="max-w-sm text-center">
                 <AlertTriangle :size="30" class="mx-auto mb-3 text-destructive" />
                 <p class="mb-2 text-sm font-medium text-foreground">{{ t('reader.pdf.openError') }}</p>
-                <p class="text-xs text-muted-foreground">{{ documentState.error || t('reader.pdf.loadFallback') }}</p>
+                <p class="text-xs text-muted-foreground">{{ document.error.message || t('reader.pdf.loadFallback') }}</p>
                 <div class="mt-4 flex justify-center gap-2">
                   <button
                     class="rounded-md border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground"
@@ -531,41 +654,49 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
-            <div v-else-if="isLoaded && !hasDocumentPages(documentState)" class="absolute inset-0 flex items-center justify-center p-6">
-              <div class="max-w-sm text-center">
-                <AlertTriangle :size="30" class="mx-auto mb-3 text-destructive" />
-                <p class="mb-2 text-sm font-medium text-foreground">{{ t('reader.pdf.noPages') }}</p>
-                <p class="text-xs text-muted-foreground">{{ t('reader.pdf.noPagesHint') }}</p>
-                <div class="mt-4 flex justify-center gap-2">
-                  <button
-                    class="rounded-md border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground"
-                    @click="handleBack"
-                  >
-                    {{ t('reader.header.goBack') }}
-                  </button>
-                  <button class="rounded-md bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground" @click="handleRetryDocument">
-                    {{ t('reader.retry') }}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <PdfDocumentViewport v-else-if="isLoaded" :document-id="props.documentId" />
           </template>
-        </DocumentContent>
-        <PdfSelectionPopup
-          ref="selectionPopup"
-          :visible="highlights.popupVisible.value"
-          :position="highlights.popupPosition.value"
-          :show-below="highlights.popupShowBelow.value"
-          :selected-text="highlights.selectedText.value"
-          :overlapping-annotation-id="highlights.overlappingAnnotationId.value"
-          :disabled="highlights.isSaving.value"
-          @highlight="handleHighlightAction"
-          @note="handleHighlightNote"
-          @delete-annotation="handleDeleteHighlight"
-          @dismiss="handleHighlightDismiss"
-          @resize="handleSelectionPopupResize"
-        />
+          <div v-if="documentPageCount === 0" class="absolute inset-0 flex items-center justify-center p-6">
+            <div class="max-w-sm text-center">
+              <AlertTriangle :size="30" class="mx-auto mb-3 text-destructive" />
+              <p class="mb-2 text-sm font-medium text-foreground">{{ t('reader.pdf.noPages') }}</p>
+              <p class="text-xs text-muted-foreground">{{ t('reader.pdf.noPagesHint') }}</p>
+              <div class="mt-4 flex justify-center gap-2">
+                <button
+                  class="rounded-md border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground"
+                  @click="handleBack"
+                >
+                  {{ t('reader.header.goBack') }}
+                </button>
+                <button class="rounded-md bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground" @click="handleRetryDocument">
+                  {{ t('reader.retry') }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <PdfDocumentViewport
+            v-else
+            :annotations="highlights.annotations.value"
+            :paged="currentScrollMode === 'page'"
+            @presented="handlePresented"
+            @retry="handleRetryDocument"
+            @external-link="handleExternalLink"
+          >
+            <template #overlay>
+              <SelectionMenu placement="top" :gap="8">
+                <PdfSelectionPopup
+                  :visible="highlights.popupVisible.value"
+                  :selected-text="highlights.selectedText.value"
+                  :overlapping-annotation-id="highlights.overlappingAnnotationId.value"
+                  :disabled="highlights.isSaving.value"
+                  @highlight="handleHighlightAction"
+                  @note="handleHighlightNote"
+                  @delete-annotation="handleDeleteHighlight"
+                  @dismiss="handleHighlightDismiss"
+                />
+              </SelectionMenu>
+            </template>
+          </PdfDocumentViewport>
+        </DocumentGate>
       </div>
     </div>
 
@@ -601,6 +732,14 @@ onUnmounted(() => {
       @update:modelValue="handleHighlightNoteText"
       @save="handleHighlightSaveNote"
       @cancel="handleHighlightCancelNote"
+    />
+
+    <BookmarkEditDialog
+      v-if="editingBookmark"
+      :title="editingBookmark.title"
+      :note="editingBookmark.note"
+      @save="handleBookmarkEditSave"
+      @cancel="handleBookmarkEditCancel"
     />
   </div>
 </template>

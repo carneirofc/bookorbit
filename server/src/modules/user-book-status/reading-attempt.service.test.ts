@@ -42,25 +42,26 @@ describe('ReadingAttemptService', () => {
         occurredOn: '2026-07-12',
         origin: 'kobo',
         progress: 25,
+        readingThreshold: 5,
         finishThreshold: 98,
         strongRereadEvidence: false,
-        meaningfulActivity: false,
       }),
     ).resolves.toBeNull();
     expect(fake.rows).toHaveLength(1);
   });
 
   describe('sessions a device delivers after its finished state closed the read', () => {
-    const lateActivity = (occurredOn: string, progress = 64, strongRereadEvidence = false) =>
+    const lateActivity = (occurredOn: string, progress = 64, openingSession = false) =>
       service.recordActivity({
         userId: 1,
         bookId: 10,
         occurredOn,
         origin: 'bookorbit',
         progress,
+        readingThreshold: 5,
         finishThreshold: 98,
-        strongRereadEvidence,
-        meaningfulActivity: true,
+        strongRereadEvidence: false,
+        openingSession,
         timeZone: 'America/Chicago',
       });
     const finished = (startedOn: string | null) =>
@@ -75,11 +76,18 @@ describe('ReadingAttemptService', () => {
       expect(fake.repo.attachBackfilledSessions).toHaveBeenCalledWith({}, 1, 10, read.id, 'America/Chicago', '2026-10-11', '2026-10-17');
     });
 
-    it('does not open a second completed read when the late session is already at the finish', async () => {
+    it.each(['2026-10-17', '2026-10-18'])('does not open a second completed read from a finishing session on %s', async (occurredOn) => {
       await finished('2026-10-11');
 
-      await expect(lateActivity('2026-10-17', 100)).resolves.toBeNull();
+      await expect(lateActivity(occurredOn, 100, true)).resolves.toBeNull();
 
+      expect(fake.rows).toHaveLength(1);
+    });
+
+    it('does not open a reread from a later session that started near the end', async () => {
+      await finished('2026-10-11');
+
+      await expect(lateActivity('2026-10-18', 87.96)).resolves.toBeNull();
       expect(fake.rows).toHaveLength(1);
     });
 
@@ -100,10 +108,10 @@ describe('ReadingAttemptService', () => {
       expect(fake.repo.attachBackfilledSessions).not.toHaveBeenCalled();
     });
 
-    it('still opens a reread from activity after the finish day', async () => {
+    it('still opens a reread below the start threshold from an opening session after the finish day', async () => {
       await finished('2026-10-11');
 
-      await expect(lateActivity('2026-10-18')).resolves.toMatchObject({ status: 'rereading' });
+      await expect(lateActivity('2026-10-18', 1, true)).resolves.toMatchObject({ status: 'rereading' });
       expect(fake.rows).toHaveLength(2);
     });
   });
@@ -126,10 +134,10 @@ describe('ReadingAttemptService', () => {
       bookId: 10,
       occurredOn: '2026-07-12',
       origin: 'kobo',
-      progress: 25,
+      progress: 1,
+      readingThreshold: 5,
       finishThreshold: 98,
       strongRereadEvidence: true,
-      meaningfulActivity: false,
     });
 
     expect(result?.status).toBe('rereading');
@@ -156,9 +164,9 @@ describe('ReadingAttemptService', () => {
       occurredOn: '2026-07-12',
       origin: 'kobo',
       progress: 99,
+      readingThreshold: 5,
       finishThreshold: 98,
       strongRereadEvidence: true,
-      meaningfulActivity: false,
     });
 
     expect(result?.status).toBe('read');
@@ -185,14 +193,35 @@ describe('ReadingAttemptService', () => {
       occurredOn: '2026-07-12',
       origin: 'bookorbit',
       progress: 99,
+      readingThreshold: 5,
       finishThreshold: 98,
       strongRereadEvidence: false,
-      meaningfulActivity: true,
     });
 
     expect(result?.status).toBe('read');
     expect(fake.rows).toHaveLength(1);
     expect(fake.rows[0]).toMatchObject({ outcome: 'completed', endedOn: '2026-07-12' });
+  });
+
+  it.each([
+    { progress: 0.94, threshold: 0.95, starts: false },
+    { progress: Math.fround(0.95), threshold: 0.95, starts: true },
+    { progress: 4.999995, threshold: 5, starts: false },
+    { progress: 0, threshold: 0, starts: true },
+  ])('applies the first-read boundary at $progress% with a $threshold% threshold', async ({ progress, threshold, starts }) => {
+    const result = await service.recordActivity({
+      userId: 1,
+      bookId: 10,
+      occurredOn: '2026-07-12',
+      origin: 'bookorbit',
+      progress,
+      readingThreshold: threshold,
+      finishThreshold: 98,
+      strongRereadEvidence: false,
+    });
+
+    expect(result?.status ?? null).toBe(starts ? 'reading' : null);
+    expect(fake.rows).toHaveLength(starts ? 1 : 0);
   });
 
   it.each([
@@ -205,9 +234,9 @@ describe('ReadingAttemptService', () => {
       occurredOn: '2026-07-12',
       origin: 'bookorbit',
       progress,
+      readingThreshold: 5,
       finishThreshold: 99.95,
       strongRereadEvidence: false,
-      meaningfulActivity: true,
     });
 
     expect(result?.status).toBe(expectedStatus);
@@ -430,10 +459,114 @@ describe('ReadingAttemptService', () => {
     expect(result.status).toBe('on_hold');
   });
 
+  describe('activity reported for a book on hold', () => {
+    // The fake repository records every status at 2026-07-12T12:00Z.
+    const report = (activity: { occurredAt?: Date; positionUnchanged?: boolean; progress?: number }) =>
+      service.recordActivity({
+        userId: 1,
+        bookId: 10,
+        occurredOn: '2026-07-12',
+        origin: 'koreader',
+        progress: 45,
+        readingThreshold: 5,
+        finishThreshold: 98,
+        strongRereadEvidence: false,
+        ...activity,
+      });
+
+    beforeEach(async () => {
+      await service.applyManualStatus(1, 10, 'on_hold', undefined, undefined, '2026-07-12');
+    });
+
+    it.each([
+      ['reading from before the hold', { occurredAt: new Date('2026-07-12T11:59:59.000Z') }],
+      ['a finish from before the hold', { occurredAt: new Date('2026-07-12T11:59:59.000Z'), progress: 100 }],
+      ['the place it was already at', { occurredAt: new Date('2026-07-12T12:05:00.000Z'), positionUnchanged: true }],
+    ])('stays on hold for %s', async (_label, activity) => {
+      await expect(report(activity)).resolves.toBeNull();
+
+      expect(fake.projections.at(-1)?.status).toBe('on_hold');
+      expect(fake.rows).toHaveLength(1);
+      expect(fake.rows[0]).toMatchObject({ outcome: null, endedOn: null });
+    });
+
+    it('resumes the same read when reading continues after the hold', async () => {
+      const result = await report({ occurredAt: new Date('2026-07-12T12:05:00.000Z') });
+
+      expect(result?.status).toBe('reading');
+      expect(fake.rows).toHaveLength(1);
+    });
+  });
+
   it('rejects an end date before the start date', async () => {
     await expect(service.createHistorical(1, 10, { startedOn: '2026-07-12', endedOn: '2026-07-01', outcome: 'completed' })).rejects.toBeInstanceOf(
       BadRequestException,
     );
+  });
+
+  it('lists each read with its own CAWPILE scores and no raw score columns', async () => {
+    const base = {
+      id: 1,
+      bookId: 10,
+      startedOn: '2026-01-01',
+      endedOn: '2026-01-10',
+      outcome: 'completed' as const,
+      origin: 'manual' as const,
+      externalProvider: null,
+      externalId: null,
+      totalSessions: 2,
+      totalSeconds: 600,
+      createdAt: new Date('2026-01-10T00:00:00.000Z'),
+      updatedAt: new Date('2026-01-10T00:00:00.000Z'),
+    };
+    const unscored = {
+      cawpileVariant: null,
+      cawpileC: null,
+      cawpileA: null,
+      cawpileW: null,
+      cawpileP: null,
+      cawpileI: null,
+      cawpileL: null,
+      cawpileE: null,
+    };
+    const scored = { cawpileVariant: 'fiction' as const, cawpileC: 9, cawpileA: 8, cawpileW: 9, cawpileP: 7, cawpileI: 8, cawpileL: 8, cawpileE: 10 };
+    fake.repo.list.mockResolvedValueOnce({
+      items: [
+        { ...base, rating: 4, ratingExact: null, ...scored },
+        { ...base, id: 2, rating: 2, ratingExact: null, ...unscored },
+      ],
+      total: 2,
+    } as never);
+
+    const { items } = await service.list(1, 10);
+
+    expect(items.map((item) => item.cawpile)).toEqual([
+      { variant: 'fiction', scores: { c: 9, a: 8, w: 9, p: 7, i: 8, l: 8, e: 10 }, score: 8.4 },
+      null,
+    ]);
+    expect(items.map((item) => item.rating)).toEqual([4, 2]);
+    expect(Object.keys(items[0]!).filter((key) => key.startsWith('cawpile') && key !== 'cawpile')).toEqual([]);
+  });
+
+  it('answers an edited read without raw score columns', async () => {
+    const created = await service.createHistorical(1, 10, { startedOn: '2026-01-01', endedOn: '2026-01-10', outcome: 'completed' });
+    Object.assign(fake.rows[0]!, {
+      cawpileVariant: 'nonfiction',
+      cawpileC: 5,
+      cawpileA: 5,
+      cawpileW: 5,
+      cawpileP: 5,
+      cawpileI: 5,
+      cawpileL: 5,
+      cawpileE: 5,
+      cawpileScoreTenths: 50,
+    });
+
+    const updated = await service.update(1, 10, created.id, { startedOn: '2026-01-02' });
+
+    expect(created.cawpile).toBeNull();
+    expect(updated.cawpile).toEqual({ variant: 'nonfiction', scores: { c: 5, a: 5, w: 5, p: 5, i: 5, l: 5, e: 5 }, score: 5 });
+    expect(Object.keys(updated).filter((key) => key.startsWith('cawpile') && key !== 'cawpile')).toEqual([]);
   });
 
   it('returns not found when deleting an inaccessible attempt', async () => {
@@ -502,9 +635,9 @@ describe('ReadingAttemptService', () => {
         occurredOn: '2026-07-12',
         origin: 'kobo',
         progress: 100,
+        readingThreshold: 5,
         finishThreshold: 98,
         strongRereadEvidence: false,
-        meaningfulActivity: true,
       });
 
       expect(active.endedOn).toBe('2026-11-01');
@@ -527,6 +660,120 @@ describe('ReadingAttemptService', () => {
 
       expect(active).toMatchObject({ startedOn: '2026-11-01', endedOn: null, outcome: null });
       expect(fake.repo.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sessions stored before their finished read existed (#2656)', () => {
+    const inferStart = (startedOn: string) =>
+      fake.repo.inferStarts.mockImplementation((_tx: unknown, _userId: unknown, _bookId: unknown, ids: unknown) => {
+        const inferred = fake.rows.filter((row) => (ids as number[]).includes(row.id) && row.startedOn === null);
+        for (const row of inferred) row.startedOn = startedOn;
+        return Promise.resolve(inferred.map((row) => ({ id: row.id, startedOn })));
+      });
+
+    beforeEach(() => {
+      fake.repo.linkSessionsToRead.mockResolvedValue(42);
+    });
+
+    it('files them under a read a device reports finished and takes its start from the earliest', async () => {
+      inferStart('2026-06-24');
+
+      const result = await service.applyManualStatus(1, 10, 'read', undefined, '2026-09-02', '2026-09-19', { timeZone: 'Europe/Warsaw' });
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledWith({}, 1, 10, fake.rows[0]!.id, 'Europe/Warsaw');
+      expect(fake.repo.inferStarts).toHaveBeenCalledWith({}, 1, 10, [fake.rows[0]!.id], 'Europe/Warsaw');
+      expect(fake.repo.findUserTimeZone).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ status: 'read', startedAt: '2026-06-24', finishedAt: '2026-09-02' });
+      expect(fake.projections.at(-1)?.startedAt).toEqual(new Date('2026-06-24T00:00:00.000Z'));
+    });
+
+    it("looks up the reader's timezone when the caller has none", async () => {
+      fake.repo.findUserTimeZone.mockResolvedValue('America/Chicago');
+
+      await service.applyManualStatus(1, 10, 'read', undefined, '2026-09-02', '2026-09-19');
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledWith({}, 1, 10, fake.rows[0]!.id, 'America/Chicago');
+    });
+
+    it('keeps a start the caller stated, empty or not', async () => {
+      await service.applyManualStatus(1, 10, 'read', null, '2026-09-02', '2026-09-19', { timeZone: 'UTC' });
+      await service.applyManualStatus(1, 11, 'read', '2026-08-01', '2026-09-02', '2026-09-19', { timeZone: 'UTC' });
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledTimes(2);
+      expect(fake.repo.inferStarts).not.toHaveBeenCalled();
+      expect(fake.rows.map((row) => row.startedOn)).toEqual([null, '2026-08-01']);
+    });
+
+    it('leaves reads alone when a status repeats without changing them', async () => {
+      await service.applyManualStatus(1, 10, 'read', undefined, '2026-09-02', '2026-09-19', { timeZone: 'UTC' });
+      fake.repo.linkSessionsToRead.mockClear();
+
+      await service.applyManualStatus(1, 10, 'read', undefined, undefined, '2026-09-20', { timeZone: 'UTC' });
+
+      expect(fake.repo.linkSessionsToRead).not.toHaveBeenCalled();
+    });
+
+    it('gives an active read nothing, since its sessions join it as they are stored', async () => {
+      await service.applyManualStatus(1, 10, 'reading', undefined, undefined, '2026-09-19', { timeZone: 'UTC' });
+
+      expect(fake.rows[0]).toMatchObject({ outcome: null });
+      expect(fake.repo.linkSessionsToRead).not.toHaveBeenCalled();
+    });
+
+    it('files them under a read that progress first reports finished', async () => {
+      inferStart('2026-06-24');
+
+      const result = await service.recordActivity({
+        userId: 1,
+        bookId: 10,
+        occurredOn: '2026-09-02',
+        origin: 'koreader',
+        progress: 100,
+        readingThreshold: 5,
+        finishThreshold: 98,
+        strongRereadEvidence: false,
+        timeZone: 'Europe/Warsaw',
+      });
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledWith({}, 1, 10, fake.rows[0]!.id, 'Europe/Warsaw');
+      expect(result).toMatchObject({ status: 'read', startedAt: '2026-06-24', finishedAt: '2026-09-02' });
+    });
+
+    it('files them when a read is added to the log, inferring the start only when none was given', async () => {
+      inferStart('2026-06-24');
+
+      const unstated = await service.createHistorical(1, 10, { endedOn: '2026-09-02', outcome: 'completed' });
+      const cleared = await service.createHistorical(1, 11, { startedOn: null, endedOn: '2026-09-02', outcome: 'completed' });
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledTimes(2);
+      expect(unstated.startedOn).toBe('2026-06-24');
+      expect(cleared.startedOn).toBeNull();
+    });
+
+    it('files them when a read is saved again, so a read left without them can be repaired', async () => {
+      const read = await fake.repo.create(
+        {},
+        { userId: 1, bookId: 10, startedOn: null, endedOn: '2026-09-02', outcome: 'completed', origin: 'manual' },
+      );
+      inferStart('2026-06-24');
+
+      const repaired = await service.update(1, 10, read.id, { endedOn: '2026-09-02' });
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledWith({}, 1, 10, read.id, 'UTC');
+      expect(repaired.startedOn).toBe('2026-06-24');
+      expect(fake.projections.at(-1)?.startedAt).toEqual(new Date('2026-06-24T00:00:00.000Z'));
+
+      fake.repo.inferStarts.mockClear();
+      await service.update(1, 10, read.id, { startedOn: null });
+      expect(fake.repo.inferStarts).not.toHaveBeenCalled();
+    });
+
+    it('files them under a Hardcover read but keeps the dates Hardcover brought', async () => {
+      await service.importExternalRead(1, 10, { provider: 'hardcover', externalId: 'read-1', startedOn: null, endedOn: '2026-09-02' });
+
+      expect(fake.repo.linkSessionsToRead).toHaveBeenCalledWith({}, 1, 10, fake.rows[0]!.id, 'UTC');
+      expect(fake.repo.inferStarts).not.toHaveBeenCalled();
+      expect(fake.rows[0]!.startedOn).toBeNull();
     });
   });
 });

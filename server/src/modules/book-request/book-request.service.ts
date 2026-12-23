@@ -1,11 +1,15 @@
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { BadRequestException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import {
   ACTIVE_BOOK_REQUEST_DOWNLOAD_STATUSES,
   ACTIVE_BOOK_REQUEST_STATUSES,
   BOOK_REQUEST_ACTION_ERROR_CODES,
+  BOOK_REQUEST_LIST_VIEWS,
   BOOK_REQUEST_MEDIA_KINDS,
+  BOOK_REQUEST_SELECT_ALL_LIMIT,
   BOOK_REQUEST_STATUSES,
   BOOK_REQUEST_SUBMIT_ERROR_CODES,
+  BOOK_REQUEST_VIEW_STATUSES,
   CANCELLABLE_BOOK_REQUEST_STATUSES,
   emptyResolvedRequestDestinations,
   NO_RESOLVED_REQUEST_DESTINATION,
@@ -15,6 +19,7 @@ import {
   isBookRequestMediaKind,
   isFulfillableBookRequestStatus,
   isSettledBookRequestStatus,
+  libraryTakesMedium,
   NotificationType,
   Permission,
   REQUEST_LANGUAGE_CODES,
@@ -28,6 +33,7 @@ import type {
   BookRequestFailureMeta,
   BookRequestSubmitErrorCode,
   BookRequestItem,
+  BookRequestListView,
   BookRequestMediaKind,
   BookRequestMetadataSource,
   BookRequestPage,
@@ -37,8 +43,11 @@ import type {
   BookRequestSubmitResult,
   BookRequestBulkFailure,
   BookRequestBulkResult,
+  BookRequestSelection,
+  BookRequestSelectionEntry,
   BookRequestSourceStatus,
   BookRequestSummary,
+  BookRequestViewCounts,
   LegacyBookRequestMediaKind,
   ResolvedRequestDestination,
   ResolvedRequestDestinations,
@@ -47,17 +56,24 @@ import type {
 import { StatsCache } from '../../common/cache/stats-cache';
 import { isUniqueViolation } from '../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import type { RequestUser } from '../../common/types/request-user';
+import { principalCacheKey, type RequestUser } from '../../common/types/request-user';
 import type { BookRequestRow, NewBookRequestRow } from '../../db/schema';
 import { LibraryService } from '../library/library.service';
 import { BookRequestAttributionService } from './book-request-attribution.service';
 import { BookRequestDedupeService, dedupeKeyCandidates, primaryDedupeKey, type WorkIdentity } from './book-request-dedupe.service';
 import { BookRequestGateway } from './book-request.gateway';
 import { BookRequestNotifier } from './book-request-notifier.service';
-import { mapBookRequestRow } from './book-request.mapper';
+import { downloadAlwaysDeletesRemote, mapBookRequestRow } from './book-request.mapper';
 import { BookRequestDownloadRepository } from './fulfillment/book-request-download.repository';
 import { DownloadRemovalService } from './fulfillment/download-removal.service';
-import { BookRequestRepository, type BookPlacement, type BookRequestJoinedRow, type BookRequestListRow } from './book-request.repository';
+import {
+  BookRequestRepository,
+  type BookPlacement,
+  type BookRequestJoinedRow,
+  type BookRequestListRow,
+  type BookRequestSelectionRequest,
+  type RequestListFilters,
+} from './book-request.repository';
 import { RequestAutomationService } from './fulfillment/request-automation.service';
 import { RequestCompanionService } from './fulfillment/request-companion.service';
 import { RETIRED_MEDIUM_REFUSAL } from './retired-media';
@@ -147,6 +163,21 @@ function actionForbidden(errorCode: BookRequestActionErrorCode, message: string,
   return new ForbiddenException({ message, errorCode, ...(errorMeta ? { errorMeta } : {}), statusCode: HttpStatus.FORBIDDEN });
 }
 
+/**
+ * A list's filters with one view applied. Without a view the list is exactly what it was before
+ * views existed; with one, the view alone decides whether the viewer's hidden rows are included.
+ */
+function withView(
+  filters: RequestListFilters,
+  viewerId: number,
+  view: BookRequestListView | undefined,
+  includeDismissed: boolean | undefined,
+): RequestListFilters {
+  if (view === undefined) return { ...filters, excludeDismissedFor: includeDismissed ? undefined : viewerId };
+  if (view === 'hidden') return { ...filters, onlyDismissedFor: viewerId };
+  return { ...filters, statuses: BOOK_REQUEST_VIEW_STATUSES[view], excludeDismissedFor: viewerId };
+}
+
 /** What one medium of a submission decides for itself; the work is shared. */
 interface SubmitHalf {
   mediaKind: BookRequestMediaKind;
@@ -222,6 +253,7 @@ export class BookRequestService {
     private readonly attribution: BookRequestAttributionService,
     private readonly indexers: IndexerConfigService,
     private readonly companions: RequestCompanionService,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   canManageAll(user: RequestUser): boolean {
@@ -243,7 +275,7 @@ export class BookRequestService {
    * instance with hundreds of libraries.
    */
   private async reachableLibraryIds(user: RequestUser): Promise<number[] | null> {
-    return user.isSuperuser ? null : this.libraryService.findAccessibleLibraryIds(user);
+    return this.libraryScope.visibleIdsOrAll(user);
   }
 
   /**
@@ -290,7 +322,7 @@ export class BookRequestService {
     };
 
     const plan = await this.planSubmission(dto, half, subject, actor, selfServe);
-    if (plan.kind === 'join') return this.joinPlanned(plan, subject);
+    if (plan.kind === 'join') return this.joinPlanned(plan, subject, actor);
 
     let row: BookRequestRow | undefined;
     // Two people hitting Request on the same book at once: the loser of the insert race is folded
@@ -314,6 +346,7 @@ export class BookRequestService {
           return await this.joinPlanned(
             { kind: 'join', existing: winner, work: plan.work, selfServe: plan.selfServe, joinsBook: plan.joinsBook },
             subject,
+            actor,
           );
         } catch (joinError: unknown) {
           // The winner was deleted between finding it and reading it back. Same recovery.
@@ -331,13 +364,13 @@ export class BookRequestService {
         title: 'New book request',
         message: `${subject.name} requested "${row.title}"`,
         actionUrl: '/requests?tab=all',
-        meta: { requestId: row.id },
+        meta: { requestId: row.id, bookTitle: row.title, requesterName: subject.name },
       });
     }
 
     const joined = await this.repo.findById(row.id);
     if (!joined) throw new NotFoundException('Book request not found');
-    return { request: await this.toItem(joined, subject.id), subscribed: false };
+    return { request: await this.toItem(joined, actor, subject.id), subscribed: false };
   }
 
   /**
@@ -396,7 +429,7 @@ export class BookRequestService {
       for (const plan of plans) {
         const mediaKind = plan.work.mediaKind as BookRequestMediaKind;
         if (plan.kind === 'join') {
-          const result = await this.joinPlanned(plan, subject);
+          const result = await this.joinPlanned(plan, subject, actor);
           results.set(mediaKind, result);
           rowIds.set(mediaKind, result.request.id);
           continue;
@@ -420,12 +453,12 @@ export class BookRequestService {
         if (results.has(mediaKind)) {
           // Re-read after linking, so the joined half reports the companion it now has.
           const joined = await this.repo.findById(rowIds.get(mediaKind)!);
-          if (joined) results.set(mediaKind, { ...results.get(mediaKind)!, request: await this.toItem(joined, subject.id) });
+          if (joined) results.set(mediaKind, { ...results.get(mediaKind)!, request: await this.toItem(joined, actor, subject.id) });
           continue;
         }
         const joined = await this.repo.findById(rowIds.get(mediaKind)!);
         if (!joined) throw new NotFoundException('Book request not found');
-        results.set(mediaKind, { request: await this.toItem(joined, subject.id), subscribed: false });
+        results.set(mediaKind, { request: await this.toItem(joined, actor, subject.id), subscribed: false });
       }
 
       this.logger.log(
@@ -488,9 +521,15 @@ export class BookRequestService {
     if (!work.title) throw submitRefusal('SUBMIT_TITLE_REQUIRED', 'A title is required');
 
     // A book that can hold another format pins where this one lands: next to the format it has.
-    // A loose-file library cannot hold two formats as one book, so there the request lands the way
-    // any other does and becomes a book of its own.
-    const joinsBook = half.targetBook !== null && half.targetBook.organizationMode === 'book_per_folder' ? half.targetBook : null;
+    // A loose-file library cannot hold two formats as one book, and a library limited to other
+    // formats would refuse the files, so there the request lands the way any other does and
+    // becomes a book of its own.
+    const joinsBook =
+      half.targetBook !== null &&
+      half.targetBook.organizationMode === 'book_per_folder' &&
+      libraryTakesMedium(half.targetBook.allowedFormats, half.mediaKind)
+        ? half.targetBook
+        : null;
 
     // Fold into an existing live request rather than opening a second one. A second grab of the
     // same torrent is exactly what the dedupe claim exists to prevent, so even a self-server is
@@ -510,6 +549,13 @@ export class BookRequestService {
     } else if (existingBookId === null) {
       targetLibraryId = await this.resolveRequestedLibrary(half.targetLibraryId, subject);
       targetFolderId = await this.resolveDestinationFolder(half.targetFolderId, targetLibraryId);
+
+      // Naming the library the operator set as this medium's default, but no folder in it, still
+      // means the operator's folder. A library with no default of its own is left to file into its
+      // first folder, as before.
+      if (targetLibraryId !== null && targetFolderId === null) {
+        targetFolderId = await this.automationSettings.defaultFolderIn(half.mediaKind, targetLibraryId);
+      }
 
       // The instance default for this medium, which is the last rung: the requester named nowhere,
       // and the medium is the only thing about the eventual file that is known this early.
@@ -604,8 +650,9 @@ export class BookRequestService {
    * made from a book's page also tells the joined request which book to land in, unless that
    * request already lands somewhere else.
    */
-  private async joinPlanned(plan: JoinPlan, subject: RequestUser): Promise<BookRequestSubmitResult> {
-    const result = plan.selfServe ? await this.takeOnOrAttach(plan.existing, subject) : await this.attachTo(plan.existing.id, subject);
+  private async joinPlanned(plan: JoinPlan, subject: RequestUser, actor: RequestUser): Promise<BookRequestSubmitResult> {
+    if (plan.selfServe) await this.tryTakeOn(plan.existing, subject);
+    const result = await this.attachTo(plan.existing.id, subject, actor);
     if (plan.joinsBook && plan.existing.targetLibraryId === plan.joinsBook.libraryId) {
       await this.repo.setTargetBookIfUnset(plan.existing.id, plan.joinsBook.bookId);
     }
@@ -659,7 +706,7 @@ export class BookRequestService {
       message:
         waiting.length > 1 ? `${subject.name} requested "${lead.title}" as an ebook and an audiobook` : `${subject.name} requested "${lead.title}"`,
       actionUrl: '/requests?tab=all',
-      meta: { requestId: lead.id },
+      meta: { requestId: lead.id, bookTitle: lead.title, requesterName: subject.name, bothFormats: waiting.length > 1 },
     });
   }
 
@@ -705,12 +752,12 @@ export class BookRequestService {
    * a library they cannot even read - the same rule a fresh self-serve submission is held to.
    * Either way they are subscribed, which is honest: somebody else is driving it.
    */
-  private async takeOnOrAttach(existing: BookRequestRow, user: RequestUser): Promise<BookRequestSubmitResult> {
-    if (existing.userId === user.id) return this.attachTo(existing.id, user);
-    if (!(await this.canTakeOn(existing, user))) return this.attachTo(existing.id, user);
+  private async tryTakeOn(existing: BookRequestRow, user: RequestUser): Promise<void> {
+    if (existing.userId === user.id) return;
+    if (!(await this.canTakeOn(existing, user))) return;
 
     const claimed = await this.repo.claimForSelfServe(existing.id, user.id, CLAIMABLE_STATUSES, MAX_LIVE_SELF_SERVE_REQUESTS);
-    if (!claimed) return this.attachTo(existing.id, user);
+    if (!claimed) return;
 
     this.logger.log(
       `[book_request.take_on] [end] requestId=${existing.id} userId=${user.id} requesterId=${existing.userId} from=${existing.status} - a self-fulfiller took on a request somebody else had asked for`,
@@ -723,11 +770,10 @@ export class BookRequestService {
       title: 'Book request approved',
       message: `"${existing.title}" was approved: ${user.name} is fetching it`,
       actionUrl: '/requests',
-      meta: { requestId: existing.id },
+      meta: { requestId: existing.id, bookTitle: existing.title, fetcherName: user.name },
     });
 
     this.gateway.emitChanged();
-    return this.attachTo(existing.id, user);
   }
 
   private async canTakeOn(existing: BookRequestRow, user: RequestUser): Promise<boolean> {
@@ -742,13 +788,13 @@ export class BookRequestService {
   }
 
   /** Puts the caller's name against a request that already exists rather than making a second one. */
-  private async attachTo(requestId: number, user: RequestUser): Promise<BookRequestSubmitResult> {
+  private async attachTo(requestId: number, user: RequestUser, actor: RequestUser): Promise<BookRequestSubmitResult> {
     const joined = await this.repo.findById(requestId);
     if (!joined) throw new NotFoundException('Book request not found');
 
     // Before toItem, which reads the subscriber list, so the caller sees themselves on it.
     if (joined.request.userId !== user.id) await this.repo.addSubscriber(requestId, user.id);
-    return { request: await this.toItem(joined, user.id), subscribed: true };
+    return { request: await this.toItem(joined, actor, user.id), subscribed: true };
   }
 
   /**
@@ -786,7 +832,7 @@ export class BookRequestService {
   private async resolveRequestedLibrary(targetLibraryId: number | null, user: RequestUser): Promise<number | null> {
     if (targetLibraryId === null) return null;
     try {
-      await this.libraryService.verifyUserAccess(user.id, targetLibraryId, user.isSuperuser);
+      await this.libraryService.verifyAccess(user, targetLibraryId);
     } catch (error) {
       // The rule belongs to the library service; only the sentence is ours, and the form has to be
       // able to translate this the way it translates every other reason a submission is refused.
@@ -835,35 +881,103 @@ export class BookRequestService {
 
   async listMine(dto: ListBookRequestsDto, user: RequestUser): Promise<BookRequestPage> {
     const { items, total } = await this.repo.findAll({
+      ...withView(this.mineFilters(dto, user), user.id, dto.view, dto.includeDismissed),
       page: dto.page ?? 1,
       limit: dto.limit ?? 20,
-      status: dto.status,
-      mediaKind: dto.mediaKind,
-      userId: user.id,
-      selfServe: dto.selfServe,
-      excludeDismissedFor: dto.includeDismissed ? undefined : user.id,
       sortBy: dto.sortBy,
       sortDir: dto.sortDir,
       groupPairs: dto.groupPairs,
     });
-    return { items: await this.toListItems(items, user.id, dto.groupPairs === true), total };
+    return { items: await this.toListItems(items, user, dto.groupPairs === true), total };
   }
 
   async listAll(dto: ListAllBookRequestsDto, user: RequestUser): Promise<BookRequestPage> {
     if (!this.canManageAll(user)) throw new ForbiddenException('You cannot view all book requests');
     const { items, total } = await this.repo.findAll({
+      ...withView(this.allFilters(dto), user.id, dto.view, dto.includeDismissed),
       page: dto.page ?? 1,
       limit: dto.limit ?? 20,
-      status: dto.status,
-      mediaKind: dto.mediaKind,
-      requesterUserId: dto.requesterUserId,
-      selfServe: dto.selfServe,
-      excludeDismissedFor: dto.includeDismissed ? undefined : user.id,
       sortBy: dto.sortBy,
       sortDir: dto.sortDir,
       groupPairs: dto.groupPairs,
     });
-    return { items: await this.toListItems(items, user.id, dto.groupPairs === true), total };
+    return { items: await this.toListItems(items, user, dto.groupPairs === true), total };
+  }
+
+  async getMineViewCounts(dto: ListBookRequestsDto, user: RequestUser): Promise<BookRequestViewCounts> {
+    return this.countViews(this.mineFilters(dto, user), user.id);
+  }
+
+  async getAllViewCounts(dto: ListAllBookRequestsDto, user: RequestUser): Promise<BookRequestViewCounts> {
+    if (!this.canManageAll(user)) throw new ForbiddenException('You cannot view all book requests');
+    return this.countViews(this.allFilters(dto), user.id);
+  }
+
+  async selectMine(dto: ListBookRequestsDto, user: RequestUser): Promise<BookRequestSelection> {
+    return this.selectMatching(withView(this.mineFilters(dto, user), user.id, dto.view, dto.includeDismissed), dto, user.id);
+  }
+
+  async selectAll(dto: ListAllBookRequestsDto, user: RequestUser): Promise<BookRequestSelection> {
+    if (!this.canManageAll(user)) throw new ForbiddenException('You cannot view all book requests');
+    return this.selectMatching(withView(this.allFilters(dto), user.id, dto.view, dto.includeDismissed), dto, user.id);
+  }
+
+  /** The personal list: what the caller asked for or follows, narrowed by what they filtered on. */
+  private mineFilters(dto: ListBookRequestsDto, user: RequestUser): RequestListFilters {
+    return { status: dto.status, mediaKind: dto.mediaKind, selfServe: dto.selfServe, search: dto.q, userId: user.id };
+  }
+
+  /** The approver queue: everybody's requests, narrowed by what the approver filtered on. */
+  private allFilters(dto: ListAllBookRequestsDto): RequestListFilters {
+    return { status: dto.status, mediaKind: dto.mediaKind, selfServe: dto.selfServe, search: dto.q, requesterUserId: dto.requesterUserId };
+  }
+
+  /**
+   * One count per view, each the total the grouped list would report for that view under the same
+   * filters. Read in parallel, and through the same where clause the list is built from.
+   */
+  private async countViews(filters: RequestListFilters, viewerId: number): Promise<BookRequestViewCounts> {
+    const unhidden: RequestListFilters = { ...filters, excludeDismissedFor: viewerId };
+    const [active, awaitingManualPick, ...perView] = await Promise.all([
+      this.repo.countRows(unhidden),
+      this.repo.countRows({ ...unhidden, statuses: ['approved'], failureCode: 'AUTOMATION_DISABLED' }),
+      ...BOOK_REQUEST_LIST_VIEWS.map((view) => this.repo.countRows(withView(filters, viewerId, view, undefined))),
+    ]);
+    const byView = Object.fromEntries(BOOK_REQUEST_LIST_VIEWS.map((view, index) => [view, perView[index] ?? 0])) as Record<
+      BookRequestListView,
+      number
+    >;
+    return { active, ...byView, awaitingManualPick };
+  }
+
+  /**
+   * "Select all matching": every request in the first rows of the grouped list, in list order. A
+   * pair's companion is reported alongside its lead and under the lead's row, because that is the
+   * row a selection on the page holds it by.
+   */
+  private async selectMatching(
+    filters: RequestListFilters,
+    dto: Pick<ListBookRequestsDto, 'sortBy' | 'sortDir'>,
+    viewerId: number,
+  ): Promise<BookRequestSelection> {
+    const { rows, totalRows } = await this.repo.findSelection(
+      { ...filters, sortBy: dto.sortBy, sortDir: dto.sortDir },
+      viewerId,
+      BOOK_REQUEST_SELECT_ALL_LIMIT,
+    );
+    const entry = (request: BookRequestSelectionRequest, rowId: number): BookRequestSelectionEntry => ({
+      id: request.id,
+      rowId,
+      title: request.title,
+      mediaKind: request.mediaKind as BookRequestMediaKind,
+      status: request.status as BookRequestStatus,
+      userId: request.userId,
+      fulfillerUserId: request.fulfillerUserId,
+      dismissed: request.dismissed,
+      subscribed: request.subscribed && request.userId !== viewerId,
+    });
+    const items = rows.flatMap(({ lead, companion }) => (companion ? [entry(lead, lead.id), entry(companion, lead.id)] : [entry(lead, lead.id)]));
+    return { items, totalRows, truncated: totalRows > BOOK_REQUEST_SELECT_ALL_LIMIT };
   }
 
   listRequesterOptions(dto: ListRequesterOptionsDto): Promise<BookRequestRequesterOption[]> {
@@ -872,7 +986,7 @@ export class BookRequestService {
 
   async getOne(id: number, user: RequestUser): Promise<BookRequestItem> {
     const joined = await this.requireVisible(id, user);
-    return this.toItem(joined, user.id);
+    return this.toItem(joined, user);
   }
 
   /**
@@ -906,7 +1020,7 @@ export class BookRequestService {
    * started, or correct the language the picker is matching against, has taken on work they can
    * only run forwards.
    */
-  private canDrive(request: BookRequestRow, user: RequestUser): boolean {
+  canDrive(request: Pick<BookRequestRow, 'userId' | 'fulfillerUserId'>, user: RequestUser): boolean {
     if (request.userId === user.id || this.canManageAll(user)) return true;
     return this.canSelfFulfil(user) && isBookRequestFulfiller(request, user.id);
   }
@@ -928,14 +1042,15 @@ export class BookRequestService {
 
   /**
    * Stop, at any point before the request has settled. A request that is mid-download is stopped
-   * at its transfer handler too. Torrent data is kept because an import may hardlink from it;
+   * at its transfer handler too. Torrent data is kept because an import may hardlink from it, and a
+   * torrent that already finished is left seeding unless the caller asked for its files to go;
    * partial direct-download staging has no reuse and is deleted.
    *
    * The removal is best-effort on purpose. A download client that is unreachable must not be the
    * reason a stuck request stays stuck, so the cancellation stands either way and the request
    * carries a note that a transfer may still be sitting in the client.
    */
-  async cancel(id: number, user: RequestUser): Promise<BookRequestItem> {
+  async cancel(id: number, user: RequestUser, deleteFiles = false): Promise<BookRequestItem> {
     const joined = await this.repo.findById(id);
     if (!joined) throw new NotFoundException('Book request not found');
 
@@ -960,7 +1075,7 @@ export class BookRequestService {
     });
     if (!updated) throw await this.staleLifecycleTransition(id, 'cancel');
 
-    const outcome = await this.removal.removeLatestForRequest(id, false, user.username);
+    const outcome = await this.removal.removeLatestForRequest(id, deleteFiles, user.username);
     // The cancellation stands either way; the note is what tells the requester a transfer may
     // still be sitting in the client. Conditional, so it cannot resurrect a row a delete removed.
     if (outcome.error) {
@@ -982,7 +1097,7 @@ export class BookRequestService {
    * This is intentionally separate from `cancel`: the request, its subscribers, and its approval
    * remain intact.
    */
-  async cancelDownload(id: number, downloadId: number, user: RequestUser): Promise<BookRequestItem> {
+  async cancelDownload(id: number, downloadId: number, user: RequestUser, deleteFiles = false): Promise<BookRequestItem> {
     const joined = await this.repo.findById(id);
     if (!joined) throw new NotFoundException('Book request not found');
     if (!this.canDrive(joined.request, user)) throw new ForbiddenException('You cannot cancel this book request download');
@@ -993,7 +1108,7 @@ export class BookRequestService {
       throw new BadRequestException(`A download that is ${download.status} can no longer be cancelled`);
     }
 
-    const stopped = await this.removal.removeAttempt(id, downloadId, false, user.username);
+    const stopped = await this.removal.removeAttempt(id, downloadId, deleteFiles, user.username);
     if (!stopped) throw new BadRequestException('The download finished before it could be cancelled');
 
     await this.repo.updateIf(id, ACTIVE_TRANSFER_REQUEST_STATUSES, { status: 'approved', statusReason: null });
@@ -1070,11 +1185,12 @@ export class BookRequestService {
    * who decided goes with them, which is why this is a moderator action and dismissal is what
    * everyone else gets.
    *
-   * A settled request can still own client state, especially a torrent that keeps seeding after
-   * import, so the attempt is detached first. Deleting the row before that would leave client work
-   * with nothing pointing at it. Torrent files are kept; direct-download staging is disposable.
+   * A settled request can still own client state, so the attempt is detached first: deleting the
+   * row before that would leave a running transfer with nothing pointing at it. A finished torrent
+   * is the exception. Without consent to delete its files it is left seeding, and the client, not
+   * BookOrbit, owns it from then on. Direct-download staging is disposable.
    */
-  async remove(id: number, user: RequestUser): Promise<void> {
+  async remove(id: number, user: RequestUser, deleteFiles = false): Promise<void> {
     const joined = await this.repo.findById(id);
     if (!joined) throw new NotFoundException('Book request not found');
     if (!this.canManageAll(user)) throw new ForbiddenException('You cannot delete book requests');
@@ -1090,7 +1206,7 @@ export class BookRequestService {
       throw await this.staleTransition(id, (status) => `A request that is ${status} is still being worked on; cancel it before deleting it`);
     }
 
-    const outcome = await this.removal.removeLatestForRequest(id, false, user.username);
+    const outcome = await this.removal.removeLatestForRequest(id, deleteFiles, user.username);
     if (outcome.error) {
       if (reservedFailed) await this.repo.updateIf(id, ['cancelled'], { status: 'failed' });
       throw new BadRequestException(`Remove the download from its client first: ${outcome.error}`);
@@ -1121,20 +1237,14 @@ export class BookRequestService {
       });
     }
 
-    // The approver may reroute, but only somewhere they can reach themselves.
-    let targetLibraryId = joined.request.targetLibraryId;
-    if (dto.targetLibraryId !== undefined && dto.targetLibraryId !== null) {
-      await this.libraryService.verifyUserAccess(user.id, dto.targetLibraryId, user.isSuperuser);
-      targetLibraryId = dto.targetLibraryId;
-    }
-
-    // A stored folder belongs to the stored library. Rerouted elsewhere with no folder named, it
-    // would be refused as not part of the new library, and nothing the approver sends can clear it,
-    // so it is left behind and the new library's own folder is used.
+    // Clients can echo the saved destination. Only a change requires the approver's own access.
+    let targetLibraryId = dto.targetLibraryId ?? joined.request.targetLibraryId;
     const rerouted = targetLibraryId !== joined.request.targetLibraryId;
-    // Requests made before an instance default existed carry no destination at all, and there is
-    // no reason to make the approver retype one the operator has since set.
+    const changedFolder = dto.targetFolderId != null && dto.targetFolderId !== joined.request.targetFolderId;
+
+    // A stored folder belongs to the saved library and cannot follow a reroute.
     let carriedFolderId = dto.targetFolderId ?? (rerouted ? null : joined.request.targetFolderId);
+    const useInstanceDefault = targetLibraryId === null;
     if (targetLibraryId === null) {
       const fallback = await this.automationSettings.resolveDestinationFor(mediaKind);
       targetLibraryId = fallback.libraryId;
@@ -1147,6 +1257,8 @@ export class BookRequestService {
       throw actionRefusal('BOOK_REQUEST_DESTINATION_REQUIRED', 'Pick a destination library before approving this request');
     }
 
+    if (rerouted || changedFolder) await this.libraryService.verifyAccess(user, targetLibraryId);
+    if (!useInstanceDefault) carriedFolderId ??= await this.automationSettings.defaultFolderIn(mediaKind, targetLibraryId);
     const targetFolderId = await this.resolveDestinationFolder(carriedFolderId, targetLibraryId);
 
     // Nothing below this line happens unless the approval is the one that committed. Two
@@ -1171,7 +1283,7 @@ export class BookRequestService {
       title: 'Book request approved',
       message: `"${joined.request.title}" was approved`,
       actionUrl: '/requests',
-      meta: { requestId: id },
+      meta: { requestId: id, bookTitle: joined.request.title },
     });
 
     this.automation.considerRequest(id);
@@ -1187,24 +1299,32 @@ export class BookRequestService {
    * from the other side. Nothing is rolled back on a failure either, because an approval that has
    * already reached automation cannot be taken back cleanly; the caller is told which ids fell out
    * instead.
+   *
+   * An action that takes the request off the caller's list has no item to report, so its `run`
+   * resolves to null and the id lands in `removed`. Only those actions report `removed` at all; the
+   * ones that existed before it keep the two-list answer released clients decode.
    */
   private async runBulk(
     event: string,
     ids: number[],
     user: RequestUser,
     fallbackReason: string,
-    run: (id: number) => Promise<BookRequestItem>,
+    run: (id: number) => Promise<BookRequestItem | null>,
+    options: { reportsRemoved?: boolean } = {},
   ): Promise<BookRequestBulkResult> {
     const startedAt = Date.now();
     this.logger.log(`[${event}] [start] userId=${user.id} count=${ids.length} - applying an action to a selection of book requests`);
 
     const updated: BookRequestItem[] = [];
+    const removed: number[] = [];
     const failed: BookRequestBulkFailure[] = [];
 
     for (const id of ids) {
       const itemStartedAt = Date.now();
       try {
-        updated.push(await run(id));
+        const item = await run(id);
+        if (item === null) removed.push(id);
+        else updated.push(item);
       } catch (error) {
         // An HttpException is this service refusing on a rule it states, and the reason is the
         // sentence the operator reads. Anything else is a defect, and folding it into the same
@@ -1229,10 +1349,10 @@ export class BookRequestService {
     }
 
     this.logger.log(
-      `[${event}] [end] userId=${user.id} updated=${updated.length} failed=${failed.length} durationMs=${Date.now() - startedAt} - selection applied`,
+      `[${event}] [end] userId=${user.id} updated=${updated.length} removed=${removed.length} failed=${failed.length} durationMs=${Date.now() - startedAt} - selection applied`,
     );
 
-    return { updated, failed };
+    return options.reportsRemoved ? { updated, failed, removed } : { updated, failed };
   }
 
   async approveMany(dto: BulkBookRequestsDto, user: RequestUser): Promise<BookRequestBulkResult> {
@@ -1255,6 +1375,63 @@ export class BookRequestService {
   /** Hiding is personal, so this needs no moderator permission and touches nobody else's list. */
   async dismissMany(dto: BulkBookRequestsDto, user: RequestUser): Promise<BookRequestBulkResult> {
     return this.runBulk('book_request.dismiss_many', [...new Set(dto.ids)], user, 'Could not hide that request', (id) => this.dismiss(id, user));
+  }
+
+  /**
+   * Cancelling a selection. Each request's files are deleted exactly when cancelling that one row
+   * from the page would delete them: only where its client always removes the data with the
+   * transfer, so the bulk action never deletes more than the single one would have.
+   */
+  async cancelMany(dto: BulkBookRequestsDto, user: RequestUser): Promise<BookRequestBulkResult> {
+    const ids = [...new Set(dto.ids)];
+    const deletesRemote = await this.remoteDeletingRequestIds(ids);
+    return this.runBulk('book_request.cancel_many', ids, user, 'Could not cancel that request', (id) => this.cancel(id, user, deletesRemote.has(id)));
+  }
+
+  async restoreMany(dto: BulkBookRequestsDto, user: RequestUser): Promise<BookRequestBulkResult> {
+    return this.runBulk('book_request.restore_many', [...new Set(dto.ids)], user, 'Could not restore that request', (id) => this.restore(id, user));
+  }
+
+  /** Leaving a selection of requests somebody else made. Each one leaves the caller's list. */
+  async leaveMany(dto: BulkBookRequestsDto, user: RequestUser): Promise<BookRequestBulkResult> {
+    return this.runBulk(
+      'book_request.leave_many',
+      [...new Set(dto.ids)],
+      user,
+      'Could not leave that request',
+      async (id) => {
+        await this.unsubscribe(id, user);
+        return null;
+      },
+      { reportsRemoved: true },
+    );
+  }
+
+  /** Deleting a selection, with the same file rule `cancelMany` applies. */
+  async removeMany(dto: BulkBookRequestsDto, user: RequestUser): Promise<BookRequestBulkResult> {
+    const ids = [...new Set(dto.ids)];
+    const deletesRemote = await this.remoteDeletingRequestIds(ids);
+    return this.runBulk(
+      'book_request.delete_many',
+      ids,
+      user,
+      'Could not delete that request',
+      async (id) => {
+        await this.remove(id, user, deletesRemote.has(id));
+        return null;
+      },
+      { reportsRemoved: true },
+    );
+  }
+
+  /**
+   * The requests whose latest attempt sits with a client that always deletes the data along with
+   * the transfer, read in one batch. The same test the request's own `download.alwaysDeletesRemote`
+   * answers, which is what the page consults before a single cancel or delete.
+   */
+  private async remoteDeletingRequestIds(ids: number[]): Promise<Set<number>> {
+    const latest = await this.downloads.findLatestForRequests(ids);
+    return new Set([...latest].filter(([, download]) => downloadAlwaysDeletesRemote(download)).map(([id]) => id));
   }
 
   /**
@@ -1297,8 +1474,8 @@ export class BookRequestService {
     await this.notifier.notifyInterested(id, NotificationType.BookRequestRejected, {
       title: 'Book request rejected',
       message: dto.decisionNote?.trim() ? `"${joined.request.title}": ${dto.decisionNote.trim()}` : `"${joined.request.title}" was rejected`,
-      actionUrl: '/requests',
-      meta: { requestId: id },
+      actionUrl: `/requests/${id}?tab=mine`,
+      meta: { requestId: id, bookTitle: joined.request.title, note: dto.decisionNote?.trim() || null },
     });
 
     return this.getOne(id, user);
@@ -1316,7 +1493,7 @@ export class BookRequestService {
       throw new BadRequestException(`A ${joined.request.status} request cannot be fulfilled`);
     }
     if (dto.matchedBookId == null && dto.bookDockFileId == null) {
-      throw new BadRequestException('Provide either a book or a Book Dock file to close the request');
+      throw new BadRequestException('Provide either a book or a Library Dock file to close the request');
     }
 
     // Scoped to what this actor can reach, not merely to what exists. `ManageBookRequests` says
@@ -1327,11 +1504,12 @@ export class BookRequestService {
       throw new BadRequestException('That book no longer exists');
     }
     if (dto.bookDockFileId != null && !(await this.repo.bookDockFileExists(dto.bookDockFileId, this.dockUploaderScope(user)))) {
-      throw new BadRequestException('That Book Dock file no longer exists');
+      throw new BadRequestException('That Library Dock file no longer exists');
     }
 
     // Before the transition, like cancel and delete: the person has the book already, so a transfer
-    // still running is work nothing will ever use. Detaching it after the row settled would leave
+    // still running is work nothing will ever use. A finished torrent is a seed, not unused work,
+    // and the removal leaves it in the client. Detaching after the row settled would leave
     // a window where the poll loop still owns an attempt against a filed request; leaving it out
     // altogether, as this used to, left a mid-download torrent running in the client with nothing
     // in BookOrbit pointing at it. Best-effort, so a client that is down cannot block the filing.
@@ -1371,7 +1549,7 @@ export class BookRequestService {
     await this.notifier.notifyBookAvailable(id, dto.matchedBookId ?? null, {
       title: 'Your requested book is available',
       message: `"${joined.request.title}" is ready`,
-      meta: { requestId: id, bookId: dto.matchedBookId ?? null },
+      meta: { requestId: id, bookId: dto.matchedBookId ?? null, bookTitle: joined.request.title },
     });
     // Closing one half of a pair by hand still tells the other half where it belongs.
     if (dto.matchedBookId != null && (await this.companions.handOn(joined.request, dto.matchedBookId))) this.gateway.emitChanged();
@@ -1380,12 +1558,14 @@ export class BookRequestService {
   }
 
   async checkAvailability(queries: BookRequestAvailabilityQuery[], user: RequestUser): Promise<BookRequestAvailability[]> {
-    const libraryIds = user.isSuperuser ? null : await this.libraryService.findAccessibleLibraryIds(user);
+    const libraryIds = await this.libraryScope.visibleIdsOrAll(user);
     return this.dedupe.checkAvailability(queries, user.id, libraryIds);
   }
 
   getSummary(user: RequestUser): Promise<BookRequestSummary> {
-    return this.summaryCache.get('book-request-summary', `${user.id}:${this.gateway.changeVersion}`, () => this.loadSummary(user));
+    return this.summaryCache.get('book-request-summary', principalCacheKey(user, `${user.id}:${this.gateway.changeVersion}`), () =>
+      this.loadSummary(user),
+    );
   }
 
   private async loadSummary(user: RequestUser): Promise<BookRequestSummary> {
@@ -1400,15 +1580,23 @@ export class BookRequestService {
     return { pending, active, mine, mineTotal, allTotal };
   }
 
-  private async toItems(rows: BookRequestJoinedRow[], viewerId: number): Promise<BookRequestItem[]> {
+  private async toItems(rows: BookRequestJoinedRow[], viewer: RequestUser, dismissedFor = viewer.id): Promise<BookRequestItem[]> {
     const ids = rows.map((r) => r.request.id);
-    const [subscribers, downloads, dismissed] = await Promise.all([
+    const [subscribers, downloads, dismissed, visibleIds] = await Promise.all([
       this.repo.findSubscribers(ids),
       this.downloads.findLatestForRequests(ids),
-      this.repo.findDismissedRequestIds(viewerId, ids),
+      this.repo.findDismissedRequestIds(dismissedFor, ids),
+      rows.some((row) => row.targetLibraryName != null) ? this.reachableLibraryIds(viewer) : [],
     ]);
+    const visible = visibleIds === null ? null : new Set(visibleIds);
     return rows.map((row) =>
-      mapBookRequestRow(row, subscribers.get(row.request.id) ?? [], downloads.get(row.request.id) ?? null, dismissed.has(row.request.id)),
+      mapBookRequestRow(
+        row,
+        subscribers.get(row.request.id) ?? [],
+        downloads.get(row.request.id) ?? null,
+        dismissed.has(row.request.id),
+        visible === null || (row.request.targetLibraryId !== null && visible.has(row.request.targetLibraryId)),
+      ),
     );
   }
 
@@ -1416,21 +1604,21 @@ export class BookRequestService {
    * A page of the list, with each pair's folded-away half attached to the half that leads it. The
    * companions are read in one batch for the page, never one at a time.
    */
-  private async toListItems(rows: BookRequestListRow[], viewerId: number, groupPairs: boolean): Promise<BookRequestItem[]> {
-    const items = await this.toItems(rows, viewerId);
-    if (!groupPairs) return items;
+  private async toListItems(rows: BookRequestListRow[], viewer: RequestUser, groupPairs: boolean): Promise<BookRequestItem[]> {
+    if (!groupPairs) return this.toItems(rows, viewer);
 
     const companionIds = rows.map((row) => row.visibleCompanionId).filter((id): id is number => id !== null);
-    const companions = companionIds.length ? await this.toItems(await this.repo.findByIds(companionIds), viewerId) : [];
-    const byId = new Map(companions.map((item) => [item.id, item]));
-    return items.map((item, index) => {
+    const companions = companionIds.length ? await this.repo.findByIds(companionIds) : [];
+    const items = await this.toItems([...rows, ...companions], viewer);
+    const byId = new Map(items.slice(rows.length).map((item) => [item.id, item]));
+    return items.slice(0, rows.length).map((item, index) => {
       const companionId = rows[index]!.visibleCompanionId;
       return { ...item, companion: companionId === null ? null : (byId.get(companionId) ?? null) };
     });
   }
 
-  private async toItem(row: BookRequestJoinedRow, viewerId: number): Promise<BookRequestItem> {
-    const [item] = await this.toItems([row], viewerId);
+  private async toItem(row: BookRequestJoinedRow, viewer: RequestUser, dismissedFor = viewer.id): Promise<BookRequestItem> {
+    const [item] = await this.toItems([row], viewer, dismissedFor);
     return item;
   }
 }

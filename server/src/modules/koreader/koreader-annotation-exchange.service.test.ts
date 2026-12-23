@@ -5,7 +5,7 @@ import type { RequestUser } from '../../common/types/request-user';
 import type { AnnotationSyncService } from '../annotation/annotation-sync.service';
 import type { PositionConverterService } from '../position-converter/position-converter.service';
 import type { AnnotationExchangeAckDto, AnnotationExchangeDto } from './dto';
-import { exchangeDeviceId } from './koreader-exchange-device';
+import { exchangeDeviceId } from '../../common/utils/koreader-exchange-device.utils';
 import { KoreaderAnnotationExchangeService, parseKoreaderSourceCreatedAt } from './koreader-annotation-exchange.service';
 import type { KoreaderRepository } from './koreader.repository';
 
@@ -58,20 +58,23 @@ function makeExchangeDto(books: AnnotationExchangeDto['books']): AnnotationExcha
   return { deviceId: DEVICE_ID, deviceModel: 'Kobo', pluginVersion: '0.4.0', books } as AnnotationExchangeDto;
 }
 
+let accessibleLibraryIds: ReturnType<typeof vi.fn>;
+const libraryScopeStub = () => ({ visibleIdsOrAll: accessibleLibraryIds, visibleIdsOrAllForUserId: accessibleLibraryIds });
+
 describe('KoreaderAnnotationExchangeService', () => {
-  let koreaderRepo: { getAccessibleLibraryIds: ReturnType<typeof vi.fn>; resolveBookFilesByHashes: ReturnType<typeof vi.fn> };
+  let koreaderRepo: { resolveBookFilesByHashes: ReturnType<typeof vi.fn> };
   // Loose mock typing: format-dependent mockImplementations return promises.
   let annotationSync: Record<string, any>;
   let positionConverter: { version: number; cfiToXpointer: ReturnType<typeof vi.fn>; xpointerToCfi: ReturnType<typeof vi.fn> };
   let service: KoreaderAnnotationExchangeService;
 
   beforeEach(() => {
+    accessibleLibraryIds = vi.fn().mockResolvedValue([1]);
     vi.restoreAllMocks();
     vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
 
     koreaderRepo = {
-      getAccessibleLibraryIds: vi.fn().mockResolvedValue([1]),
       resolveBookFilesByHashes: vi.fn().mockResolvedValue(new Map([[HASH_A, { bookFileId: 10, bookId: 20, libraryId: 1 }]])),
     };
     annotationSync = {
@@ -87,6 +90,7 @@ describe('KoreaderAnnotationExchangeService', () => {
         ),
       findPositions: vi.fn().mockResolvedValue([]),
       upsertGeneratedPosition: vi.fn().mockResolvedValue(undefined),
+      recordXpointerFailures: vi.fn().mockResolvedValue(undefined),
       applyExchangeAck: vi.fn().mockResolvedValue({ acked: 0 }),
     };
     positionConverter = {
@@ -104,6 +108,7 @@ describe('KoreaderAnnotationExchangeService', () => {
       koreaderRepo as unknown as KoreaderRepository,
       annotationSync as unknown as AnnotationSyncService,
       positionConverter as unknown as PositionConverterService,
+      libraryScopeStub() as never,
     );
   });
 
@@ -127,8 +132,9 @@ describe('KoreaderAnnotationExchangeService', () => {
       books: [{ hash: HASH_A, applied: [], deleted: [] }],
     });
 
-    expect(result).toEqual({ results: [], unmatched: [HASH_A] });
-    expect(ack).toEqual({ results: [], unmatched: [HASH_A] });
+    // Reported apart from `unmatched`: plugins drop the match of a book listed there.
+    expect(result).toEqual({ results: [], unmatched: [], positionIncompatible: [HASH_A] });
+    expect(ack).toEqual({ results: [], unmatched: [], positionIncompatible: [HASH_A] });
     expect(annotationSync.ingestDeviceAnnotations).not.toHaveBeenCalled();
     expect(annotationSync.applyExchangeAck).not.toHaveBeenCalled();
   });
@@ -299,7 +305,7 @@ describe('KoreaderAnnotationExchangeService', () => {
       expect(annotationSync.findPendingDeviceBooks).toHaveBeenCalledWith(
         USER.id,
         'koreader',
-        [{ deviceId: exchangeDeviceId('device-1', HASH_A), bookId: 20 }],
+        [expect.objectContaining({ deviceId: exchangeDeviceId('device-1', HASH_A), bookId: 20, bookFileId: 10 })],
         'xpointer',
         positionConverter.version,
       );
@@ -471,7 +477,7 @@ describe('KoreaderAnnotationExchangeService', () => {
     expect(response.results[0].skippedNoPosition).toBe(0);
   });
 
-  it('marks conversion failures and counts them as skipped without retrying at current version', async () => {
+  it('records an anchorless candidate as skipped for this target rendition', async () => {
     annotationSync.computePushDown.mockResolvedValue({ adds: [makeAnnotationRow()], edits: [], deletes: [], more: false });
     annotationSync.findPositions.mockResolvedValue([
       { annotationId: 100, format: 'xpointer', pos0: null, pos1: null, status: 'failed', converterVersion: 1, extras: null },
@@ -481,6 +487,9 @@ describe('KoreaderAnnotationExchangeService', () => {
 
     expect(positionConverter.cfiToXpointer).not.toHaveBeenCalled();
     expect(response.results[0].skippedNoPosition).toBe(1);
+    expect(annotationSync.recordXpointerFailures).toHaveBeenCalledWith(7, { bookFileId: 10, converterVersion: 1 }, [
+      expect.objectContaining({ id: 100, version: 2 }),
+    ]);
   });
 
   it('does not mint a device datetime for an annotation whose conversion failed', async () => {
@@ -491,6 +500,9 @@ describe('KoreaderAnnotationExchangeService', () => {
     await service.exchange(makeUser(), makeExchangeDto([makeBook()]));
 
     expect(annotationSync.upsertGeneratedPosition).not.toHaveBeenCalled();
+    expect(annotationSync.recordXpointerFailures).toHaveBeenCalledWith(7, { bookFileId: 10, converterVersion: 1 }, [
+      expect.objectContaining({ id: 100, version: 2 }),
+    ]);
     expect(annotationSync.ensureDeviceCreatedAtMany).toHaveBeenCalledWith(7, 20, [], expect.any(Number));
   });
 

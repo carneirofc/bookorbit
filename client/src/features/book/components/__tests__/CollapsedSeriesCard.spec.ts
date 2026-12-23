@@ -1,10 +1,13 @@
-import { mount } from '@vue/test-utils'
+import { config, mount, RouterLinkStub } from '@vue/test-utils'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import type { BookCard } from '@bookorbit/types'
+import type { BookCard, BookIssue } from '@bookorbit/types'
 import CollapsedSeriesCard from '../CollapsedSeriesCard.vue'
 import { useDisplaySettings } from '@/composables/useDisplaySettings'
 
+config.global.stubs = { ...config.global.stubs, RouterLink: RouterLinkStub }
+
 const mockRouterPush = vi.fn<(...args: unknown[]) => unknown>()
+const mockRouterResolve = vi.fn<(...args: unknown[]) => { href: string }>(() => ({ href: '/resolved' }))
 const { mockFetchAuthors } = vi.hoisted(() => ({
   mockFetchAuthors: vi.fn<(...args: unknown[]) => unknown>(),
 }))
@@ -13,7 +16,7 @@ vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-router')>()
   return {
     ...actual,
-    useRouter: () => ({ push: mockRouterPush }),
+    useRouter: () => ({ push: mockRouterPush, resolve: mockRouterResolve }),
     useRoute: () => ({ fullPath: '/test-path' }),
   }
 })
@@ -134,6 +137,21 @@ describe('CollapsedSeriesCard', () => {
     expect(imgs[1]!.attributes('src')).toBe(expectedCoverUrl(20))
   })
 
+  it.each(['stack', 'mosaic', 'first-volume'] as const)('requests the preferred media for every %s cover', (mode) => {
+    seriesCardCoverMode.value = mode
+    const wrapper = mount(CollapsedSeriesCard, {
+      props: {
+        mediaKind: 'audiobook',
+        book: makeBook({
+          collapsedSeries: { bookCount: 2, readCount: 0, coverBookIds: [10, 20], seriesLatestAddedAt: null, firstVolumeBookId: 20 },
+        }),
+      },
+    })
+
+    const sources = wrapper.findAll('img').map((img) => img.attributes('src'))
+    expect(sources).toEqual((mode === 'first-volume' ? [20] : [10, 20]).map((id) => `${expectedCoverUrl(id)}&preferredMediaKind=audiobook`))
+  })
+
   it('uses the child cover timestamp instead of the collapsed representative timestamp', () => {
     const wrapper = mount(CollapsedSeriesCard, {
       props: {
@@ -217,6 +235,28 @@ describe('CollapsedSeriesCard', () => {
       params: { seriesId: 42 },
       query: { from: '/test-path' },
     })
+  })
+
+  it('opens the series page in a new tab on Ctrl+click without leaving the page', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
+    const wrapper = mount(CollapsedSeriesCard, { props: { book: makeBook() } })
+
+    await wrapper.trigger('click', { ctrlKey: true })
+
+    expect(mockRouterResolve).toHaveBeenCalledWith({ name: 'series-detail', params: { seriesId: 42 }, query: { from: '/test-path' } })
+    expect(openSpy).toHaveBeenCalledWith('/resolved', '_blank', 'noopener,noreferrer')
+    expect(mockRouterPush).not.toHaveBeenCalled()
+    openSpy.mockRestore()
+  })
+
+  it('opens the series page in a new tab on a middle click', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
+    const wrapper = mount(CollapsedSeriesCard, { props: { book: makeBook() } })
+
+    await wrapper.trigger('auxclick', { button: 1 })
+
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    openSpy.mockRestore()
   })
 
   it('does not navigate while selection mode is replacing collapsed rows', async () => {
@@ -359,6 +399,22 @@ describe('CollapsedSeriesCard', () => {
       expect(wrapper.find('[data-testid="series-stack-cover"] img').attributes('src')).toBe(expectedCoverUrl(20))
     })
 
+    it('retries failed covers when the preferred medium changes', async () => {
+      const wrapper = mount(CollapsedSeriesCard, {
+        props: {
+          mediaKind: 'audiobook',
+          book: makeBook({ collapsedSeries: { bookCount: 2, readCount: 0, coverBookIds: [10, 20], seriesLatestAddedAt: null } }),
+        },
+      })
+
+      await wrapper.get('[data-testid="series-stack-cover"] img').trigger('error')
+      expect(wrapper.findAll('[data-testid="series-stack-cover"]').length).toBe(1)
+
+      await wrapper.setProps({ mediaKind: null })
+      expect(wrapper.findAll('[data-testid="series-stack-cover"]').length).toBe(2)
+      expect(wrapper.get('[data-testid="series-stack-cover"] img').attributes('src')).toBe(expectedCoverUrl(10))
+    })
+
     it('shows a stack fallback when coverBookIds is empty', () => {
       const wrapper = mount(CollapsedSeriesCard, {
         props: {
@@ -427,7 +483,7 @@ describe('CollapsedSeriesCard', () => {
 
       await loadSquareCover(wrapper)
 
-      expect(wrapper.find('.book-cover-surface').attributes('style')).toContain('aspect-ratio: 2/3')
+      expect(wrapper.find('.book-cover-surface').attributes('style')).toContain('aspect-ratio: 2 / 3')
       expect(wrapper.find('[data-testid="series-single-cover"] .book-cover-artwork-frame img').classes()).toContain('object-contain')
     })
 
@@ -796,12 +852,13 @@ describe('CollapsedSeriesCard', () => {
       return mount(CollapsedSeriesCard, { props: { book: makeBook(overrides), showLabel: true } })
     }
 
-    it('renders label buttons not paragraphs in below-cover mode', () => {
+    it('renders a series label as a link and an author label as a button in below-cover mode', () => {
       gridCardPrimaryLabel.value = 'series-title'
+      gridCardSecondaryLabel.value = 'author'
       const wrapper = mountWithBelowCoverLabel()
 
-      const primary = wrapper.find('[data-testid="grid-card-label-primary"]')
-      expect(primary.element.tagName).toBe('BUTTON')
+      expect(wrapper.find('[data-testid="grid-card-label-primary"]').element.tagName).toBe('A')
+      expect(wrapper.find('[data-testid="grid-card-label-secondary"]').element.tagName).toBe('BUTTON')
     })
 
     it('does not render label area when showLabel is false', () => {
@@ -903,5 +960,126 @@ describe('CollapsedSeriesCard', () => {
       const secondary = wrapper.find('[data-testid="grid-card-label-secondary"]')
       expect(secondary.exists()).toBe(false)
     })
+  })
+})
+
+describe('CollapsedSeriesCard for a magazine', () => {
+  const december: BookIssue = {
+    date: '1930-12-01',
+    precision: 'month',
+    endDate: null,
+    number: '57',
+    numberEnd: null,
+    volume: null,
+    label: null,
+    special: false,
+  }
+  const undated: BookIssue = { ...december, date: null, precision: null }
+
+  function makeMagazine(overrides: Partial<BookCard> = {}): BookCard {
+    return makeBook({
+      id: 152,
+      title: 'Amazing Stories 1930-12 No 57',
+      seriesName: 'Amazing Stories',
+      hasCover: true,
+      issue: december,
+      collapsedSeries: {
+        bookCount: 61,
+        readCount: 37,
+        coverBookIds: [152, 151, 150, 149],
+        seriesLatestAddedAt: null,
+        kind: 'periodical',
+        firstVolumeBookId: 152,
+        latestVolumeBookId: 152,
+        firstUnreadBookId: 120,
+        firstYear: 1926,
+        lastYear: 1930,
+      },
+      ...overrides,
+    })
+  }
+
+  function mountMagazine(overrides: Partial<BookCard> = {}, props: { showLabel?: boolean } = {}) {
+    return mount(CollapsedSeriesCard, { props: { book: makeMagazine(overrides), ...props } })
+  }
+
+  const chip = (wrapper: ReturnType<typeof mountMagazine>) => wrapper.find('[data-testid="latest-issue-chip"]')
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    seriesCardCoverMode.value = 'stack'
+  })
+
+  afterEach(() => {
+    seriesCardCoverMode.value = 'stack'
+    gridCardPrimaryLabel.value = 'hidden'
+    gridCardSecondaryLabel.value = 'hidden'
+    cardInfoMode.value = 'hover-overlay'
+  })
+
+  it('dates the newest issue on the front cover, beside the count', () => {
+    const front = mountMagazine().findAll('[data-testid="series-stack-cover"]')[0]!
+
+    expect(front.get('[data-testid="latest-issue-chip"]').text()).toBe('Dec 1930')
+    expect(front.get('[data-testid="series-count-badge"]').text()).toBe('61')
+    expect(front.get('img').attributes('src')).toContain('/152/')
+  })
+
+  it('shows the number of an undated issue, and no empty chip for one without either', () => {
+    expect(chip(mountMagazine({ issue: undated })).text()).toBe('No. 57')
+    expect(chip(mountMagazine({ issue: { ...undated, number: null } })).exists()).toBe(false)
+    expect(chip(mountMagazine({ issue: undefined })).exists()).toBe(false)
+  })
+
+  it('keeps the newest issue in front even without a cover, so its date is on its own place', () => {
+    const wrapper = mountMagazine({
+      hasCover: false,
+      collapsedSeries: { bookCount: 61, readCount: 0, coverBookIds: [151, 150, 149], seriesLatestAddedAt: null, kind: 'periodical' },
+    })
+    const covers = wrapper.findAll('[data-testid="series-stack-cover"]')
+
+    expect(covers).toHaveLength(3)
+    expect(covers[0]!.find('img').exists()).toBe(false)
+    expect(covers[1]!.get('img').attributes('src')).toContain('/151/')
+  })
+
+  it('moves the date under the cover when names are shown there', () => {
+    cardInfoMode.value = 'below-cover'
+    gridCardPrimaryLabel.value = 'series-title'
+    gridCardSecondaryLabel.value = 'author'
+    const wrapper = mountMagazine({}, { showLabel: true })
+
+    expect(chip(wrapper).exists()).toBe(false)
+    expect(wrapper.get('.magazine-label').text()).toMatch(/^Amazing Stories\s*December 1930$/)
+  })
+
+  it('keeps the date on the cover when only one line is shown below', () => {
+    cardInfoMode.value = 'below-cover'
+    gridCardPrimaryLabel.value = 'series-title'
+    const wrapper = mountMagazine({}, { showLabel: true })
+
+    expect(wrapper.get('.magazine-label').text()).toBe('Amazing Stories')
+    expect(chip(wrapper).text()).toBe('Dec 1930')
+  })
+
+  it('never dates the cover of another issue', () => {
+    seriesCardCoverMode.value = 'first-unread'
+    expect(chip(mountMagazine()).exists()).toBe(false)
+
+    seriesCardCoverMode.value = 'latest-volume'
+    expect(chip(mountMagazine()).text()).toBe('Dec 1930')
+  })
+
+  it('opens the magazine page', async () => {
+    await mountMagazine().trigger('click')
+
+    expect(mockRouterPush).toHaveBeenCalledWith({ name: 'magazine-detail', params: { seriesId: 42 }, query: { from: '/test-path' } })
+  })
+
+  it('leaves book series without a date', () => {
+    const wrapper = mount(CollapsedSeriesCard, { props: { book: makeBook() } })
+
+    expect(chip(wrapper).exists()).toBe(false)
+    expect(wrapper.find('.magazine-label').exists()).toBe(false)
   })
 })

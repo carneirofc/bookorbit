@@ -8,7 +8,9 @@ import { ReadingAttemptRepository } from '../src/modules/user-book-status/readin
 import { READING_ATTEMPT_CHANGED, ReadingAttemptEventsService } from '../src/modules/user-book-status/reading-attempt-events.service';
 import { DashboardWidgetService } from '../src/modules/dashboard/dashboard-widget.service';
 import { DashboardWidgetRepository } from '../src/modules/dashboard/dashboard-widget.repository';
+import { BookCoverStore } from '../src/modules/book-cover-store/book-cover-store.service';
 import { LibraryService } from '../src/modules/library/library.service';
+import { LibraryScopeService } from '../src/common/library-scope/library-scope.service';
 import type { RequestUser } from '../src/common/types/request-user';
 
 import { UserBookStatusService } from '../src/modules/user-book-status/user-book-status.service';
@@ -66,7 +68,7 @@ describe('Reading attempt cache integration', () => {
         {
           provide: UserStatisticsRepository,
           useValue: {
-            resolveActivityLibraryIds: vi.fn().mockResolvedValue([1, 2]),
+            resolveActivityLibraryIds: vi.fn().mockReturnValue([1, 2]),
             getActivitySessionPage: vi.fn().mockResolvedValue([]),
             getActivityActiveDays: vi.fn().mockResolvedValue([]),
             getActivityAvailableYears: vi.fn().mockResolvedValue([2025, 2026]),
@@ -90,6 +92,8 @@ describe('Reading attempt cache integration', () => {
         { provide: ReadingAttemptRepository, useValue: fake.repo },
         { provide: DashboardWidgetRepository, useValue: { countCompletedBooks, getCurrentlyReadingBooks: vi.fn().mockResolvedValue({ books: [] }) } },
         { provide: LibraryService, useValue: { findAccessibleLibraryIds: vi.fn().mockResolvedValue([1, 2]) } },
+        { provide: BookCoverStore, useValue: { versionsFor: vi.fn().mockResolvedValue(new Map()) } },
+        { provide: LibraryScopeService, useValue: { visibleIdsOrAll: vi.fn().mockResolvedValue([1, 2]) } },
       ],
     }).compile();
     await module.init();
@@ -157,9 +161,9 @@ describe('Reading attempt cache integration', () => {
       occurredOn: '2026-10-06',
       origin,
       progress: 100,
+      readingThreshold: 5,
       finishThreshold: 98,
       strongRereadEvidence: false,
-      meaningfulActivity: true,
     });
     await expectCount(1);
   });
@@ -279,9 +283,9 @@ describe('Reading attempt cache integration', () => {
       occurredOn: '2026-10-06',
       origin,
       progress: 25,
+      readingThreshold: 5,
       finishThreshold: 98,
       strongRereadEvidence: false,
-      meaningfulActivity: true,
     });
     expect(fake.repo.create).not.toHaveBeenCalled();
     expect(fake.repo.update).not.toHaveBeenCalled();
@@ -303,9 +307,9 @@ describe('Reading attempt cache integration', () => {
         occurredOn: '2026-10-06',
         origin: 'kobo',
         progress: 25,
+        readingThreshold: 5,
         finishThreshold: 98,
         strongRereadEvidence: false,
-        meaningfulActivity: true,
       }),
     ).rejects.toThrow('Projection failed');
     expect(listener).not.toHaveBeenCalled();
@@ -334,9 +338,9 @@ describe('Reading attempt cache integration', () => {
       occurredOn: '2026-10-06',
       origin: 'bookorbit' as const,
       progress: 25,
+      readingThreshold: 5,
       finishThreshold: 98,
       strongRereadEvidence: false,
-      meaningfulActivity: true,
     };
     await service.recordActivity(activity);
     await expectCount(0);

@@ -10,6 +10,7 @@
     "loading": "로딩 중...",
     "search": "검색",
     "back": "뒤로",
+    "openInNewTab": "새 탭에서 열기",
     "next": "다음",
     "previous": "이전",
     "retry": "재시도",
@@ -107,9 +108,66 @@
       },
       "theme": {
         "title": "테마",
+        "style": {
+          "label": "스타일",
+          "hint": "앱의 전체적인 모양새입니다. 모드, 악센트, 모서리 및 배경 설정은 유지됩니다.",
+          "bookorbit": {
+            "label": "BookOrbit",
+            "description": "색조가 들어간 표면, 유리 패널, 세리프체 제목."
+          },
+          "nostalgia": {
+            "label": "노스탤지어",
+            "description": "중립 배경, 시스템 유형, 평판 패널 및 상단 글로우."
+          }
+        },
         "colorScheme": {
           "label": "색상 구성",
           "hint": "라이트 모드 또는 다크 모드"
+        },
+        "surfacePalette": {
+          "label": "표면",
+          "hint": "패널과 카드 뒤의 중립적인 배경.",
+          "palettes": {
+            "onyx": "오닉스",
+            "carbon": "카본",
+            "neutral": "중립",
+            "zinc": "아연",
+            "iron": "철",
+            "steel": "스틸",
+            "ash": "애쉬",
+            "smoke": "스모크",
+            "charcoal": "차콜",
+            "slate": "슬레이트",
+            "midnight-blue": "미드나잇 블루",
+            "ocean": "오션",
+            "pine": "소나무",
+            "olive": "올리브",
+            "stone": "스톤",
+            "sepia": "세피아",
+            "crimson": "크림슨",
+            "plum": "자두"
+          }
+        },
+        "topGlow": {
+          "label": "상단 글로우",
+          "hint": "악센트 글로우가 페이지 아래쪽으로 얼마나 멀리 퍼지는지 조절합니다. 완전히 왼쪽으로 밀면 꺼집니다.",
+          "hintSpill": "악센트 글로우 강도를 조절합니다. 100%를 넘으면 아래쪽 카드에도 빛이 비칩니다. 완전히 왼쪽으로 밀면 꺼집니다.",
+          "value": "{value}%",
+          "off": "꺼짐"
+        },
+        "glowTexture": {
+          "label": "글로우 텍스쳐",
+          "hint": "상단 글로우 효과 아래에 있는 그림입니다. 글로우 효과와 함께 서서히 사라지므로, 범위를 넓히면 그림이 더 많이 보입니다.",
+          "options": {
+            "warp": "워프",
+            "starfield": "별밭",
+            "constellations": "별자리",
+            "star-trails": "별 궤적",
+            "milky-way": "우리 은하",
+            "galaxy": "은하계",
+            "squares": "정사각형",
+            "none": "없음"
+          }
         },
         "accents": {
           "grey": "그레이",
@@ -183,7 +241,13 @@
         },
         "cornerRadius": {
           "label": "모서리 곡률",
-          "hint": "카드 및 UI 요소의 둥근 정도"
+          "hint": "카드 및 UI 요소의 둥근 정도",
+          "options": {
+            "sharp": "날카로운",
+            "default": "기본",
+            "rounded": "둥근",
+            "pill": "알약형"
+          }
         },
         "surfaceBrightness": {
           "label": "배경 밝기",
@@ -202,7 +266,8 @@
           "structural": "구조",
           "ambient": "엠비언트",
           "refractive": "스펙트럼"
-        }
+        },
+        "syncSaveFailed": "테마 설정을 저장하지 못했습니다"
       },
       "storage": {
         "title": "디스플레이 설정 저장 위치",
@@ -233,6 +298,21 @@
           "hint": "온라인에서 표지를 찾을 때 사용할 소스를 지정합니다. 이 설정은 계정에 저장되므로 모든 기기에 적용됩니다.",
           "loadError": "기본 표지 검색 제공자를 로드하는 데 실패했습니다.",
           "saveError": "기본 표지 검색 제공자 저장에 실패했습니다."
+        },
+        "placeholderStyle": {
+          "title": "임시 표지 스타일",
+          "hint": "표지가 없는 책은 이 스타일로 표현됩니다.",
+          "options": {
+            "bauhaus": "바우하우스",
+            "constructivist": "구성주의",
+            "memphis": "멤피스",
+            "clothbound": "천 표지",
+            "poster": "포스터",
+            "aurora": "오로라",
+            "vista": "비스타",
+            "marbled": "대리석",
+            "paperback": "페이퍼백"
+          }
         },
         "displayMode": {
           "title": "표지 디스플레이 모드",
@@ -325,6 +405,15 @@
             "label": "잠금 상태",
             "hint": "우측 상단에 표시되는 메타데이터 잠금 상태를 나타내는 아이콘 (주황색: 잠김, 초록색: 잠기지 않음)"
           }
+        },
+        "formatBadgeStyle": {
+          "title": "형식 배지 스타일",
+          "hint": "여러 형식이 있는 책은 배지가 어떻게 표시되는지 보여 줍니다. 형식이 하나뿐인 책에는 기본 배지가 항상 표시됩니다.",
+          "options": {
+            "primary": {
+              "label": "기본 형식"
+            }
+          }
         }
       },
       "layout": {
@@ -413,14 +502,6 @@
       },
       "behavior": {
         "title": "라이브러리 동작",
-        "thumbnailClicks": {
-          "label": "썸네일 클릭",
-          "hint": "그리드 보기와 목록 보기에서 책을 열 때 수행할 동작",
-          "readFirst": "읽기 우선",
-          "readFirstHint": "읽을 수 있는 파일이 존재할 경우 리더를 엽니다.",
-          "openDetails": "상세 정보 열기",
-          "openDetailsHint": "그리드 및 목록 썸네일 클릭 시 책 상세 정보 페이지로 이동합니다."
-        },
         "filterPreview": {
           "label": "필터 표시를 기본값으로",
           "hint": "스마트 스코프를 열 때 활성활된 필터와 정렬 기준을 표시"
@@ -480,12 +561,47 @@
           "bulkDelete": "아이콘 삭제에 실패했습니다."
         }
       },
+      "libraryVisibility": {
+        "librariesLabel": "라이브러리",
+        "shown": "보임",
+        "hidden": "숨김",
+        "toggleLabel": "{place}에서 {library} 숨기기",
+        "books": "{count, plural, other {#권}}",
+        "hiddenFrom": "{places}에서 숨김",
+        "hiddenInOne": "{place}에서 숨겨짐",
+        "hiddenInMany": "{count}개의 공간에서 숨겨짐",
+        "hiddenEverywhere": "모든 곳에서 숨겨짐",
+        "legendLabel": "{place}:",
+        "newLibraries": "나중에 추가된 라이브러리는 여기서 숨기기 전까지 모든 곳에서 보입니다.",
+        "syncLabel": "동기화",
+        "places": {
+          "shelves": {
+            "label": "독서 선반",
+            "short": "선반",
+            "inSentence": "독서 선반",
+            "covers": "대시보드와 iOS 및 KOReader 카탈로그에 나오는 계속 읽기, 계속 듣기, 시리즈 다음 컨텐츠, 새로운 콘텐츠 발견, 현재 읽는 중 위젯입니다."
+          },
+          "series": {
+            "label": "시리즈",
+            "short": "시리즈",
+            "inSentence": "시리즈",
+            "covers": "시리즈 페이지와 사이드바에 나오는 갯수입니다. 여러 라이브러리에 걸친 시리즈는 각 라이브러리에 속한 책이 계속 표시됩니다."
+          },
+          "stats": {
+            "label": "통계",
+            "short": "통계",
+            "inSentence": "통계",
+            "covers": "통계, 독서 기록, 연말 리뷰, 목표와 연속 기록 같은 대시보드 위젯을 포함합니다. 읽기 기록은 계속 저장되므로, 라이브러리를 다시 표시하면 내역이 복구됩니다."
+          }
+        }
+      },
       "tabs": {
         "theme": "테마",
         "book-covers": "책 표지",
         "icons": "아이콘",
         "layout": "레이아웃",
         "behavior": "동작",
+        "library-visibility": "라이브러리 노출",
         "language": "언어"
       }
     },
@@ -497,7 +613,8 @@
         "profile": "프로필",
         "privacy": "개인 정보 및 공유",
         "notifications": "알림",
-        "restrictions": "제한"
+        "restrictions": "제한",
+        "apiKeys": "API 키"
       },
       "demoRestricted": {
         "cannotEdit": "데모 전용 계정은 계정 설정을 수정할 수 없습니다.",
@@ -538,6 +655,11 @@
         "achievementsEnabled": "업적 활성화됨",
         "achievementsDisabled": "업적 비활성화됨",
         "achievementsSaveFailed": "업적 설정을 업데이트하는 데 실패했습니다"
+      },
+      "achievementReset": {
+        "startTomorrow": "내일",
+        "doneNoDate": "업적 초기화됨.",
+        "failed": "업적 초기화가 실패했습니다"
       },
       "preferences": {
         "saveFailed": "설정 저장에 실패했습니다.",
@@ -1418,7 +1540,9 @@
         "magic-links": "매직 링크",
         "oidc": "OIDC / SSO",
         "tts": "텍스트 음성 변환",
-        "server-fonts": "서버 폰트"
+        "ai": "AI",
+        "server-fonts": "서버 글꼴",
+        "api-keys": "API 키"
       },
       "tts": {
         "title": "제공자",
@@ -1490,6 +1614,9 @@
           "summaryUnsaved": "{count, plural, other {# 음성이 구성됨}} - 저장되지 않은 변경사항",
           "importFromProvider": "제공자에서 가져오기",
           "loadPreset": "{preset} 사전 설정 로드",
+          "addVoice": "음성 추가",
+          "duplicateVoiceId": "이 ID를 가진 음성이 이미 존재합니다.",
+          "discardChanges": "저장하지 않은 음성 변경사항을 버릴까요?",
           "importUnsupported": "이 제공자는 음성 검색을 지원하지 않습니다.",
           "importUnsupportedWithPreset": "이 제공자는 음성 검색을 지원하지 않습니다. 대신 \"{preset} 사전 설정 로드\" 버튼을 사용하세요.",
           "discoveryUnsupported": "이 제공자는 음성 목록 엔드포인트를 노출하지 않습니다.",
@@ -1513,12 +1640,268 @@
           "saveVoices": "{count, plural, other {음성 #개 저장}}"
         }
       },
+      "ai": {
+        "loading": "불러오는 중",
+        "costBelow": "< {cost}",
+        "apiTypes": {
+          "openai-chat": "OpenAI 호환",
+          "anthropic-messages": "Anthropic 메시지",
+          "openai-responses": "OpenAI 응답",
+          "unknown": "현재 서버 버전에서 지원하지 않습니다"
+        },
+        "slots": {
+          "fast": "빠름",
+          "careful": "신중",
+          "vision": "시각"
+        },
+        "featureNames": {
+          "connection-test": "제공자 테스트",
+          "try-it": "시도해 보기",
+          "reading-help": "읽기 도움"
+        },
+        "status": {
+          "label": "AI 상태",
+          "requests": "이번 달 요청 수",
+          "spentOf": "{budget} 한도 중 사용됨",
+          "spent": "이번 달 사용량",
+          "built": "만든 스토리 가이드",
+          "failed": "실패한 요청",
+          "review": "검토",
+          "budgetUsed": "월간 한도 사용 비율",
+          "connectionFailing": "{name}에서 {time}부터 오류가 발생하고 있습니다.",
+          "connectionFailingFeatures": "{name}에서 {time}부터 오류가 발생하고 있어 {features} 기능을 실행할 수 없습니다.",
+          "testAgain": "다시 시도",
+          "show": "보기",
+          "raiseLimit": "한도 올리기",
+          "addPrices": "가격 추가",
+          "setup": {
+            "provider": "제공자 추가",
+            "providerBrief": "Anthropic, OpenAI, 로컬 서버 등",
+            "models": "모델 선택",
+            "features": "기능 켜기",
+            "done": "완료"
+          }
+        },
+        "providers": {
+          "title": "제공자",
+          "presetsLabel": "제공자 프리셋",
+          "columns": {
+            "provider": "제공자",
+            "address": "주소 및 키",
+            "status": "상태",
+            "month": "이번 달"
+          },
+          "requests": "{count, plural, other {#개 요청}}",
+          "testNamed": "{name} 테스트",
+          "editNamed": "{name} 편집"
+        },
+        "overview": {
+          "loadFailed": "이번 달의 AI 사용량을 불러오지 못했습니다.",
+          "viewUsage": "사용량 보기"
+        },
+        "connections": {
+          "add": "제공자 추가",
+          "emptyTitle": "아직 AI 제공자가 없습니다",
+          "loadFailed": "AI 제공자를 불러오지 못했습니다.",
+          "noKey": "키 없음",
+          "keySaved": "키 저장됨",
+          "statusWorking": "동작 중, {time} 테스트됨",
+          "statusFailing": "{time}부터 장애 발생 중",
+          "statusUntested": "검사 안 됨",
+          "statusQuota": "한도 도달함",
+          "quotaUntil": "{model}: {time}까지 한도가 소진되었습니다.",
+          "quotaChecking": "{model}: 한도가 소진되었습니다. 15분마다 다시 확인합니다.",
+          "unusable": "현재 서버 버전은 이 제공자의 API 종류를 지원하지 않습니다.",
+          "providerSaid": "제공자 메시지: {message}",
+          "test": "테스트",
+          "delete": "삭제",
+          "deleteNamed": "{name} 삭제",
+          "testPassed": "{name}이 테스트를 완료했습니다",
+          "testFailed": "{name}이 테스트를 실패했습니다",
+          "testQuota": "{name}에서 응답했지만, 한도가 소진되었습니다. 요청은 한도가 초기화될 때까지 대기합니다.",
+          "testQuotaUntil": "{name}에서 응답했지만, {time}까지 한도가 소진되었습니다. 요청은 한도가 초기화될 때까지 대기합니다.",
+          "deleteTitle": "{name}을/를 제거할까요?",
+          "deleted": "{name} 삭제됨",
+          "deleteFailed": "이 제공자를 삭제할 수 없었습니다.",
+          "inUseTitle": "{name}은/는 사용 중입니다",
+          "goToModels": "모델 보러가기"
+        },
+        "models": {
+          "title": "모델",
+          "loadFailed": "AI 설정을 불러오지 못했습니다.",
+          "listFailed": "모델 리스트를 불러오지 못했습니다.",
+          "measured": "스토리 가이드는 빠른 모델로 GPT-6 Luna를, 신중 모델로 GPT-6.1 Terra를 사용해 측정했습니다. 다른 모델도 사용 가능하나, 정확도가 떨어질 수 있습니다.",
+          "none": "없음",
+          "model": "모델",
+          "deployment": "배포 이름",
+          "modelPlaceholder": "검색하거나 모델 ID 입력",
+          "listLoading": "모델 목록 불러오는 중",
+          "listFailedHint": "모델 목록을 불러오지 못했습니다. 모델 ID를 입력하거나 다시 시도하세요.",
+          "priceShort": "백만 토큰마다 입력에 {input}, 출력에 {output}",
+          "contextShort": "{tokens} 컨텍스트",
+          "priceInput": "입력 가격",
+          "priceOutput": "출력 가격",
+          "priceInvalid": "두 가격을 숫자로 입력하거나, 둘 다 비워두세요.",
+          "advanced": "고급",
+          "jsonMode": "JSON 모드",
+          "jsonModeBrief": "자동은 마지막 제공자 테스트에서 확인된 방식을 사용합니다.",
+          "jsonModes": {
+            "auto": "자동",
+            "schema": "JSON 스키마",
+            "json": "JSON 모드"
+          },
+          "effort": "추론 강도",
+          "efforts": {
+            "auto": "자동",
+            "none": "없음",
+            "minimal": "최소",
+            "low": "낮음",
+            "medium": "중간",
+            "high": "높음",
+            "xhigh": "매우 높음",
+            "max": "최대"
+          },
+          "save": "저장",
+          "saved": "{slot} 슬롯 저장됨",
+          "saveFailed": "슬롯을 저장하지 못했습니다.",
+          "try": "시도해 보기",
+          "trying": "시도 중",
+          "tryFailed": "시도하지 못했습니다.",
+          "tryDone": "{count, plural, other {{model} 모델이 책 #권을 찾음}}, 소요 시간 {time}, 비용 {cost}.",
+          "tryDoneBooks": "{count, plural, other {{model} 모델이 책 #권을 읽음}}, 소요 시간 {time}, 비용 {cost}.",
+          "durationMs": "{ms} 밀리초",
+          "durationSeconds": "{seconds} 초",
+          "tryJson": "응답 형식: {how}",
+          "costUnknown": "비용 알 수 없음",
+          "tryErrors": {
+            "off": "이 서버에서 AI 요청이 꺼져 있습니다."
+          }
+        }
+      },
       "serverFonts": {
-        "title": "서버 폰트",
+        "title": "서버 글꼴",
         "subtitle": "사용자가 일일이 자체적으로 업로드할 필요 없이, 모든 사용자가 전자책 리더에서 사용할 수 있는 폰트를 업로드합니다.",
-        "listLabel": "서버 폰트",
-        "noFontsYet": "아직 서버 폰트가 없습니다",
-        "noFontsHint": "이곳에 추가하는 폰트는 모든 사용자의 리더에서 표시됩니다."
+        "listLabel": "서버 글꼴",
+        "noFontsYet": "아직 서버 글꼴이 없습니다",
+        "noFontsHint": "여기에 추가하는 글꼴은 모든 사용자의 리더에서 표시됩니다.",
+        "addFonts": "글꼴 추가",
+        "filterLabel": "글꼴 필터",
+        "filterPlaceholder": "글꼴 필터",
+        "filterClear": "필터 지우기",
+        "noMatches": "\"{query}\"하고 일치하는 글꼴 없음",
+        "previewLabel": "텍스트 미리보기",
+        "previewPlaceholder": "입력해서 모든 글꼴로 미리보기",
+        "previewSize": "미리보기 크기",
+        "previewSizeOption": "{size} px",
+        "familiesUnit": "{count, plural, other {글꼴}}",
+        "filesOfMax": "{max}개 파일 중 {count}",
+        "onDisk": "디스크 점유량 {size}",
+        "columns": {
+          "family": "글꼴",
+          "specimen": "미리보기",
+          "styles": "스타일",
+          "readers": "사용 현황"
+        },
+        "fileSummary": "{count, plural, one {#개 파일} other {#개 파일}} · {size}",
+        "newBadge": "신규",
+        "styles": {
+          "single": "{style} 만",
+          "many": "스타일 {count}개",
+          "manyNoItalics": "스타일 {count}개, 기울임꼴 없음"
+        },
+        "facts": {
+          "books": "{count, plural, other {책 #권에 적용}}",
+          "booksDetail": "{books, plural, other {책 #권}}에 {readers, plural, other {독자 #명}}이 설정함",
+          "defaults": "{count, plural, other {독자 #명의 기본 글꼴}}",
+          "hidden": "{count, plural, other {독자 #명이 숨김}}"
+        },
+        "moreActions": "{name} 더 보기",
+        "menu": {
+          "rename": "글꼴 이름 변경",
+          "addFiles": "파일 추가",
+          "remove": "글꼴 제거..."
+        },
+        "footerHint": "모든 독자는 리더의 글꼴 목록에서 이를 볼 수 있으며 리더 › 글꼴에서 숨길 수도 있습니다.",
+        "empty": {
+          "dropHint": "또는 이 페이지의 아무 곳에나 파일을 끌어다 놓으세요",
+          "tip": "글꼴은 보통체, 이탤릭체, 굵은체, 굵은 이탤릭체 네 개의 파일을 갖추는 것이 가장 좋습니다. 가변 글꼴 파일 하나로 모든 굵기 스타일을 표현할 수 있습니다."
+        },
+        "drop": {
+          "title": "{count, plural, other {놓아서 모든 독자에게 파일 #개 추가}}"
+        },
+        "upload": {
+          "ariaLabel": "업로드 진행 상황",
+          "title": "{count, plural, other {파일 #개 추가 중}}",
+          "progress": "{total}개 중 {done}개 추가됨",
+          "addedCount": "{count}개 추가됨",
+          "duplicateCount": "{count}개 이미 있음",
+          "refusedCount": "{count}개 추가 안 됨",
+          "dismiss": "닫기",
+          "newFamily": "새 글꼴",
+          "states": {
+            "queued": "대기 중",
+            "uploading": "업로드 중",
+            "added": "추가됨",
+            "duplicate": "이미 서버에 있음",
+            "refused": "추가되지 않음",
+            "failed": "실패"
+          },
+          "reasons": {
+            "tooLarge": "{maxMb} MB보다 큽니다.",
+            "unsupportedType": "글꼴 파일이 아닙니다. TTF, OTF, WOFF나 WOFF2 파일을 올려주세요.",
+            "invalidFile": "파일이 손상되었거나 글꼴이 아닙니다.",
+            "faceTaken": "{familyName} 글꼴에 이미 이 두께와 스타일의 파일이 있습니다.",
+            "limitReached": "서버에 이미 {limit}개의 글꼴 파일이 있습니다.",
+            "failed": "업로드에 실패했습니다. 다시 시도해 주세요."
+          }
+        },
+        "sheet": {
+          "description": "{name}의 미리보기, 이름 변경 및 파일 관리",
+          "variable": "변수",
+          "preview": "미리보기",
+          "pageColour": "페이지 색상",
+          "papers": {
+            "app": "앱 표면",
+            "white": "흰색 페이지",
+            "sepia": "세피아 페이지",
+            "night": "야간 페이지"
+          },
+          "previewHeading": "살아 있는 꽃들의 정원",
+          "previewParagraph1": "앨리스는 깜짝 놀라 주위를 둘러보았어요. “어머, 우리 여태 이 나무 아래에 있었던 것 같아! 모든 게 아까랑 똑같잖아!”",
+          "previewParagraph2": "“자, 여기서는 말이야, 같은 자리에 있으려면 있는 힘껏 달려야 해. 다른 곳에 가고 싶다면 적어도 그보다 두 배는 빨리 달려야 하고!”",
+          "styles": "스타일",
+          "stylesHint": "리더의 스타일 항목에 표시되는 선택지",
+          "singleStyleNote": "스타일이 하나뿐이라 독자에게 스타일 항목이 표시되지 않습니다. 책의 굵은 글씨와 기울임꼴은 브라우저가 {style} 스타일을 변형해 흉내 냅니다.",
+          "inReader": "리더에서",
+          "inReaderHint": "모든 독자가 리더 › 설정에서 보게 되는 폰트 목록으로, {name} 폰트가 선택된 상태입니다.",
+          "pickerLabel": "리더 폰트 목록 미리보기",
+          "files": "파일",
+          "filesUsed": "이 서버에서 {max}개 중 {count}개 사용 중",
+          "fileDetail": "{summary} · {date} 추가됨",
+          "upright": "정체",
+          "italic": "기울임꼴",
+          "fileActions": "{name} 작업 더 보기",
+          "changeStyle": "굵기 및 스타일 변경",
+          "removeFile": "파일 삭제",
+          "removeFileQuestion": "모든 독자에게서 이 파일을 삭제할까요?",
+          "weight": "굵기",
+          "style": "스타일",
+          "name": "글꼴 이름",
+          "nameHint": "독자는 이 이름을 보고 글꼴을 선택합니다.",
+          "nameHiddenWarning": "{count, plural, other {독자 #명이 {name} 폰트를 숨겼습니다}}; 이름을 바꾸면 다시 표시됩니다.",
+          "nameBooksWarning": "이름을 바꾸면 {count, plural, other {이 폰트를 사용하는 책 #권}}이 책 고유의 폰트로 돌아갑니다.",
+          "readers": "독자",
+          "stats": {
+            "books": "{count, plural, other {이 폰트를 사용하는 책}}",
+            "defaults": "{count, plural, other {기본 폰트로 쓰는 독자}}",
+            "hidden": "{count, plural, other {숨긴 독자}}"
+          },
+          "readersPrivacy": "개수만 표시됩니다. 어떤 책과 어떤 독자인지는 공개되지 않습니다.",
+          "removeLabel": "글꼴 삭제",
+          "removeQuestion": "모든 독자에게서 {name} 글꼴을 삭제할까요?",
+          "removeConsequenceBooks": "{books, plural, other {책 #권}}에 {readers, plural, other {독자 #명}}이 이 글꼴을 설정했습니다; 해당 책은 책 고유의 글꼴로 돌아갑니다.",
+          "removeConsequenceFiles": "{count, plural, other {서버에서 파일 #개가 삭제됩니다.}}"
+        }
       }
     },
     "common": {
@@ -1537,8 +1920,7 @@
         "hardcover": "Hardcover",
         "admin": "관리자",
         "system": "시스템",
-        "account": "계정",
-        "podcasts": "팟캐스트"
+        "account": "계정"
       }
     },
     "integrations": {
@@ -3787,7 +4169,6 @@
       "presetClearAll": "초기화",
       "permissionGroups": {
         "content": "콘텐츠",
-        "podcasts": "팟캐스트",
         "devicesAccess": "기기 및 접근",
         "email": "이메일",
         "administration": "관리",
@@ -4368,8 +4749,6 @@
       "User": "사용자",
       "Library": "라이브러리",
       "Book": "책",
-      "Podcast": "팟캐스트",
-      "PodcastEpisode": "팟캐스트 에피소드",
       "Collection": "컬렉션",
       "SmartScope": "스마트 스코프",
       "BookDockFile": "책 창고 파일",
@@ -4434,17 +4813,6 @@
       "LibraryWriteMetadataToFiles": "파일에 메타데이터 작성",
       "LibraryBulkRename": "라이브러리 파일 이름 변경",
       "LibraryRecomputeAddedAt": "재계산 날짜가 추가되었습니다.",
-      "PodcastCreate": "팟캐스트 만들기",
-      "PodcastUpdate": "팟캐스트 업데이트",
-      "PodcastArchive": "팟캐스트 보관",
-      "PodcastRestore": "팟캐스트 복원",
-      "PodcastPurge": "팟캐스트 제거",
-      "PodcastMerge": "팟캐스트 병합",
-      "PodcastDownload": "팟캐스트 에피소드 다운로드",
-      "PodcastDownloadRemove": "팟캐스트 다운로드 삭제",
-      "PodcastRetentionUpdate": "팟캐스트 보존 업데이트",
-      "PodcastOpmlImport": "팟캐스트 가져오기 OPML",
-      "PodcastOpmlExport": "팟캐스트 내보내기 OPML",
       "BookUpload": "책 업로드",
       "BookMetadataUpdate": "책 메타데이터 업데이트",
       "BookMetadataLocksUpdate": "메타데이터 잠금 업데이트",
@@ -7675,7 +8043,6 @@
     },
     "createDialog": {
       "title": "새로운 컬렉션",
-      "podcastTitle": "새로운 팟캐스트 컬렉션",
       "namePlaceholder": "예시: 즐겨찾기"
     },
     "editDialog": {
@@ -7805,30 +8172,6 @@
       "seeAllLibraries": "모든 라이브러리 보기 ({count})",
       "seeAllSmartScopes": "모든 스마트 스코프 보기 ({count})",
       "seeAllCollections": "모든 컬렉션 보기 ({count})",
-      "podcasts": "팟캐스트",
-      "newPodcastLibrary": "새로운 팟캐스트 라이브러리",
-      "noPodcastLibraries": "아직 팟캐스트 라이브러리가 없습니다.",
-      "filterPodcastLibraries": "팟캐스트 라이브러리 필터링",
-      "filterPodcastLibrariesPlaceholder": "팟캐스트 라이브러리 필터링...",
-      "seeAllPodcastLibraries": "모든 팟캐스트 라이브러리 보기({count})",
-      "podcastScopes": "팟캐스트 범위",
-      "newPodcastScope": "새로운 팟캐스트 범위",
-      "noPodcastScopes": "아직 팟캐스트 범위가 없습니다.",
-      "filterPodcastScopes": "팟캐스트 범위 필터링",
-      "filterPodcastScopesPlaceholder": "팟캐스트 범위 필터링...",
-      "seeAllPodcastScopes": "모든 팟캐스트 범위 보기({count})",
-      "podcastCollections": "팟캐스트 컬렉션",
-      "newPodcastCollection": "새로운 팟캐스트 컬렉션",
-      "noPodcastCollections": "아직 팟캐스트 컬렉션이 없습니다.",
-      "filterPodcastCollections": "팟캐스트 컬렉션 필터링",
-      "filterPodcastCollectionsPlaceholder": "팟캐스트 컬렉션 필터링...",
-      "seeAllPodcastCollections": "모든 팟캐스트 컬렉션 보기({count})",
-      "queue": "대기열",
-      "mode": {
-        "books": "도서",
-        "podcasts": "팟캐스트",
-        "switcherAria": "책과 팟캐스트 간 전환"
-      },
       "updateAvailable": "{version}(으)로 업데이트",
       "updateTooltip": "{version} 업데이트 사용 가능",
       "openUpdateRelease": "GitHub에서 {version} 릴리스 열기",
@@ -7842,15 +8185,7 @@
         "dropped": "{name}이(가) {position}/{total} 위치로 내려갔습니다.",
         "cancelled": "재정렬 취소됨. {name}이(가) {position}/{total} 위치로 돌아갔습니다.",
         "filteredHint": "필터를 초기화하려면 재정렬하세요"
-      },
-      "podcastImportProgress": "{processed} / {total} 파일",
-      "podcastImportCounting": "파일 수 계산 중…",
-      "playlists": "스마트 재생 목록",
-      "newPlaylist": "새로운 스마트 재생목록",
-      "noPlaylists": "아직 스마트 재생목록이 없습니다.",
-      "filterPlaylists": "스마트 재생목록 필터링",
-      "filterPlaylistsPlaceholder": "스마트 재생목록 필터링...",
-      "seeAllPlaylists": "모든 스마트 재생목록 보기({count})"
+      }
     },
     "selectionActionBar": {
       "setReadingStatus": "독서 상태 설정",
@@ -7943,11 +8278,6 @@
       "description": "이 {entity}은(는) 존재하지 않거나 삭제되었습니다.",
       "goBack": "뒤로 가기"
     },
-    "media": {
-      "volume": "볼륨",
-      "mute": "음소거",
-      "unmute": "음소거 해제"
-    },
     "themePicker": {
       "light": "라이트",
       "dark": "다크",
@@ -7996,8 +8326,7 @@
       "sort": {
         "custom": "커스텀 순서",
         "name": "이름",
-        "bookCount": "책 개수",
-        "showCount": "표시 횟수"
+        "bookCount": "책 개수"
       },
       "ascending": "오름차순",
       "descending": "내림차순",
@@ -8006,9 +8335,7 @@
       "noMatches": "일치하는 항목 없음",
       "noMatchesHint": "다른 검색어를 사용해 보세요.",
       "bookCount": "책 개수: {count}개",
-      "showCount": "표시: {count}",
       "librariesEmptyHint": "책을 추가하려면 라이브러리를 만들어 주세요.",
-      "podcastLibrariesEmptyHint": "프로그램 팔로우를 시작하려면 팟캐스트 라이브러리를 만드세요.",
       "smartScopesEmptyHint": "스마트 스코프는 자주 사용하는 필터를 기억합니다.",
       "collectionsEmptyHint": "컬렉션은 사용자가 직접 고른 책들을 그룹화합니다."
     },
@@ -8067,9 +8394,7 @@
     "common": {
       "failedToLoad": "로드에 실패했습니다.",
       "retry": "재시도",
-      "untitled": "제목 없음",
-      "cover": "표지",
-      "bookCover": "책 표지"
+      "untitled": "제목 없음"
     },
     "libraryLoad": {
       "errorTitle": "라이브러리를 로드할 수 없습니다",
@@ -8080,7 +8405,6 @@
       "empty": {
         "continueReading": "현재 읽고 있는 책이 없습니다. 책을 읽기 시작하면 이곳에 표시됩니다.",
         "continueListening": "현재 듣고 있는 오디오북이 없습니다. 오디오북을 재생하시면 이곳에 표시됩니다.",
-        "continuePodcasts": "아직 진행 중인 팟캐스트 에피소드가 없습니다. 여기에서 보려면 시작하세요.",
         "wantToRead": "아직 '읽고 싶음'으로 표시된 책이 없습니다.",
         "upNextInSeries": "아직 표시할 시리즈 후권이 없습니다. 현재 권을 다 읽은 뒤에 다음 권이 표시됩니다.",
         "recentlyAdded": "아직 라이브러리에 책이 없습니다.",
@@ -8089,30 +8413,17 @@
       }
     },
     "settings": {
-      "title": "대시보드 사용자 정의",
-      "tabs": {
-        "widgets": "위젯",
-        "shelves": "선반"
-      },
       "widgetNames": {
         "readingStreak": "출석",
         "currentlyReading": "읽고 있는 책",
         "readingGoal": "독서 목표",
-        "readingDna": "독서 DNA",
         "monthlyChallenge": "월간 챌린지",
-        "highlightOfTheDay": "오늘의 하이라이트",
-        "neglectedGems": "빛 바랜 보석",
-        "readingRhythm": "독서 리듬",
-        "diversityScore": "다양성 점수",
-        "libraryOverview": "라이브러리 요약",
-        "yearProjection": "연간 전망",
-        "longWait": "기다리는 책"
+        "highlightOfTheDay": "오늘의 하이라이트"
       },
       "shelfNames": {
         "recentlyAdded": "최근 추가된 책",
         "continueReading": "이어서 읽기",
         "continueListening": "이어서 듣기",
-        "continuePodcasts": "팟캐스트 계속하기",
         "wantToRead": "읽고 싶은 책",
         "upNextInSeries": "시리즈의 다음 이야기",
         "random": "새로운 책 찾아보기",
@@ -8130,21 +8441,12 @@
         "title": "대시보드 라이브러리",
         "description": "이 대시보드에 책과 독서 데이터를 제공할 라이브러리를 선택하세요.",
         "allLibraries": "접근 가능한 모든 라이브러리",
-        "summaryNone": "선택된 라이브러리 없음",
-        "summaryCount": "{count, plural, one {#개 라이브러리} other {#개 라이브러리}}",
         "required": "최소 한 개 이상의 라이브러리를 선택하세요."
       },
       "shelfRows": {
         "label": "책 행 개수",
-        "option": "{count, plural, one {1줄로 나열} other {#줄로 나열}}",
-        "hint": "각 선반에 표시할 책의 행 개수를 설정합니다. 좁은 화면에서는 최대 두 개만 표시됩니다."
-      },
-      "reorderHintWidget": "드래그하여 순서를 변경하세요. 위젯을 표시하거나 숨기려면 토글하세요.",
-      "reorderHintShelf": "드래그하여 순서를 변경하세요. 선반을 표시하거나 숨기려면 토글하세요.",
-      "smartScope": "스마트 스코프",
-      "noSmartScopes": "스마트 스코프가 아직 없습니다. 사이드바에서 새로 생성해 주세요.",
-      "addShelf": "선반 추가",
-      "resetToDefaults": "기본값으로 초기화"
+        "option": "{count, plural, one {1줄로 나열} other {#줄로 나열}}"
+      }
     },
     "welcome": {
       "emptyTitle": "라이브러리가 비었습니다.",
@@ -8156,100 +8458,16 @@
     "widgets": {
       "currentlyReading": {
         "title": "읽고 있는 책",
-        "empty": "읽고 있는 책이 없습니다. 책을 읽기 시작하면 이곳에 표시됩니다.",
-        "continueReading": "이어서 읽기"
-      },
-      "diversityScore": {
-        "title": "다양성 점수",
-        "notEnoughData": "다양성 점수를 확인하려면 최소 3권의 책을 읽어 주세요.",
-        "booksAnalyzed": "{count, plural, =0 {분석된 책 없음} one {#권의 책이 분석됨} other {#권의 책이 분석됨}}",
-        "subScores": {
-          "genre": "장르",
-          "author": "저자",
-          "era": "시대",
-          "language": "언어"
-        }
+        "empty": "읽고 있는 책이 없습니다. 책을 읽기 시작하면 이곳에 표시됩니다."
       },
       "highlightOfTheDay": {
         "title": "오늘의 하이라이트",
         "empty": "책을 읽으며 추가한 하이라이트를 여기서 확인하실 수 있습니다."
       },
-      "libraryOverview": {
-        "title": "라이브러리 요약",
-        "empty": "라이브러리가 비어 있습니다. 책을 추가해서 시작해 보세요.",
-        "addedThisYear": "올해 책 {count}권이 추가됨",
-        "stats": {
-          "books": "책",
-          "authors": "저자",
-          "series": "시리즈",
-          "storage": "저장 공간"
-        }
-      },
-      "longWait": {
-        "title": "기다리는 책",
-        "empty": "기다리는 책이 없습니다. 이미 모두 읽기 시작하셨어요!",
-        "daysWaiting": "일째 기다리는 중",
-        "pages": "{count, plural, =0 {페이지 없음} one {#페이지} other {#페이지}}",
-        "startReading": "독서 시작"
-      },
-      "monthlyChallenge": {
-        "title": "월간 챌린지",
-        "complete": "완료!"
-      },
-      "neglectedGems": {
-        "title": "빛 바랜 보석",
-        "empty": "개인 최고 평점 도서들을 모두 읽었습니다!",
-        "rating": "{rating}/5",
-        "daysWaiting": "{count}일째 기다리는 중",
-        "queued": "대기 중",
-        "addToQueue": "대기열에 추가",
-        "shuffle": "섞기"
-      },
-      "readingDna": {
-        "title": "독서 DNA",
-        "notEnoughData": "독서 DNA를 해제하려면 최소 5권의 책을 읽어 주세요.",
-        "basedOn": "{count, plural, =0 {0개 도서 기반} one {#개 도서 기반} other {#개 도서 기반}}",
-        "traits": {
-          "length": "길이",
-          "variety": "다양성",
-          "rhythm": "리듬",
-          "time": "시간",
-          "speed": "속도"
-        }
-      },
       "readingGoal": {
-        "title": "{year}년 독서 목표",
-        "setGoalPrompt": "진행 상황을 추적하기 전에 먼저 독서 목표를 설정하세요.",
         "setGoal": "목표 설정",
         "booksPerYear": "연간 도서 수",
-        "ofGoal": "{goal}권 목표",
-        "percentComplete": "{percentage}% 완료",
         "editGoal": "목표 수정"
-      },
-      "readingRhythm": {
-        "title": "독서 리듬",
-        "empty": "독서 리듬을 확인하려면 독서를 시작해 보세요.",
-        "activeDays": "{count, plural, =0 {활동일 없음} one {# 활동일} other {# 활동일}}",
-        "consistency": "{activeDays} · 꾸준함 {percent}%",
-        "avgPerDay": "평균 {time}/일"
-      },
-      "readingStreak": {
-        "title": "출석",
-        "empty": "오늘의 독서를 시작하면 출석이 표시됩니다.",
-        "streakLabel": "{count, plural, =0 {일 연속 출석} one {일 연속 출석} other {N일 연속 출석}}",
-        "best": "{count, plural, =0 {최고 기록: 0일} one {최고 기록: #일} other {최고 기록: #일}}",
-        "lastSevenDays": "지난 7일"
-      },
-      "yearProjection": {
-        "title": "연간 전망",
-        "books": "책",
-        "trendUp": "상승세",
-        "trendDown": "하락세",
-        "trendSteady": "꾸준한 속도",
-        "pages": "페이지",
-        "hours": "시간",
-        "readCount": "{count}권 읽음",
-        "daysLeft": "{count}일 남음"
       }
     }
   },
@@ -8443,15 +8661,7 @@
     }
   },
   "errors": {
-    "network": "BookOrbit에 연결할 수 없습니다. 연결을 확인한 후 다시 시도하세요.",
-    "codes": {
-      "PODCAST_LOCAL_NO_REFRESH": "이 프로그램에는 피드가 없으므로 새로고침할 항목이 없습니다.",
-      "PODCAST_LOCAL_NO_DOWNLOAD": "이 에피소드는 본인의 파일 중 하나이므로 다운로드할 것이 없습니다. 귀하의 사본은 이미 유일한 사본입니다.",
-      "PODCAST_LOCAL_FILE_NOT_REMOVABLE": "이 에피소드는 귀하 소유의 파일 중 하나이므로 BookOrbit에서는 삭제되지 않습니다. 폴더에서 직접 제거하세요.",
-      "PODCAST_LOCAL_MEDIA_MISSING": "이 에피소드의 유일한 사본이 더 이상 디스크에 없으므로 재생할 수 없습니다.",
-      "PODCAST_LOCAL_FOLDER_EMPTY": "이 폴더에는 BookOrbit 가져올 수 있는 오디오가 없으므로 쇼가 될 수 없습니다.",
-      "PODCAST_STORAGE_FULL": "이 팟캐스트 라이브러리에 저장 공간이 부족합니다. 공간을 확보하거나 할당량을 늘린 후 다시 시도하세요. 지역 쇼에 속한 파일은 공간을 확보하기 위해 제거되지 않습니다."
-    }
+    "network": "BookOrbit에 연결할 수 없습니다. 연결을 확인한 후 다시 시도하세요."
   },
   "hardcover": {
     "settings": {
@@ -8718,16 +8928,6 @@
           "more": "아이콘 더 보기"
         },
         "identity": "신원",
-        "podcastName": "팟캐스트 라이브러리 이름",
-        "podcastPlaceholder": "내 팟캐스트",
-        "podcastDefaultName": "팟캐스트",
-        "type": {
-          "title": "라이브러리 유형",
-          "books": "도서",
-          "booksHint": "전자책, 만화, 오디오북",
-          "podcasts": "팟캐스트",
-          "podcastsHint": "RSS 피드 및 관리되는 에피소드 저장"
-        },
         "cover": {
           "portraitTitle": "세로 2:3",
           "portraitHint": "전자책 및 혼합 라이브러리",
@@ -8744,9 +8944,7 @@
         "browseDescription": "브라우저를 벗어나지 않고 하나 이상의 폴더를 선택하세요.",
         "selectedTitle": "선택된 폴더",
         "addFolders": "폴더 추가",
-        "manualEntry": "경로 수동 입력",
         "absolutePath": "서버 절대 경로",
-        "addFolder": "폴더 추가",
         "removeFolder": "{folder} 삭제",
         "manualCheckHint": "수동 경로는 나머지 선택 폴더들과 함께 테스트됩니다.",
         "pathPlaceholder": "/path/to/books",
@@ -8760,26 +8958,14 @@
         "runPrescanHint": "저장하기 전에 경로 유효성 검사를 위해 사전 스캔을 실행하세요.",
         "scanning": "스캔 중…",
         "prescan": "사전 스캔",
-        "local": {
-          "title": "기존 팟캐스트 폴더",
-          "optional": "선택",
-          "description": "이미 팟캐스트를 보관하고 있는 폴더입니다. BookOrbit는 팟캐스트가 있는 곳에서 해당 폴더를 읽고 그 안에 있는 항목의 이름을 바꾸거나 이동하거나 삭제하지 않습니다.",
-          "addTitle": "기존 팟캐스트 폴더 추가",
-          "addDescription": "바로 안에 있는 모든 폴더는 쇼가 됩니다.",
-          "add": "다른 폴더 추가",
-          "remove": "{folder} 삭제"
-        },
         "listTitle": "폴더",
-        "storageTitle": "저장 폴더",
         "matchingFiles": "{count, plural, other {# 일치하는 파일}}",
         "bookCount": "{count, plural, other {# 도서}}",
         "checkAll": "폴더를 다시 확인하세요.",
         "checkAgain": "{folder}를 다시 확인하세요.",
         "checkHint": "각 폴더는 추가하는 즉시 확인됩니다. 다른 라이브러리가 이미 읽고 있는 폴더에는 플래그가 지정됩니다. 두 라이브러리 모두 동일한 파일을 가져오기 때문입니다.",
         "emptyHint": "아래에 서버 경로를 붙여넣거나 찾아보세요.",
-        "emptyPodcastHint": "다운로드한 팟캐스트 에피소드를 저장할 위치를 선택하세요.",
         "pastePlaceholder": "서버 경로를 붙여넣으세요. 예: /books/공상과학",
-        "pastePodcastPlaceholder": "서버 경로를 붙여넣으세요. 예: /팟캐스트",
         "browse": "찾아보기...",
         "status": {
           "checking": "검사 중",
@@ -9130,8 +9316,6 @@
         "metadataFile": "{format} 리드 · 도서 파일 먼저",
         "metadataOpf": "{format} 리드 · 메타데이터.opf 먼저",
         "reading": "시작됨 {start} · 완료됨 {finish}",
-        "watching": "폴더 감시 중",
-        "notWatching": "시청하지 않음",
         "watchingScheduled": "시청 중 · {schedule}",
         "watchingOnly": "시청 중 · 일정 없음",
         "scheduledOnly": "시청하지 않음 · {schedule}",
@@ -9149,8 +9333,6 @@
         "nameRequired": "라이브러리 이름을 입력하세요.",
         "iconRequired": "아이콘을 선택하세요.",
         "folderRequired": "폴더를 하나 이상 추가하세요.",
-        "podcastStorageFolder": "팟캐스트용 저장 폴더를 정확히 하나만 선택하세요.",
-        "podcastFolderOverlap": "기존 팟캐스트 폴더는 저장소 폴더 외부에 있어야 합니다.",
         "cronInvalid": "유효한 5필드 크론 표현식을 입력하세요.",
         "readingStartRange": "읽기 시작은 0.05%에서 5% 사이여야 합니다.",
         "fileSizeRange": "파일 크기 제한은 1MB에서 10,000MB 사이의 정수여야 합니다.",
@@ -10211,7 +10393,6 @@
     },
     "createDialog": {
       "title": "새 스마트 스코프",
-      "podcastTitle": "새로운 스마트 재생 목록",
       "createFailed": "스마트 스코프 생성에 실패했습니다."
     },
     "saveAsDialog": {
@@ -10242,7 +10423,6 @@
     },
     "errors": {
       "load": "스마트 범위를 로드하지 못했습니다.",
-      "loadEpisodes": "이 스마트 재생목록의 에피소드를 로드하지 못했습니다.",
       "save": "스마트 범위를 저장하지 못했습니다.",
       "delete": "스마트 범위를 삭제하지 못했습니다.",
       "reorder": "스마트 범위를 재정렬하지 못했습니다.",
@@ -10977,7 +11157,6 @@
       "retry": "재시도"
     },
     "bookView": {
-      "sort": "정렬",
       "sortOn": "기준값",
       "resetSort": "정렬 기준 초기화",
       "shuffle": "섞기",
@@ -11003,7 +11182,6 @@
     },
     "dashboard": {
       "customize": "대시보드 커스터마이징",
-      "allShelvesHidden": "모든 선반이 숨겨져 있습니다.",
       "greeting": {
         "night": "안녕하세요,",
         "morning": "좋은 아침이에요,",
@@ -11126,35 +11304,6 @@
         "noMatchHint": "필터 규칙을 조정해 보세요.",
         "edit": "스마트 스코프 편집"
       }
-    },
-    "podcastScope": {
-      "title": "스마트 재생목록",
-      "entity": "스마트 재생목록",
-      "loadFailed": "이 재생목록의 에피소드를 로드할 수 없습니다.",
-      "loadMoreFailed": "더 많은 에피소드를 로드할 수 없습니다.",
-      "retry": "재시도",
-      "editRules": "규칙 수정",
-      "saveFailed": "재생목록 규칙을 저장할 수 없습니다.",
-      "deleteFailed": "이 재생목록을 삭제할 수 없습니다.",
-      "empty": {
-        "title": "일치하는 에피소드가 없습니다.",
-        "hint": "더 많은 에피소드에 맞게 규칙을 조정하세요."
-      }
-    },
-    "podcastCollection": {
-      "title": "팟캐스트 컬렉션",
-      "entity": "팟캐스트 컬렉션",
-      "loadFailed": "이 컬렉션의 프로그램을 로드할 수 없습니다.",
-      "remove": "삭제",
-      "removeAria": "이 컬렉션에서 {name} 제거",
-      "removed": "삭제됨 {name}",
-      "removeFailed": "해당 프로그램을 삭제할 수 없습니다.",
-      "empty": {
-        "title": "아직 공연이 없습니다.",
-        "hint": "팟캐스트 라이브러리에서 이 컬렉션에 프로그램을 추가하세요."
-      },
-      "loadMoreFailed": "더 많은 프로그램을 로드할 수 없습니다.",
-      "retry": "재시도"
     }
   },
   "whatsNew": {
@@ -11187,825 +11336,9 @@
     "previousImage": "이전 이미지",
     "nextImage": "다음 이미지"
   },
-  "podcast": {
-    "actions": {
-      "add": "추가",
-      "cancel": "취소",
-      "save": "저장",
-      "play": "재생",
-      "pause": "일시중지",
-      "playEpisode": "에피소드 재생",
-      "listen": "듣기",
-      "remove": "삭제",
-      "episodeActions": "에피소드 작업",
-      "removeFromQueue": "대기열에서 제거",
-      "addToQueue": "대기열에 추가",
-      "playNext": "다음 재생",
-      "retryDownload": "다운로드 다시 시도",
-      "download": "다운로드",
-      "removeDownload": "다운로드 제거",
-      "markUnplayed": "재생하지 않은 것으로 표시",
-      "markPlayed": "마크가 플레이함",
-      "follow": "팔로우",
-      "unfollow": "팔로우 취소",
-      "followPodcast": "팟캐스트 팔로우",
-      "unfollowPodcast": "팟캐스트 팔로우 취소",
-      "resume": "이력서",
-      "playLatest": "최신작 재생",
-      "moveToTop": "맨 위로 이동",
-      "playFromHere": "여기에서 재생",
-      "moveDown": "아래로 이동",
-      "clearQueue": "대기열 지우기",
-      "clearAll": "모두 지우기",
-      "search": "검색",
-      "clearPlayed": "클리어 플레이",
-      "downloadSelected": "다운로드 선택됨",
-      "removeSelectedDownloads": "선택한 다운로드 제거",
-      "markSelectedPlayed": "선택한 항목을 재생한 것으로 표시",
-      "removeSelectedFromQueue": "대기열에서 선택 항목 제거",
-      "selectEpisode": "{title} 선택",
-      "playNamedEpisode": "{title} 플레이",
-      "listenToEpisode": "{title} 듣기",
-      "resumeEpisode": "재개 {title}",
-      "playLatestEpisode": "최신 에피소드 재생 {title}",
-      "episodeDetails": "에피소드 세부정보",
-      "episodeDetailsNamed": "{title}에 대한 에피소드 세부정보",
-      "editEpisodeMetadata": "메타데이터 편집",
-      "openFullPlayer": "전체 플레이어 열기",
-      "reorderEpisode": "{title} 재정렬",
-      "playAll": "모두 재생",
-      "resumeNamed": "재개 {title}",
-      "queueAll": "모두 대기열에 넣기",
-      "markAllPlayed": "모두 플레이한 것으로 표시",
-      "latestCount": "최신 {count}",
-      "downloadLatest": "최신 다운로드",
-      "removeAllDownloads": "모든 다운로드 제거",
-      "pin": "핀",
-      "unpin": "고정 해제",
-      "pinEpisode": "에피소드 고정",
-      "unpinEpisode": "에피소드 고정 해제"
-    },
-    "status": {
-      "nowPlaying": "지금 재생 중",
-      "paused": "일시 정지됨",
-      "downloaded": "다운로드됨",
-      "downloadQueued": "다운로드가 대기 중입니다.",
-      "downloading": "다운로드 중",
-      "downloadFailed": "다운로드에 실패했습니다.",
-      "unavailable": "사용할 수 없음",
-      "played": "플레이함",
-      "following": "팔로우",
-      "playbackProgress": "재생 진행",
-      "downloadProgress": "다운로드 진행률",
-      "removedFromFeed": "더 이상 피드에 없습니다.",
-      "inQueue": "대기열에 있음",
-      "feedFailing": "피드 실패",
-      "archived": "보관됨",
-      "localShow": "로컬",
-      "localShowDescription": "이 프로그램에는 피드가 없습니다. 해당 에피소드는 폴더에 있는 파일입니다.",
-      "missing": "누락",
-      "missingDescription": "이 쇼의 폴더는 더 이상 디스크에 없습니다. 폴더가 다시 돌아올 경우를 대비해 여기에 보관됩니다. 영원히 제거하려면 프로그램을 삭제하세요."
-    },
-    "selection": {
-      "select": "선택",
-      "selectAll": "전체 선택",
-      "count": "{count} 선택됨",
-      "toggleShow": "{title} 선택"
-    },
-    "bulkDelete": {
-      "title": "선택한 프로그램 삭제",
-      "action": "삭제",
-      "confirmPhrase": "DELETE",
-      "description": "프로그램 {count}개와 청취 기록을 포함해 BookOrbit에 저장된 모든 정보가 영구적으로 삭제됩니다. 이 작업은 취소할 수 없습니다.",
-      "descriptionWithFiles": "이렇게 하면 {count} 프로그램, 프로그램에 대해 알고 있는 모든 BookOrbit 및 다운로드한 파일의 {size}가 영구적으로 삭제됩니다. 자신의 폴더는 절대 건드리지 않습니다. 이 작업은 취소할 수 없습니다.",
-      "queued": "{count} 프로그램 삭제 중",
-      "queuedWithFailures": "프로그램 {count}개를 삭제하는 중이며, {failed}개는 시작하지 못했습니다.",
-      "errors": {
-        "prepare": "이 프로그램을 삭제하면 무엇이 제거되는지 알 수 없습니다.",
-        "delete": "선택한 프로그램을 삭제할 수 없습니다."
-      }
-    },
-    "views": {
-      "queue": "대기열"
-    },
-    "labels": {
-      "episodeCount": "{count} 에피소드",
-      "unknownPublisher": "게시자를 알 수 없음",
-      "durationHoursMinutes": "{hours}시간 {minutes}분",
-      "durationMinutes": "{minutes}분",
-      "durationSeconds": "{seconds}초",
-      "durationUnavailable": "기간을 사용할 수 없습니다.",
-      "unknownDate": "알 수 없는 날짜",
-      "seasonEpisode": "S{season} E{episode}",
-      "season": "S{season}",
-      "episode": "E{episode}",
-      "episodeTypeTrailer": "예고편",
-      "episodeTypeBonus": "보너스",
-      "pinnedHint": "고정된 에피소드는 저장 보존 제거로부터 보호됩니다.",
-      "explicit": "명시적",
-      "lastListened": "들음 {time}",
-      "timeLeft": "{time} 왼쪽",
-      "remainingClock": "-{time}",
-      "pinnedEpisode": "고정된 에피소드",
-      "newEpisodeCount": "{count} 신규",
-      "unplayedShort": "{count} 재생되지 않음"
-    },
-    "acquisition": {
-      "title": "자동 다운로드",
-      "never": "사용 안함",
-      "newEpisodes": "새 에피소드",
-      "recentEpisodes": "최근 에피소드",
-      "maximumNewest": "최대 최신 에피소드",
-      "publishedWithinDays": "지난(일) 이내에 게시됨",
-      "remoteDescription": "기본적으로 에피소드를 스트리밍합니다. 오프라인 청취를 위해 개별 에피소드를 다운로드할 수 있습니다.",
-      "newestDescription": "아직 저장되지 않았거나 대기열에 추가되지 않은 최신 에피소드 중 선택한 수를 자동으로 다운로드합니다. 이 규칙을 저장하면 이미 피드에 있는 에피소드도 확인됩니다.",
-      "windowDescription": "이 기간에 게시된 기존 에피소드와 새로 발견된 에피소드를 다운로드하세요. 발행일이 없는 에피소드는 건너뜁니다. 이 규칙을 변경해도 이전 다운로드는 제거되지 않지만, 저장 공간이 필요할 때 저장 공간을 보존하면 고정되지 않은 다운로드가 제거될 수 있습니다."
-    },
-    "cleanup": {
-      "title": "청취 후 삭제",
-      "keep": "다운로드 유지",
-      "afterFinished": "완료 후 삭제",
-      "delayHours": "마지막 리스너가 완료된 후 몇 시간 후에 삭제하세요.",
-      "keepDescription": "다운로드한 에피소드는 저장소에 공간이 필요할 때까지 디스크에 유지됩니다.",
-      "afterFinishedDescription": "다운로드한 에피소드를 시작한 모든 청취자가 에피소드를 완료하고 지연 시간이 지나면 에피소드를 삭제합니다. 해당 기간 동안 재생되지 않은 항목으로 표시하거나 고정하거나 대기열에 다시 넣으면 삭제가 취소됩니다."
-    },
-    "player": {
-      "miniPlayer": "팟캐스트 미니 플레이어",
-      "openFullPlayer": "전체 플레이어 열기",
-      "expandMiniPlayer": "미니 플레이어 확장",
-      "collapseMiniPlayer": "컴팩트 플레이어로 축소",
-      "stopAndClose": "플레이어 중지 및 닫기",
-      "sleepActive": "수면 타이머 활성: {value}",
-      "previousEpisode": "이전 에피소드",
-      "nextEpisode": "다음 에피소드",
-      "backSeconds": "{count}초 뒤로",
-      "forwardSeconds": "{count}초 앞으로",
-      "episodePosition": "에피소드 위치",
-      "toggleTimeDisplay": "남은 시간과 총 시간 전환",
-      "positionValue": "{elapsed} {duration} 경과",
-      "playingAnnouncement": "{podcast}에서 {title} 재생 중",
-      "pausedAnnouncement": "{podcast}의 {title} 일시정지",
-      "volume": "볼륨",
-      "positionValueWithChapter": "{elapsed} {duration}, {chapter} 장 경과"
-    },
-    "bookmarks": {
-      "title": "책갈피",
-      "empty": "북마크 없음",
-      "closeForm": "북마크 양식 닫기",
-      "saveAt": "{time}에 저장",
-      "titlePlaceholder": "북마크 제목",
-      "notePlaceholder": "선택적 메모",
-      "save": "북마크 저장",
-      "edit": "북마크 수정",
-      "delete": "책갈피 삭제",
-      "titleLabel": "북마크 제목",
-      "noteLabel": "북마크 메모",
-      "editTitleLabel": "북마크 제목 수정",
-      "editNoteLabel": "북마크 메모 편집",
-      "defaultTitle": "{time} 북마크"
-    },
-    "library": {
-      "episodes": "에피소드",
-      "shows": "표시",
-      "latest": "최신",
-      "inProgress": "진행 중",
-      "unplayed": "재생되지 않음",
-      "finished": "완료됨",
-      "health": "건강",
-      "search": "팟캐스트 검색",
-      "clearSearch": "팟캐스트 검색 지우기",
-      "import": "가져오기",
-      "importOpml": "OPML 가져오기",
-      "importDescription": "OPML 구독 목록 가져오기",
-      "addFeed": "피드 추가",
-      "settings": "팟캐스트 설정",
-      "views": "팟캐스트 조회수",
-      "loading": "팟캐스트 로드 중...",
-      "noMatchingShows": "일치하는 프로그램이 없습니다.",
-      "ready": "팟캐스트 라이브러리가 준비되었습니다",
-      "tryDifferentSearch": "다른 제목이나 출판사를 사용해 보세요.",
-      "readyDescription": "RSS 피드를 추가하거나 OPML 파일을 가져와 청취 라이브러리 구축을 시작하세요.",
-      "loadMoreShows": "더 많은 프로그램 로드",
-      "upNext": "다음 권",
-      "emptyQueue": "대기열이 비어 있습니다.",
-      "emptyQueueDescription": "프로그램의 에피소드를 추가하여 다음에 들을 내용을 쉽게 찾아볼 수 있습니다.",
-      "loadMore": "더 로드",
-      "lastSuccess": "마지막 성공",
-      "failureCount": "{count} 실패: {error}",
-      "unknownError": "알 수 없는 오류",
-      "healthy": "건강함",
-      "noFeeds": "모니터링할 피드가 없습니다.",
-      "noFeedsDescription": "여기에서 새로 고침 상태를 확인하려면 팟캐스트 피드를 추가하세요.",
-      "noMatchingEpisodes": "일치하는 에피소드가 없습니다.",
-      "noEpisodesLatest": "아직 에피소드가 없습니다.",
-      "noEpisodesDownloaded": "다운로드한 에피소드가 없습니다.",
-      "noEpisodesInProgress": "진행 중인 에피소드가 없습니다.",
-      "noEpisodesUnplayed": "재생하지 않은 에피소드가 없습니다.",
-      "noEpisodesFinished": "완료된 에피소드가 없습니다.",
-      "noEpisodesPinned": "고정된 에피소드가 없습니다.",
-      "pinned": "고정됨",
-      "continueListening": "계속 듣기",
-      "viewAllContinue": "모두 보기",
-      "noEpisodesDescription": "프로그램의 새 에피소드가 여기에 표시됩니다.",
-      "loadMoreEpisodes": "더 많은 에피소드 로드",
-      "addPodcastFeed": "팟캐스트 피드 추가",
-      "rssUrl": "RSS 피드 URL",
-      "preview": "미리보기",
-      "addPodcast": "팟캐스트 추가",
-      "storage": "팟캐스트 저장소",
-      "currentlyUsing": "현재 {size} 사용 중",
-      "libraryQuotaGb": "라이브러리 할당량(GB)",
-      "freeSpaceReserveGb": "여유 공간(GB)",
-      "defaultRefreshMinutes": "기본 새로 고침(분)",
-      "finishRemainingSeconds": "초 남음으로 완료",
-      "exportOpml": "OPML 내보내기",
-      "exportDescription": "이 라이브러리를 OPML 구독 목록으로 내보내기",
-      "importOpmlDescription": "OPML 파일과 해당 파일의 모든 피드에 적용할 다운로드 정책을 선택합니다.",
-      "opmlFile": "OPML 파일",
-      "chooseOpmlFile": "파일 선택",
-      "noOpmlFileChosen": "선택한 파일이 없습니다.",
-      "importPolicyHint": "이는 가져온 모든 피드에 적용됩니다. 나중에 공연마다 변경할 수 있습니다.",
-      "searchShows": "검색 프로그램",
-      "searchEpisodes": "에피소드 검색",
-      "searchHealth": "검색 피드 상태",
-      "manageFeeds": "피드 관리",
-      "feedHealth": "피드 상태",
-      "feedsNeedAttention": "피드에 주의가 필요합니다.",
-      "episodeFilters": "에피소드 필터",
-      "previewing": "미리보기 중...",
-      "addingPodcast": "추가 중...",
-      "openShow": "{title} 열기",
-      "retryFeed": "새로 고침 {title}",
-      "reparseFeed": "{title}에 대해 저장된 피드를 재분석합니다.",
-      "confirmClearQueue": "대기 중인 모든 에피소드를 삭제하시겠습니까?",
-      "importProgress": "가져오기 진행",
-      "jobsQueued": "{count} 대기 중",
-      "jobsProcessing": "{count}개 처리됨",
-      "jobsFailed": "{count} 실패",
-      "retryUnhealthy": "비정상 피드 재시도",
-      "followedOnly": "팔로잉만",
-      "queueDuration": "총 {duration}",
-      "confirmClearPlayed": "대기열에서 재생된 모든 에피소드를 제거하시겠습니까?",
-      "searchQueue": "대기열 검색",
-      "noMatchingQueueEpisodes": "일치하는 대기열 에피소드가 없습니다.",
-      "showAllEpisodes": "모든 에피소드 표시",
-      "browseShows": "프로그램 찾아보기",
-      "browseEpisodes": "에피소드 찾아보기",
-      "allLoaded": "모든 {total} 로드됨",
-      "addFeedDescription": "팟캐스트 디렉토리를 검색하거나 RSS 피드 URL를 붙여넣고 프로그램을 미리 본 다음 에피소드 획득 방법을 선택하세요.",
-      "searchDirectory": "팟캐스트 디렉토리 검색",
-      "searchDirectoryPlaceholder": "쇼 또는 게시자 이름",
-      "searchDirectoryEmpty": "디렉토리에 해당 검색과 일치하는 항목이 없습니다.",
-      "searchDirectoryHint": "결과를 선택하여 미리 보거나 아래에 피드URL를 붙여넣으세요.",
-      "inLibrary": "라이브러리에 있음",
-      "openExistingShow": "이미 라이브러리에 있는 {title} 열기",
-      "pasteFeedUrl": "또는 피드 URL 붙여넣기",
-      "selectAllLoaded": "로드된 모든 에피소드를 선택하세요.",
-      "reorderLoadedHint": "재정렬은 지금까지 로드된 에피소드에 적용됩니다.",
-      "retryUnhealthyLoaded": "실패한 피드를 다시 로드해 보세요.",
-      "manageFeedsUnhealthy": "피드 관리: 실패한 피드에는 주의가 필요합니다.",
-      "localImportTitle": "폴더에서 팟캐스트 가져오기",
-      "localImportDoneTitle": "가져오기가 완료되었습니다.",
-      "localImportCounting": "폴더를 살펴보는 중…",
-      "localImportProgress": "{processed} / {total} 파일",
-      "localImportDone": "{processed} 파일을 가져왔습니다.",
-      "importingTitle": "팟캐스트 가져오기",
-      "importingHint": "파일을 읽을 때 여기에 쇼가 표시됩니다."
-    },
-    "import": {
-      "title": "로컬 파일 가져오기",
-      "description": "이 라이브러리 폴더에 이미 있는 오디오를 팔로우하는 피드의 에피소드와 일치시킵니다.",
-      "placementHint": "먼저 이 라이브러리 폴더에 파일을 넣으세요. BookOrbit는 현재 위치에서 이를 채택합니다. 아무것도 복사되거나 이름이 바뀌거나 이동되지 않습니다.",
-      "scan": "파일 검색",
-      "running": "스캔 중...",
-      "progress": "{current} 중 {total} 파일이 검사됨",
-      "apply": "일치하는 파일 가져오기",
-      "applyWithChoices": "일치하는 파일 및 선택 항목 가져오기",
-      "applied": "{count} 파일을 채택했습니다.",
-      "quota": "{adopt} 채택, 할당량 중 {headroom}은 아직 무료입니다.",
-      "truncated": "일부 목록이 단축되었습니다. 위의 카운트가 완료되었습니다.",
-      "chooseEpisode": "에피소드를 선택하세요",
-      "leaveUnresolved": "나중에 떠나기",
-      "noDate": "날짜 없음",
-      "fileCount": "{count} 파일",
-      "subscribe": "구독",
-      "subscribed": "구독됨",
-      "suggestedFeedsHint": "이 폴더에는 귀하가 아직 팔로우하지 않는 피드의 이름이 지정됩니다. 구독한 다음 다시 스캔하여 파일을 일치시키세요.",
-      "rescanHint": "방금 구독한 폴더의 파일이 일치하는지 다시 스캔하세요.",
-      "duplicateDiffers": "이 에피소드에는 다른 파일이 이미 첨부되어 있습니다.",
-      "duplicateSame": "이 에피소드에는 이미 이 파일이 있습니다.",
-      "unreadableFolders": "{count} 폴더를 읽을 수 없습니다.",
-      "groups": {
-        "matched": "일치함",
-        "ambiguous": "결정이 필요함",
-        "unmatched": "매칭 없음",
-        "duplicates": "이미 첨부됨",
-        "skipped": "건너뜀",
-        "suggestedFeeds": "구독할 피드",
-        "unclaimedFolders": "피드가 없는 폴더"
-      },
-      "signals": {
-        "episode_guid": "파일 태그의 에피소드 ID",
-        "episode_id_suffix": "BookOrbit 파일 이름의 ID",
-        "enclosure_file_name": "파일 이름이 피드의 이름과 일치합니다.",
-        "title_and_date": "제목 및 날짜",
-        "title_and_duration": "제목 및 길이",
-        "manual": "당신의 선택"
-      },
-      "scopes": {
-        "request": "선택한 항목 표시",
-        "folder_suffix": "폴더 이름 표시",
-        "feed_url_tag": "파일 태그의 피드 주소",
-        "feed_sidecar": "폴더에 피드를 저장했습니다.",
-        "title_similarity": "유사한 프로그램 제목",
-        "library": "확인된 프로그램 없음"
-      },
-      "reasons": {
-        "show_unresolved": "이 파일에 대한 프로그램을 식별할 수 없습니다.",
-        "no_episode_candidate": "프로그램이 일치했지만 에피소드가 일치하지 않았습니다.",
-        "single_fuzzy_signal": "에피소드에는 단 하나의 신호만 표시됩니다.",
-        "multiple_candidates": "여러 에피소드가 똑같이 잘 맞습니다.",
-        "empty_file": "파일이 비어 있습니다.",
-        "unsupported_format": "지원되는 오디오 파일이 아닙니다.",
-        "symlink": "기호 링크를 가져오지 않습니다.",
-        "unreadable": "파일을 읽을 수 없습니다.",
-        "outside_library_root": "파일이 라이브러리 폴더 외부에서 확인됩니다.",
-        "attach_conflict": "스캔이 실행되는 동안 에피소드에서 파일을 얻었습니다.",
-        "quota_exceeded": "이러한 파일을 가져오면 이 라이브러리의 저장 할당량을 초과합니다. 할당량을 늘리거나 더 적은 수의 파일을 가져오세요."
-      },
-      "sources": {
-        "feed_sidecar": "저장된 피드 파일",
-        "metadata_json": "메타데이터.json",
-        "feed_url_tag": "파일 태그"
-      },
-      "errors": {
-        "status": "가져오기 상태를 읽지 못했습니다.",
-        "start": "가져오기를 시작하지 못했습니다.",
-        "subscribe": "이 피드를 구독하지 못했습니다.",
-        "createLocalShow": "이 폴더에서 로컬 쇼를 생성하지 못했습니다."
-      },
-      "messages": {
-        "subscribed": "팟캐스트가 추가되었습니다. 파일을 일치시키기 위해 다시 스캔하세요.",
-        "localShowCreated": "지역 쇼가 생성되었습니다. 에피소드를 가져오는 중입니다.",
-        "localShowUpdated": "이 폴더에 새 파일을 가져오는 중입니다."
-      },
-      "createLocalShow": "지역 쇼 만들기",
-      "addLocalEpisodes": "새 에피소드 추가",
-      "localShowCreated": "생성일",
-      "unclaimedFoldersHint": "이 폴더에는 피드 이름이 없습니다. 하나를 지역 쇼로 바꾸면 그 안에 있는 모든 오디오 파일이 에피소드가 됩니다.",
-      "localRescanHint": "방금 가져온 폴더에서 변경된 다른 사항을 확인하려면 다시 스캔하세요."
-    },
-    "messages": {
-      "podcastAdded": "팟캐스트가 추가됨",
-      "feedsQueued": "대기열에 있는 {count} 팟캐스트 피드",
-      "settingsSaved": "팟캐스트 설정이 저장되었습니다.",
-      "downloadQueued": "에피소드 다운로드가 대기 중입니다.",
-      "downloadRemoved": "에피소드 다운로드가 삭제되었습니다.",
-      "refreshQueued": "팟캐스트 새로고침이 대기 중입니다.",
-      "reparseQueued": "팟캐스트 재분석이 대기 중입니다.",
-      "mergeQueued": "팟캐스트 병합이 대기 중입니다.",
-      "showDeleted": "{title} 삭제됨",
-      "queueCleared": "팟캐스트 대기열이 삭제되었습니다.",
-      "playerClosed": "플레이어가 닫혔습니다.",
-      "feedsRefreshQueued": "{count} 피드에 대해 대기 중인 새로 고침",
-      "finishedQueueCleared": "재생한 에피소드가 대기열에서 제거되었습니다.",
-      "bulkQueueActionCompleted": "선택한 에피소드 {count}를 업데이트했습니다.",
-      "bulkQueueActionFailed": "{completed} 에피소드를 업데이트했지만 {failed} 실패했습니다.",
-      "bulkQueued": "에피소드 {completed}개를 대기열에 추가했습니다. {skipped}개는 이미 대기열에 있거나 대기열 제한을 초과했습니다.",
-      "bulkMarkedPlayed": "재생된 에피소드 {count}개로 표시됨",
-      "bulkDownloadsQueued": "대기열에 있는 {count} 에피소드 다운로드",
-      "bulkDownloadsRemoved": "{count} 에피소드 다운로드를 삭제했습니다.",
-      "bulkDownloadsRemovedWithFailures": "{completed} 다운로드를 제거했습니다. {failed} 실패함",
-      "queueRestored": "{count} 에피소드를 대기열에 복원했습니다.",
-      "playlistSaved": "재생목록이 저장되었습니다.",
-      "playlistDeleted": "재생목록이 삭제되었습니다.",
-      "playlistQueued": "{completed} 에피소드를 대기열에 추가했으며 {skipped}를 건너뛰었습니다.",
-      "playlistQueueEmpty": "이 재생목록과 일치하는 에피소드가 없습니다.",
-      "detailsSaved": "저장된 세부정보 표시",
-      "episodeDetailsSaved": "에피소드 세부정보가 저장되었습니다.",
-      "artworkUpdated": "아트워크가 업데이트되었습니다.",
-      "artworkRemoved": "사용자 정의 삽화가 제거되었습니다.",
-      "localFileDeleted": "에피소드 파일이 삭제되었습니다.",
-      "opmlOmittedLocalShows": "내보내기에서 {count} 로컬 쇼를 떠났습니다. OPML는 피드만 설명할 수 있습니다."
-    },
-    "fullPlayer": {
-      "queueNowPlaying": "현재 #{position} · {count}개 남음 재생 중",
-      "queuedCount": "{count} 대기 중",
-      "mediaUnavailable": "미디어를 사용할 수 없음",
-      "streaming": "스트리밍",
-      "backToPodcast": "팟캐스트로 돌아가기",
-      "loading": "에피소드 로드 중...",
-      "tryAgain": "다시 시도하세요",
-      "nowListening": "지금 듣고 있어요",
-      "retry": "재시도",
-      "restart": "다시 시작",
-      "durationUnavailable": "기간을 사용할 수 없습니다.",
-      "previousQueued": "대기열에 추가된 이전 에피소드",
-      "nextQueued": "다음 대기열 에피소드",
-      "startingPlayback": "재생 시작",
-      "speed": "속도",
-      "playbackSpeed": "재생 속도",
-      "sleep": "수면",
-      "off": "끄기",
-      "endOfChapter": "챕터 끝",
-      "endOfEpisode": "에피소드 끝",
-      "minutesLeft": "{count}m 남음",
-      "aboutEpisode": "이 에피소드 소개",
-      "showLess": "접기",
-      "showMore": "더 보기",
-      "chapters": "챕터",
-      "previousChapter": "이전 장",
-      "nextChapter": "다음 장",
-      "removeNamedFromQueue": "대기열에서 {title} 제거",
-      "queueClear": "대기열이 삭제되었습니다.",
-      "transcripts": "성적 증명서",
-      "transcript": "성적 증명서",
-      "sleepMinutes": "{count} 분",
-      "speedValue": "{rate}x",
-      "cyclePlaybackSpeed": "순환 재생 속도",
-      "choosePlaybackSpeed": "재생 속도 선택",
-      "moreSpeeds": "더보기",
-      "showSpeedOverride": "이 속도는 이 쇼에서 기억됩니다.",
-      "clearSpeedOverride": "이 쇼에는 기본 속도를 사용합니다.",
-      "extendSleepLabel": "취침 타이머에 {count}분을 더 추가하세요.",
-      "sleepTimer": "수면 타이머",
-      "sleepRemaining": "{count}m",
-      "fineTuneSpeed": "미세 조정",
-      "decreaseSpeed": "재생 속도 감소",
-      "increaseSpeed": "재생 속도 높이기",
-      "extendSleep": "{count}분 추가",
-      "bookmarkTooltip": "북마크: {title}",
-      "openQueue": "대기열 열기",
-      "openChapterLink": "{title}에 대한 장 링크 열기"
-    },
-    "show": {
-      "loading": "팟캐스트 로드 중...",
-      "noAlerts": "알림 없음",
-      "immediate": "즉시",
-      "dailyDigest": "일일 요약",
-      "weeklyDigest": "주간 요약",
-      "refreshFeed": "피드 새로 고침",
-      "refreshInterval": "분 단위 새로 고침 간격",
-      "restore": "복원",
-      "archive": "보관",
-      "deletePermanently": "영구 삭제",
-      "mergeSource": "다른 팟캐스트 ID를 이 프로그램에 병합",
-      "queueMerge": "대기열 병합",
-      "confirmMerge": "팟캐스트 {id}를 이 팟캐스트에 병합하시겠습니까? 소스 팟캐스트가 영구적으로 삭제됩니다.",
-      "confirmDelete": "{title}, {episodes} 에피소드 및 모든 청취 상태를 영구적으로 삭제하시겠습니까? 이 작업은 취소할 수 없습니다.",
-      "confirmDeleteWithDownloads": "{title}, {episodes} 에피소드, {files} 다운로드한 파일({size}) 및 모든 청취 상태를 영구적으로 삭제하시겠습니까? 이 작업은 취소할 수 없습니다.",
-      "back": "뒤로",
-      "notificationMode": "알림 빈도",
-      "readMore": "자세히 알아보기",
-      "searchEpisodes": "이 프로그램의 에피소드 검색",
-      "clearEpisodeSearch": "에피소드 검색 지우기",
-      "episodeFilter": "에피소드 필터",
-      "episodeSort": "에피소드 정렬 순서",
-      "newestFirst": "최신순",
-      "oldestFirst": "오래된 순",
-      "noEpisodes": "일치하는 에피소드가 없습니다.",
-      "noEpisodesDescription": "다른 검색, 필터 또는 정렬 순서를 시도해 보세요.",
-      "dangerZone": "위험 지대",
-      "dangerZoneActions": "이 피드를 보관처리, 삭제 또는 병합하세요. 삭제한 후에는 취소할 수 없습니다.",
-      "mergeTitle": "중복 쇼 병합",
-      "mergeDescription": "이 쇼에 병합할 소스 쇼를 찾으세요. 소스가 영구적으로 제거됩니다.",
-      "searchMergeSource": "중복 프로그램 검색",
-      "mergeSelected": "“{title}”을 이 쇼에 병합",
-      "fromDate": "시작일",
-      "toDate": "종료일",
-      "feedFailingTitle": "피드에 주의가 필요합니다.",
-      "feedFailingDetail": "{count} 연속 새로 고침이 실패했습니다. 마지막으로 성공한 새로 고침: {lastSuccess}",
-      "archivedTitle": "이 쇼는 보관되었습니다.",
-      "archivedDescription": "보관된 프로그램이 새로 고침을 중지하고 새 에피소드를 다운로드하지 않습니다.",
-      "downloadLatestCount": "다운로드할 최신 에피소드 수",
-      "confirmRemoveAllDownloads": "이 프로그램에 대해 다운로드한 모든 에피소드를 삭제하시겠습니까? 스트리밍된 에피소드와 청취 진행 상황이 유지됩니다.",
-      "refreshCompleted": "업데이트됨, {count} 새 에피소드",
-      "refreshFailed": "새로 고침 실패: {error}",
-      "manageTitle": "쇼 관리",
-      "manageActionsDescription": "보관, 삭제, 병합은 별도로 처리되므로 일상적인 설정을 안전하게 변경할 수 있습니다.",
-      "openManageActions": "보관처리, 삭제 또는 병합",
-      "archiveOrDelete": "보관처리는 되돌릴 수 있으며 모든 에피소드를 보관합니다. 삭제하면 프로그램, 에피소드, 다운로드한 모든 파일이 완전히 제거됩니다.",
-      "deleteRequiresOwner": "보관하면 이 프로그램이 숨겨지고 새로고침이 중지됩니다. 팟캐스트 삭제 권한이 있는 라이브러리 소유자만 영구적으로 제거할 수 있습니다.",
-      "settingsDescription": "에피소드 획득 방법과 피드 확인 빈도를 선택합니다.",
-      "updatedAgo": "업데이트됨 {time}",
-      "checksEvery": "{time}마다 확인합니다.",
-      "visitWebsite": "웹사이트 방문",
-      "backToLibrary": "{library}로 돌아가기",
-      "categoryOverflow": "+{count}권",
-      "moreCategories": "카테고리 {count}개 더 보기",
-      "allCategories": "모든 카테고리",
-      "serial": "시리얼",
-      "daysShort": "{count} d",
-      "hoursShort": "{count} h",
-      "minutesShort": "{count} 분",
-      "moreActions": "추가 표시 작업",
-      "dates": "날짜",
-      "anyDate": "모두",
-      "dateRange": "{from} - {to}",
-      "dateFilter": "에피소드 게시 날짜",
-      "clearDates": "날짜 지우기",
-      "seasonHeader": "시즌 {season}",
-      "localSettingsHint": "이 프로그램에는 피드가 없으므로 새로고침이나 다운로드 설정이 없습니다."
-    },
-    "edit": {
-      "title": "상세 정보 편집",
-      "description": "여기서 변경하는 모든 내용은 잠겨 있으므로 다음 피드 새로 고침 시 덮어쓸 수 없습니다.",
-      "titleLabel": "제목 표시",
-      "authorLabel": "출판사",
-      "authorPlaceholder": "이 프로그램 게시자",
-      "descriptionLabel": "설명",
-      "descriptionPlaceholder": "이 쇼의 내용",
-      "descriptionHint": "피드의 형식은 여기에 입력한 일반 텍스트로 대체됩니다.",
-      "siteUrlLabel": "웹사이트",
-      "siteUrlPlaceholder": "https://example.com/show",
-      "languageLabel": "언어",
-      "languagePlaceholder": "en-us",
-      "categoriesLabel": "카테고리",
-      "categoriesPlaceholder": "카테고리를 추가하고 Enter를 누르세요.",
-      "removeCategory": "카테고리 삭제 {category}",
-      "categoryLimit": "최대 {count} 카테고리를 유지할 수 있습니다.",
-      "explicitLabel": "명시적",
-      "explicitHint": "이 프로그램에 선정적인 콘텐츠가 포함된 것으로 표시합니다.",
-      "artworkTitle": "아트워크",
-      "artworkHint": "PNG, JPEG, WebP, GIF 또는 AVIF 최대 10MB. 맞춤 아트웍은 모든 곳에서 피드 이미지를 대체합니다.",
-      "artworkUrlLabel": "이미지 주소",
-      "artworkUrlPlaceholder": "https://example.com/artwork.png",
-      "chooseImage": "이미지 선택",
-      "useImage": "이 이미지 사용",
-      "removeCustomArtwork": "사용자 정의 아트워크 제거",
-      "lockField": "피드 새로 고침에 대해 {field} 잠금",
-      "unlockField": "피드가 업데이트할 수 있도록 {field}을 잠금 해제합니다.",
-      "willLockField": "{field} 저장하면 잠깁니다.",
-      "willLockHint": "저장하면 이 필드가 잠깁니다.",
-      "localDescription": "이 프로그램에는 피드가 없으므로 편집 내용은 영구적이며 덮어쓸 수 없습니다."
-    },
-    "episodeEdit": {
-      "title": "에피소드 편집",
-      "description": "여기서 변경하는 모든 내용은 잠겨 있으므로 다음 피드 새로 고침 시 덮어쓸 수 없습니다.",
-      "lockHint": "편집된 필드는 피드 업데이트로부터 보호됩니다.",
-      "titleLabel": "에피소드 제목",
-      "subtitleLabel": "부제목",
-      "subtitlePlaceholder": "제목 아래 짧은 줄",
-      "descriptionLabel": "설명",
-      "descriptionPlaceholder": "이번 에피소드에서 다루는 내용",
-      "descriptionHint": "피드의 형식은 여기에 입력한 일반 텍스트로 대체됩니다.",
-      "publishedAtLabel": "게시됨",
-      "seasonLabel": "시즌",
-      "seasonPlaceholder": "2",
-      "episodeLabel": "에피소드 번호",
-      "episodePlaceholder": "14",
-      "episodeTypeLabel": "에피소드 유형",
-      "episodeTypeNone": "설정되지 않음",
-      "episodeTypeFull": "전체 에피소드",
-      "episodeTypeTrailer": "예고편",
-      "episodeTypeBonus": "보너스",
-      "episodeTypeFromFeed": "{value} (피드에서)",
-      "durationLabel": "기간",
-      "durationPlaceholder": "분",
-      "durationHint": "분 단위입니다. 기간을 제거하려면 비워 두세요.",
-      "durationInvalid": "영보다 큰 분 단위 재생 시간을 입력하세요.",
-      "explicitLabel": "명시적",
-      "explicitHint": "이 에피소드에 선정적인 콘텐츠가 포함된 것으로 표시합니다.",
-      "localHint": "이 에피소드는 피드가 아닌 파일에서 생성되었으므로 편집 내용은 영구적이며 덮어쓸 수 없습니다."
-    },
-    "errors": {
-      "createBookmark": "북마크를 생성하지 못했습니다.",
-      "updateBookmark": "북마크를 업데이트하지 못했습니다.",
-      "deleteBookmark": "북마크를 삭제하지 못했습니다.",
-      "feedPreview": "피드 미리보기 실패",
-      "directorySearch": "지금은 디렉터리 검색을 사용할 수 없습니다. 대신 피드 URL를 붙여넣으세요.",
-      "invalidEpisodeLimit": "유효한 최대 에피소드 수를 입력하세요.",
-      "invalidEpisodeWindow": "유효한 최근 에피소드 창을 입력하세요.",
-      "invalidCleanupDelay": "정리 지연 시간은 0~8,760시간이어야 합니다.",
-      "addPodcast": "팟캐스트를 추가하지 못했습니다.",
-      "opmlTooLarge": "OPML 파일은 5MB를 초과할 수 없습니다.",
-      "opmlImport": "OPML 가져오기 실패",
-      "opmlExport": "OPML 내보내기 실패",
-      "loadSettings": "팟캐스트 설정을 로드하지 못했습니다.",
-      "invalidStorage": "저장소 값은 음수가 아니어야 합니다.",
-      "invalidRefresh": "기본 새로 고침은 5~10,080분이어야 합니다.",
-      "invalidCompletion": "완료 임계값은 0~3,600초여야 합니다.",
-      "saveSettings": "팟캐스트 설정을 저장하지 못했습니다.",
-      "markPlayed": "에피소드 재생을 표시하지 못했습니다.",
-      "restartEpisode": "에피소드를 다시 시작하지 못했습니다.",
-      "queueDownload": "에피소드 다운로드 대기열에 실패했습니다.",
-      "removeDownload": "에피소드 다운로드를 삭제하지 못했습니다.",
-      "addToQueue": "대기열에 에피소드를 추가하지 못했습니다.",
-      "removeFromQueue": "대기열에서 에피소드를 제거하지 못했습니다.",
-      "loadPodcast": "팟캐스트를 로드하지 못했습니다.",
-      "loadEpisodes": "팟캐스트 에피소드를 로드하지 못했습니다.",
-      "queueNext": "다음 에피소드를 대기열에 넣지 못했습니다.",
-      "follow": "팟캐스트를 팔로우하지 못했습니다.",
-      "unfollow": "팟캐스트 팔로우를 취소하지 못했습니다.",
-      "updateEpisode": "에피소드를 업데이트하지 못했습니다.",
-      "refresh": "팟캐스트 새로고침을 대기열에 추가하지 못했습니다.",
-      "reparse": "팟캐스트 재분석을 대기열에 넣지 못했습니다.",
-      "reparseNoSnapshot": "BookOrbit에는 아직 이 피드의 저장된 사본이 없습니다. 먼저 새로고침하세요.",
-      "updatePodcast": "팟캐스트를 업데이트하지 못했습니다.",
-      "archive": "팟캐스트를 보관하지 못했습니다.",
-      "prepareDelete": "프로그램 삭제를 준비하지 못했습니다.",
-      "deleteShow": "프로그램을 삭제하지 못했습니다.",
-      "restore": "팟캐스트를 복원하지 못했습니다.",
-      "merge": "팟캐스트 병합을 대기열에 추가하지 못했습니다.",
-      "libraryAccess": "라이브러리 액세스를 로드하지 못했습니다.",
-      "reorderQueue": "팟캐스트 대기열을 재정렬하지 못했습니다.",
-      "clearQueue": "팟캐스트 대기열을 지우지 못했습니다.",
-      "podcastNotFound": "팟캐스트를 찾을 수 없습니다.",
-      "loadPodcasts": "팟캐스트를 로드하지 못했습니다.",
-      "loadQueue": "팟캐스트 대기열을 로드하지 못했습니다.",
-      "loadHealth": "피드 상태를 로드하지 못했습니다.",
-      "loadPlaybackSettings": "팟캐스트 재생 설정을 로드하지 못했습니다.",
-      "invalidPlaybackRate": "재생 속도는 0.5에서 3 사이여야 합니다.",
-      "invalidSkipBackward": "뒤로 건너뛰기는 5~120초여야 합니다.",
-      "invalidSkipForward": "앞으로 건너뛰기는 5~120초여야 합니다.",
-      "invalidDateRange": "시작 날짜는 종료 날짜 이전이어야 합니다.",
-      "episodeNotFound": "팟캐스트 에피소드를 찾을 수 없습니다.",
-      "loadEpisode": "팟캐스트 에피소드를 로드하지 못했습니다.",
-      "refreshPlaybackContext": "재생 컨텍스트를 새로 고치지 못했습니다.",
-      "streamUnavailable": "이 팟캐스트 에피소드를 로드할 수 없습니다.",
-      "bulkAction": "팟캐스트 에피소드를 업데이트하지 못했습니다.",
-      "invalidVolume": "볼륨은 0%에서 100% 사이여야 합니다.",
-      "restoreQueue": "팟캐스트 대기열을 복원하지 못했습니다.",
-      "loadPlaylists": "재생목록을 로드하지 못했습니다.",
-      "savePlaylist": "재생목록을 저장하지 못했습니다.",
-      "deletePlaylist": "재생목록을 삭제하지 못했습니다.",
-      "queuePlaylist": "재생 목록을 대기열에 넣지 못했습니다.",
-      "playlistNameRequired": "재생 목록을 저장하기 전에 이름을 지정하세요.",
-      "playlistLimitReached": "저장된 재생목록 한도에 도달했습니다.",
-      "playlistDurationRange": "가장 짧은 기간은 가장 긴 기간보다 작아야 합니다.",
-      "updatePinned": "고정된 상태를 업데이트하지 못했습니다.",
-      "titleRequired": "프로그램 제목은 비워둘 수 없습니다.",
-      "episodeTitleRequired": "에피소드 제목은 비워둘 수 없습니다.",
-      "updateArtwork": "작품을 업데이트하지 못했습니다.",
-      "removeArtwork": "맞춤 아트워크를 제거하지 못했습니다."
-    },
-    "settingsPage": {
-      "title": "팟캐스트 설정",
-      "subtitle": "각 팟캐스트 라이브러리의 재생 기본값과 저장 동작을 관리합니다.",
-      "loading": "팟캐스트 설정 로드 중...",
-      "saving": "저장 중...",
-      "playbackTitle": "재생 기본값",
-      "playbackDescription": "이러한 기본 설정은 모든 기기에서 귀하의 계정을 따릅니다. 개별 쇼에 대해 기억된 재생 속도는 보존됩니다.",
-      "defaultPlaybackRate": "기본 재생 속도",
-      "skipBackwardSeconds": "뒤로 건너뛰기(초)",
-      "skipForwardSeconds": "앞으로 건너뛰기(초)",
-      "playbackSaved": "팟캐스트 재생 설정이 저장되었습니다.",
-      "playbackSaveFailed": "팟캐스트 재생 설정을 저장하지 못했습니다.",
-      "libraryTitle": "라이브러리 기본값 및 저장소",
-      "libraryDescription": "저장 용량 한도와 기본 새로 고침 동작을 보려면 팟캐스트 라이브러리를 선택하세요.",
-      "library": "팟캐스트 라이브러리",
-      "noLibraries": "아직 팟캐스트 라이브러리에 액세스할 수 없습니다.",
-      "loadingLibrary": "라이브러리 설정 로드 중...",
-      "readOnlyLibrary": "팟캐스트 보존 권한이 있는 라이브러리 소유자만 이 설정을 변경할 수 있습니다.",
-      "showSettingsHint": "자동 다운로드 규칙 및 새로 고침 재정의는 각 프로그램의 설정에 유지됩니다.",
-      "defaultVolume": "기본 음량",
-      "gigabytesUnit": "GB"
-    },
-    "queueReorder": {
-      "lifted": "{title}가 {total}의 {position} 위치에서 해제되었습니다.",
-      "moved": "{title}가 {total}의 {position} 위치로 이동했습니다.",
-      "dropped": "{title}가 {total}의 {position} 위치에 삭제되었습니다.",
-      "cancelled": "{title} 재주문 취소됨"
-    },
-    "sort": {
-      "label": "정렬",
-      "showLabel": "쇼 정렬",
-      "episodeLabel": "에피소드 정렬",
-      "showTitle": "제목 A부터 Z까지",
-      "showRecent": "최근 업데이트됨",
-      "showUnplayed": "최다 미플레이",
-      "shortest": "가장 짧은 것부터",
-      "longest": "가장 긴 것부터",
-      "recentlyListened": "최근 청취함"
-    },
-    "announce": {
-      "queued": "{title}가 대기열에 추가되었습니다.",
-      "queuedNext": "{title}가 다음에 재생됩니다.",
-      "unqueued": "{title}가 대기열에서 제거되었습니다.",
-      "downloadReady": "{title} 다운로드가 완료되었습니다.",
-      "downloadFailed": "{title} 다운로드에 실패했습니다.",
-      "evictedSpace": "저장 공간을 확보하기 위해 {title} 다운로드를 삭제했습니다.",
-      "evictedPlayed": "{title} 다운로드가 청취 후 삭제되었습니다.",
-      "sleepExpired": "취침 타이머 종료, 재생 일시중지",
-      "sleepExtended": "수면 타이머가 {count}분 연장되었습니다.",
-      "sleepChapterUnavailable": "취침 타이머가 취소되었습니다. 이 에피소드에는 챕터가 없습니다."
-    },
-    "shortcuts": {
-      "title": "팟캐스트 키보드 단축키",
-      "description": "이는 에피소드가 로드되는 동안 작동합니다. 스페이스바와 화살표 키는 플레이어 페이지나 미니 플레이어에서 작동하며, 북마크는 플레이어 페이지에서만 추가할 수 있습니다.",
-      "open": "키보드 단축키",
-      "togglePlayback": "재생 또는 일시중지",
-      "skipBackward": "뒤로 건너뛰기",
-      "skipForward": "빨리 감기",
-      "next": "다음 에피소드",
-      "previous": "이전 에피소드",
-      "speedDown": "재생 속도 감소",
-      "speedUp": "재생 속도 높이기",
-      "mute": "음소거 또는 음소거 해제",
-      "volumeUp": "볼륨 높이기",
-      "volumeDown": "볼륨 줄이기",
-      "bookmark": "북마크 추가",
-      "help": "이 목록 표시",
-      "spaceKey": "공간",
-      "groups": {
-        "playback": "재생",
-        "navigation": "내비게이션",
-        "tools": "도구"
-      }
-    },
-    "playlists": {
-      "title": "재생 목록",
-      "builtInLabel": "내장",
-      "savedLabel": "저장됨",
-      "choose": "재생목록 선택",
-      "search": "재생목록 에피소드 검색",
-      "summary": "{count} 에피소드, {duration}",
-      "summaryShortest": "가장 짧음",
-      "summaryLongest": "가장 길다",
-      "summaryPublishedWithin": "다음 기간에 게시됨",
-      "create": "새 재생목록",
-      "createTitle": "새로운 스마트 재생목록",
-      "editTitle": "스마트 재생목록 편집",
-      "editorDescription": "이 스마트 재생목록이 수집하는 에피소드를 선택하세요. 규칙은 열 때마다 재평가되므로 새로운 에피소드가 자동으로 나타납니다.",
-      "edit": "규칙 편집",
-      "adjustRules": "규칙 조정",
-      "saveAs": "재생목록으로 저장",
-      "save": "재생목록 저장",
-      "delete": "재생목록 삭제",
-      "deleteConfirmTitle": "이 재생목록을 삭제하시겠습니까?",
-      "deleteConfirmDescription": "\"{name}\" 및 해당 규칙이 제거됩니다. 수집하는 에피소드는 영향을 받지 않습니다.",
-      "nameLabel": "재생 목록 이름",
-      "namePlaceholder": "아침 출근",
-      "filterLabel": "에피소드",
-      "sortLabel": "주문",
-      "minDuration": "최단(분)",
-      "maxDuration": "최장(분)",
-      "publishedWithin": "(일) 내에 게시됨",
-      "showsLabel": "표시",
-      "showsDescription": "라이브러리의 모든 프로그램을 포함하려면 이 항목을 비워 두세요.",
-      "searchShows": "추가할 프로그램 검색",
-      "removeShow": "{title} 제거",
-      "showLimit": "재생목록은 최대 {count} 프로그램을 타겟팅할 수 있습니다.",
-      "copyOf": "{name} 복사",
-      "empty": "아직 이 재생목록과 일치하는 항목이 없습니다.",
-      "emptyDescription": "규칙을 조정하거나 새 에피소드가 도착하면 다시 돌아오세요.",
-      "builtIn": {
-        "quick": "빠른 듣기",
-        "continue": "계속 듣기",
-        "downloaded": "다운로드됨",
-        "fresh": "이번 주에 신선함"
-      },
-      "nameRequired": "재생 목록을 저장하기 전에 이름을 지정하세요."
-    },
-    "downloadWidget": {
-      "title": "다운로드",
-      "progress": "{completed} / {total} 다운로드됨",
-      "progressWithFailures": "{completed} 중 {total}이 다운로드되었습니다. {failed} 실패함",
-      "progressWithCancelled": "{completed} 중 {total}이 다운로드되었습니다. {cancelled} 취소됨",
-      "complete": "다운로드 완료: {count}",
-      "expand": "다운로드 진행률 확장",
-      "collapse": "다운로드 진행률 축소",
-      "overallProgress": "전체 다운로드 진행 상황",
-      "unknownPodcast": "팟캐스트",
-      "unknownEpisode": "에피소드",
-      "batchProgress": "{completed} 중 {total} 완료",
-      "dismiss": "다운로드 진행률 닫기",
-      "bytes": "{received} / {total}",
-      "episodeProgress": "{title} 다운로드 진행률",
-      "status": {
-        "queued": "대기 중",
-        "downloading": "다운로드 중",
-        "completed": "다운로드됨",
-        "failed": "실패",
-        "cancelled": "취소됨"
-      }
-    },
-    "collections": {
-      "addAction": "컬렉션에 추가",
-      "addTitle": "컬렉션에 추가",
-      "addDescription": "{title}에 대한 팟캐스트 컬렉션을 선택하세요.",
-      "added": "{name}에 추가됨",
-      "addFailed": "해당 컬렉션에 프로그램을 추가할 수 없습니다.",
-      "createFailed": "컬렉션을 생성할 수 없습니다.",
-      "alreadyIn": "이미 이 컬렉션에 있습니다.",
-      "none": "아직 팟캐스트 컬렉션이 없습니다. 아래에서 하나를 만드세요.",
-      "newPlaceholder": "공상과학 팟캐스트",
-      "newLabel": "새 컬렉션 이름",
-      "create": "생성",
-      "newCollection": "새 컬렉션",
-      "existing": "컬렉션",
-      "inCollection": "이 컬렉션에서",
-      "showCount": "{count} 표시",
-      "removed": "{name}에서 제거됨",
-      "removeFailed": "해당 컬렉션에서 프로그램을 삭제할 수 없습니다."
-    }
-  },
   "titles": {
     "dashboard": "대시보드",
     "libraries": "라이브러리",
-    "podcastLibraries": "팟캐스트 라이브러리",
-    "podcastScope": "스마트 재생목록",
-    "podcastCollection": "팟캐스트 컬렉션",
     "opds": "OPDS",
     "koboSync": "Kobo 동기화",
     "koreaderSync": "KOReader 동기화",
@@ -12034,9 +11367,6 @@
     "collection": "컬렉션",
     "author": "저자",
     "book": "책",
-    "podcasts": "팟캐스트",
-    "podcast": "팟캐스트",
-    "podcastEpisode": "에피소드",
     "seriesItem": "시리즈",
     "appearance": {
       "theme": "디스플레이",

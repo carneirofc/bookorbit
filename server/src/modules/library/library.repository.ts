@@ -1,38 +1,21 @@
+import { retainFinishedReads } from '../../db/reading-attempt-retention';
 import { deleteLibraryFoldersWithHashInvalidation } from '../../db/book-file-hash-history';
+import { findSortSeriesIdsForBooks, refreshSeriesSortNames } from '../../db/book-sort-title';
+import { writeKoboTombstones } from '../../db/kobo-entitlement-tombstones';
 import { Inject, Injectable } from '@nestjs/common';
-import { and, asc, eq, getTableColumns, gt, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, gt, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { APP_FEATURES, type AccessLevel, type ContentFilterRules, type LibraryStats } from '@bookorbit/types';
+import { type AccessLevel, type ContentFilterRules, type LibraryStats } from '@bookorbit/types';
 
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import { DB } from '../../db';
+import { workCountSql } from '../../db/book-work-key';
 import { MIN_VALID_FILE_TIME_MS } from '../../common/utils/file-time.utils';
 import * as schema from '../../db/schema';
-import {
-  bookFiles,
-  books,
-  libraries,
-  libraryFolders,
-  podcastEpisodeMedia,
-  podcastEpisodes,
-  podcastJobs,
-  podcastLibrarySettings,
-  podcasts,
-} from '../../db/schema';
+import { bookFiles, bookLinks, books, libraries, libraryFolders } from '../../db/schema';
 import { LIBRARY_BOOK_STATUS_PRESENT } from './library.constants';
 
 type Db = NodePgDatabase<typeof schema>;
-
-const visibleLibraryCondition = APP_FEATURES.podcasts ? undefined : eq(libraries.type, 'books');
-
-/**
- * Podcast libraries hold shows rather than books, so the row count that fills their badge comes from
- * a different table. The subquery only runs for podcast libraries, and it excludes archived shows so
- * the count matches the show list the library view opens on.
- */
-const podcastShowCount = sql<number | null>`case when ${libraries.type} = 'podcasts' then (
-  select count(*)::int from ${podcasts} where ${podcasts.libraryId} = ${libraries.id} and ${podcasts.archivedAt} is null
-) end`;
 
 @Injectable()
 export class LibraryRepository {
@@ -44,11 +27,11 @@ export class LibraryRepository {
         ...getTableColumns(libraries),
         accessLevel: sql<AccessLevel | null>`null`,
         bookCount: sql<number>`count(${books.id})::int`,
-        podcastCount: podcastShowCount,
+        workCount: workCountSql,
       })
       .from(libraries)
       .leftJoin(books, and(eq(books.libraryId, libraries.id), eq(books.status, LIBRARY_BOOK_STATUS_PRESENT)))
-      .where(visibleLibraryCondition)
+      .leftJoin(bookLinks, eq(bookLinks.bookId, books.id))
       .groupBy(libraries.id)
       .orderBy(libraries.displayOrder, libraries.name);
   }
@@ -60,12 +43,12 @@ export class LibraryRepository {
     return this.db
       .select({
         id: libraries.id,
-        type: libraries.type,
         accessLevel: schema.userLibraryAccess.accessLevel,
         name: libraries.name,
         icon: libraries.icon,
         displayOrder: libraries.displayOrder,
         coverAspectRatio: libraries.coverAspectRatio,
+        readOnly: libraries.readOnly,
         watch: libraries.watch,
         autoScanCronExpression: libraries.autoScanCronExpression,
         organizationMode: libraries.organizationMode,
@@ -75,18 +58,14 @@ export class LibraryRepository {
         createdAt: libraries.createdAt,
         updatedAt: libraries.updatedAt,
         bookCount: sql<number>`count(${books.id})::int`,
-        podcastCount: podcastShowCount,
+        workCount: workCountSql,
       })
       .from(libraries)
       .innerJoin(schema.userLibraryAccess, and(eq(schema.userLibraryAccess.libraryId, libraries.id), eq(schema.userLibraryAccess.userId, userId)))
       .leftJoin(books, bookJoinOn)
-      .where(visibleLibraryCondition)
+      .leftJoin(bookLinks, eq(bookLinks.bookId, books.id))
       .groupBy(libraries.id, schema.userLibraryAccess.accessLevel)
       .orderBy(libraries.displayOrder, libraries.name);
-  }
-
-  findAllIds() {
-    return this.db.select({ id: libraries.id }).from(libraries).where(visibleLibraryCondition).orderBy(libraries.displayOrder, libraries.name);
   }
 
   findAutoScanSchedules() {
@@ -97,34 +76,13 @@ export class LibraryRepository {
       .orderBy(libraries.id);
   }
 
-  findAccessibleIdsForUser(userId: number, accessLevels?: readonly AccessLevel[]) {
-    const accessJoin = and(
-      eq(schema.userLibraryAccess.libraryId, libraries.id),
-      eq(schema.userLibraryAccess.userId, userId),
-      accessLevels ? inArray(schema.userLibraryAccess.accessLevel, [...accessLevels]) : undefined,
-    );
-    return this.db
-      .select({ id: libraries.id })
-      .from(libraries)
-      .innerJoin(schema.userLibraryAccess, accessJoin)
-      .where(visibleLibraryCondition)
-      .orderBy(libraries.displayOrder, libraries.name);
-  }
-
   findById(id: number) {
-    return this.db
-      .select()
-      .from(libraries)
-      .where(and(eq(libraries.id, id), visibleLibraryCondition))
-      .limit(1);
+    return this.db.select().from(libraries).where(eq(libraries.id, id)).limit(1);
   }
 
   findByIds(ids: number[]) {
     if (ids.length === 0) return Promise.resolve([]);
-    return this.db
-      .select({ id: libraries.id })
-      .from(libraries)
-      .where(and(inArray(libraries.id, ids), visibleLibraryCondition));
+    return this.db.select({ id: libraries.id }).from(libraries).where(inArray(libraries.id, ids));
   }
 
   findByName(name: string, excludeId?: number) {
@@ -158,7 +116,7 @@ export class LibraryRepository {
 
   findAllFolderPaths() {
     return this.db
-      .select({ libraryId: libraryFolders.libraryId, path: libraryFolders.path, libraryName: libraries.name })
+      .select({ libraryId: libraryFolders.libraryId, path: libraryFolders.path, libraryName: libraries.name, readOnly: libraries.readOnly })
       .from(libraryFolders)
       .innerJoin(libraries, eq(libraries.id, libraryFolders.libraryId))
       .orderBy(libraries.displayOrder, libraries.name, libraryFolders.createdAt, libraryFolders.id);
@@ -180,120 +138,44 @@ export class LibraryRepository {
     return this.db.insert(libraryFolders).values(data).returning();
   }
 
-  insertPodcastSettings(libraryId: number) {
-    return this.db.insert(podcastLibrarySettings).values({ libraryId }).onConflictDoNothing();
-  }
-
-  /**
-   * Files BookOrbit downloaded and may therefore delete. Local-origin media is excluded: those rows
-   * point at files the user brought, which BookOrbit adopted where they lay and never owns.
-   */
-  findPodcastMediaFiles(libraryId: number, afterEpisodeId: number, limit: number) {
-    return this.db
-      .select({ episodeId: podcastEpisodes.id, localPath: podcastEpisodeMedia.localPath })
-      .from(podcastEpisodeMedia)
-      .innerJoin(podcastEpisodes, eq(podcastEpisodes.id, podcastEpisodeMedia.episodeId))
-      .innerJoin(podcasts, eq(podcasts.id, podcastEpisodes.podcastId))
-      .where(
-        and(
-          eq(podcasts.libraryId, libraryId),
-          eq(podcastEpisodes.origin, 'feed'),
-          gt(podcastEpisodes.id, afterEpisodeId),
-          isNotNull(podcastEpisodeMedia.localPath),
-        ),
-      )
-      .orderBy(asc(podcastEpisodes.id))
-      .limit(limit);
-  }
-
-  findPodcastIds(libraryId: number, afterPodcastId: number, limit: number) {
-    return this.db
-      .select({ id: podcasts.id })
-      .from(podcasts)
-      .where(and(eq(podcasts.libraryId, libraryId), gt(podcasts.id, afterPodcastId)))
-      .orderBy(asc(podcasts.id))
-      .limit(limit);
-  }
-
-  findPodcastCleanupJobs(libraryId: number, afterJobId: number, limit: number) {
-    return this.db
-      .select({ id: podcastJobs.id, payload: podcastJobs.payload })
-      .from(podcastJobs)
-      .where(
-        and(
-          eq(podcastJobs.libraryId, libraryId),
-          eq(podcastJobs.type, 'file_cleanup'),
-          gt(podcastJobs.id, afterJobId),
-          sql`${podcastJobs.status} in ('queued', 'failed', 'cancelled')`,
-        ),
-      )
-      .orderBy(asc(podcastJobs.id))
-      .limit(limit);
-  }
-
-  /** Whether anything lives in the downloads root, which is what makes repointing it unsafe. */
-  async hasPodcastMediaFiles(libraryId: number): Promise<boolean> {
-    const [row] = await this.db
-      .select({ episodeId: podcastEpisodes.id })
-      .from(podcastEpisodeMedia)
-      .innerJoin(podcastEpisodes, eq(podcastEpisodes.id, podcastEpisodeMedia.episodeId))
-      .innerJoin(podcasts, eq(podcasts.id, podcastEpisodes.podcastId))
-      .where(and(eq(podcasts.libraryId, libraryId), eq(podcastEpisodes.origin, 'feed'), isNotNull(podcastEpisodeMedia.localPath)))
-      .limit(1);
-    return row !== undefined;
-  }
-
-  async hasBlockingPodcastStorageJobs(libraryId: number): Promise<boolean> {
-    const [row] = await this.db
-      .select({ id: podcastJobs.id })
-      .from(podcastJobs)
-      .where(
-        and(
-          eq(podcastJobs.libraryId, libraryId),
-          inArray(podcastJobs.type, ['download', 'retention', 'purge', 'merge', 'file_cleanup']),
-          sql`(${podcastJobs.status} = 'processing' or (${podcastJobs.type} = 'file_cleanup' and ${podcastJobs.status} in ('queued', 'failed', 'cancelled')))`,
-        ),
-      )
-      .limit(1);
-    return row !== undefined;
-  }
-
-  async cancelPodcastJobs(libraryId: number): Promise<number> {
-    const rows = await this.db
-      .update(podcastJobs)
-      .set({
-        cancelRequested: true,
-        status: sql`case when ${podcastJobs.status} = 'queued' then 'cancelled' else ${podcastJobs.status} end`,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(podcastJobs.libraryId, libraryId), sql`${podcastJobs.status} in ('queued', 'processing')`))
-      .returning({ status: podcastJobs.status, type: podcastJobs.type, episodeId: podcastJobs.episodeId });
-    const cancelledEpisodeIds = rows.flatMap((row) =>
-      row.status === 'cancelled' && row.type === 'download' && row.episodeId !== null ? [row.episodeId] : [],
-    );
-    if (cancelledEpisodeIds.length > 0) {
-      await this.db
-        .update(podcastEpisodeMedia)
-        .set({ status: 'remote', lastError: null, updatedAt: new Date() })
-        .where(and(inArray(podcastEpisodeMedia.episodeId, cancelledEpisodeIds), eq(podcastEpisodeMedia.status, 'queued')));
-    }
-    return rows.filter((row) => row.status === 'processing').length;
-  }
-
   findBookIdsByLibrary(libraryId: number) {
     return this.db.select({ id: books.id }).from(books).where(eq(books.libraryId, libraryId));
   }
 
+  /**
+   * The library's books go with it by cascade; their finished reads stay in each reader's history.
+   * A link group left with fewer than two members means "not linked", so it goes too, as it does
+   * when books or folders are deleted.
+   */
   delete(id: number) {
-    return this.db.delete(libraries).where(eq(libraries.id, id));
+    return this.db.transaction(async (tx) => {
+      const seriesIds = await findSortSeriesIdsForBooks(tx, eq(books.libraryId, id));
+      await retainFinishedReads(tx, eq(books.libraryId, id));
+      await writeKoboTombstones(tx, eq(books.libraryId, id));
+      await tx.execute(sql`
+        delete from ${schema.bookLinkGroups} g
+        where g.id in (
+            select l.group_id from ${schema.bookLinks} l
+            join ${books} b on b.id = l.book_id
+            where b.library_id = ${id}
+          )
+          and (
+            select count(*) from ${schema.bookLinks} l
+            join ${books} b on b.id = l.book_id
+            where l.group_id = g.id and b.library_id <> ${id}
+          ) < 2
+      `);
+      await tx.delete(libraries).where(eq(libraries.id, id));
+      await refreshSeriesSortNames(tx, seriesIds);
+    });
   }
 
   deleteFolder(id: number) {
-    return deleteLibraryFoldersWithHashInvalidation(this.db, eq(libraryFolders.id, id));
+    return this.db.transaction((tx) => deleteLibraryFoldersWithHashInvalidation(tx, eq(libraryFolders.id, id)));
   }
 
   deleteFoldersByLibrary(libraryId: number) {
-    return deleteLibraryFoldersWithHashInvalidation(this.db, eq(libraryFolders.libraryId, libraryId));
+    return this.db.transaction((tx) => deleteLibraryFoldersWithHashInvalidation(tx, eq(libraryFolders.libraryId, libraryId)));
   }
 
   async updateDisplayOrders(order: { id: number; displayOrder: number }[]) {
@@ -305,81 +187,48 @@ export class LibraryRepository {
   }
 
   async getStats(libraryId: number) {
-    const [countRow] = await this.db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(books)
-      .where(and(eq(books.libraryId, libraryId), eq(books.status, LIBRARY_BOOK_STATUS_PRESENT)));
-
-    const formatRows = await this.db
-      .select({
-        format: bookFiles.format,
-        count: sql<number>`count(*)::int`,
-        totalSize: sql<number>`coalesce(sum(${bookFiles.sizeBytes}), 0)::bigint`,
-      })
-      .from(books)
-      .innerJoin(bookFiles, eq(bookFiles.id, books.primaryFileId))
-      .where(and(eq(books.libraryId, libraryId), eq(books.status, LIBRARY_BOOK_STATUS_PRESENT)))
-      .groupBy(bookFiles.format);
-
-    const formatCounts: Record<string, number> = {};
-    let totalSizeBytes = 0n;
-    for (const row of formatRows) {
-      if (row.format) formatCounts[row.format] = row.count;
-      totalSizeBytes += toBigInt(row.totalSize);
-    }
-
-    return {
-      totalBooks: countRow?.count ?? 0,
-      totalSizeBytes: toSafeNumber(totalSizeBytes),
-      formatCounts,
-    };
+    const stats = await this.getStatsForLibraries([libraryId]);
+    return stats.get(libraryId)!;
   }
 
-  /**
-   * The same aggregates as getStats, for many libraries in two round trips instead of two per
-   * library. Book counts come from books alone so titles with no primary file still count, while
-   * sizes and formats need the bookFiles join.
-   */
   async getStatsForLibraries(libraryIds: number[]) {
-    if (libraryIds.length === 0) return new Map<number, LibraryStats>();
+    const stats = new Map<number, Required<LibraryStats>>();
+    for (const id of libraryIds) stats.set(id, { totalBooks: 0, totalSizeBytes: 0, formatCounts: {}, heldFormatCounts: {} });
+    if (stats.size === 0) return stats;
 
-    const [countRows, formatRows] = await Promise.all([
+    const presentInLibraries = and(inArray(books.libraryId, libraryIds), eq(books.status, LIBRARY_BOOK_STATUS_PRESENT));
+    const [countRows, formatRows, sizeRows] = await Promise.all([
       this.db
         .select({ libraryId: books.libraryId, count: sql<number>`count(*)::int` })
         .from(books)
-        .where(and(inArray(books.libraryId, libraryIds), eq(books.status, LIBRARY_BOOK_STATUS_PRESENT)))
+        .where(presentInLibraries)
         .groupBy(books.libraryId),
       this.db
         .select({
           libraryId: books.libraryId,
           format: bookFiles.format,
-          count: sql<number>`count(*)::int`,
-          totalSize: sql<number>`coalesce(sum(${bookFiles.sizeBytes}), 0)::bigint`,
+          primaryCount: sql<number>`count(*) filter (where ${bookFiles.id} = ${books.primaryFileId})::int`,
+          heldCount: sql<number>`count(distinct ${books.id})::int`,
         })
         .from(books)
-        .innerJoin(bookFiles, eq(bookFiles.id, books.primaryFileId))
-        .where(and(inArray(books.libraryId, libraryIds), eq(books.status, LIBRARY_BOOK_STATUS_PRESENT)))
+        .innerJoin(bookFiles, eq(bookFiles.bookId, books.id))
+        .where(and(presentInLibraries, or(eq(bookFiles.role, 'content'), eq(bookFiles.id, books.primaryFileId))))
         .groupBy(books.libraryId, bookFiles.format),
+      this.db
+        .select({ libraryId: books.libraryId, totalSize: sql<number>`coalesce(sum(${bookFiles.sizeBytes}), 0)::bigint` })
+        .from(bookFiles)
+        .innerJoin(books, eq(books.id, bookFiles.bookId))
+        .where(presentInLibraries)
+        .groupBy(books.libraryId),
     ]);
 
-    const sizeByLibrary = new Map<number, bigint>();
-    const formatsByLibrary = new Map<number, Record<string, number>>();
+    for (const row of countRows) stats.get(row.libraryId)!.totalBooks = row.count;
+    for (const row of sizeRows) stats.get(row.libraryId)!.totalSizeBytes = toSafeNumber(toBigInt(row.totalSize));
     for (const row of formatRows) {
-      sizeByLibrary.set(row.libraryId, (sizeByLibrary.get(row.libraryId) ?? 0n) + toBigInt(row.totalSize));
       if (!row.format) continue;
-      const formats = formatsByLibrary.get(row.libraryId);
-      if (formats) formats[row.format] = row.count;
-      else formatsByLibrary.set(row.libraryId, { [row.format]: row.count });
-    }
-
-    const countByLibrary = new Map(countRows.map((row) => [row.libraryId, row.count]));
-    const stats = new Map<number, LibraryStats>();
-    for (const libraryId of libraryIds) {
-      stats.set(libraryId, {
-        totalBooks: countByLibrary.get(libraryId) ?? 0,
-        totalSizeBytes: toSafeNumber(sizeByLibrary.get(libraryId) ?? 0n),
-        formatCounts: formatsByLibrary.get(libraryId) ?? {},
-      });
+      const library = stats.get(row.libraryId)!;
+      if (row.primaryCount > 0) library.formatCounts[row.format] = row.primaryCount;
+      library.heldFormatCounts[row.format] = row.heldCount;
     }
     return stats;
   }
@@ -468,21 +317,6 @@ export class LibraryRepository {
       .where(and(eq(books.libraryId, libraryId), sql`${books.id} = dates.id`, sql`${books.addedAt} = dates.previous_added_at`))
       .returning({ id: books.id });
     return result.map(({ id }) => id);
-  }
-
-  async hasUserAccess(userId: number, libraryId: number): Promise<boolean> {
-    const row = await this.db.query.userLibraryAccess.findFirst({
-      where: and(eq(schema.userLibraryAccess.userId, userId), eq(schema.userLibraryAccess.libraryId, libraryId)),
-    });
-    return row !== undefined;
-  }
-
-  async findUserAccessLevel(userId: number, libraryId: number): Promise<AccessLevel | null> {
-    const row = await this.db.query.userLibraryAccess.findFirst({
-      columns: { accessLevel: true },
-      where: and(eq(schema.userLibraryAccess.userId, userId), eq(schema.userLibraryAccess.libraryId, libraryId)),
-    });
-    return row?.accessLevel ?? null;
   }
 
   getAccess(libraryId: number) {

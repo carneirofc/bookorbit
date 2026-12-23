@@ -1,6 +1,6 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import type { SQL } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 
 import * as schema from '../../db/schema';
 import { DashboardRepository } from './dashboard.repository';
@@ -161,16 +161,25 @@ describe('DashboardRepository', () => {
     });
   });
 
-  it('maps want-to-read rows to id list and joins user status', async () => {
+  it('maps want-to-read rows to id list, joins user status and keeps one edition per work', async () => {
+    const marked = { id: sql`id`, updatedAt: sql`updated_at`, workRank: sql`work_rank` };
+    const markedChain = { ...makeLimitChain([]), as: vi.fn().mockReturnValue(marked) };
+    markedChain.from.mockReturnValue(markedChain);
+    markedChain.innerJoin.mockReturnValue(markedChain);
+    markedChain.where.mockReturnValue(markedChain);
     const listChain = makeLimitChain([{ id: 77 }, { id: 12 }]);
-    const db = { select: vi.fn().mockReturnValue(listChain) };
+    const db = { select: vi.fn().mockReturnValueOnce(markedChain).mockReturnValue(listChain) };
     const repo = new DashboardRepository(db as never);
 
     const result = await repo.findWantToReadBookIds([12], 55, 6);
 
     expect(result).toEqual([77, 12]);
-    expect(listChain.innerJoin).toHaveBeenCalledTimes(1);
-    expect(listChain.innerJoin.mock.calls[0]?.[0]).toBe(userBookStatus);
+    expect(markedChain.innerJoin).toHaveBeenCalledTimes(1);
+    expect(markedChain.innerJoin.mock.calls[0]?.[0]).toBe(userBookStatus);
+    expect(compileSql((db.select.mock.calls[0]?.[0] as { workRank: { sql: SQL } }).workRank.sql)).toContain(
+      "partition by coalesce('g' || (SELECT bl.group_id FROM book_links bl",
+    );
+    expect(compileSql(listChain.where.mock.calls[0]?.[0])).toBe('work_rank = 1');
     expect(listChain.leftJoin).not.toHaveBeenCalled();
     expect(listChain.orderBy).toHaveBeenCalledTimes(1);
     expect(listChain.limit).toHaveBeenCalledWith(6);
@@ -188,7 +197,7 @@ describe('DashboardRepository', () => {
     const result = await repo.findRandomBookIds([5], 7, 20);
 
     expect(result).toEqual([]);
-    expect(db.select).toHaveBeenCalledTimes(5);
+    expect(db.select).toHaveBeenCalledTimes(3);
     expect(db.execute).toHaveBeenCalledTimes(1);
     expect(listChain.leftJoin).not.toHaveBeenCalled();
     expect(listChain.orderBy).toHaveBeenCalledTimes(2);
@@ -214,21 +223,69 @@ describe('DashboardRepository', () => {
     const repo = new DashboardRepository(db as never);
 
     const result = await repo.findRandomBookIds([5], 7, 3);
-    const queryText = compileSql(db.execute.mock.calls[0]?.[0]);
-    const statusWhereValues = collectValues(subqueryChain.where.mock.calls[1]?.[0]);
+    const query = new PgDialect().sqlToQuery(db.execute.mock.calls[0]?.[0] as SQL);
+    const queryText = query.sql.replaceAll(/\s+/g, ' ');
 
     expect(result).toEqual([21, 3, 15]);
-    expect(db.select).toHaveBeenCalledTimes(3);
+    expect(db.select).toHaveBeenCalledTimes(1);
     expect(db.execute).toHaveBeenCalledTimes(1);
-    expect(subqueryChain.offset).toHaveBeenCalledTimes(2);
-    expect(subqueryChain.offset).toHaveBeenNthCalledWith(1, 0);
-    expect(subqueryChain.offset).toHaveBeenNthCalledWith(2, 0);
-    expect(statusWhereValues).toEqual(expect.arrayContaining(['reading', 'rereading', 'on_hold', 'read', 'skimmed', 'abandoned']));
-    expect(queryText).toContain('not exists');
+    expect(query.params).toEqual(expect.arrayContaining(['reading', 'rereading', 'on_hold', 'read', 'skimmed', 'abandoned']));
+    // The forward and wrap probes each carry the progress, status, magazine and series subqueries, and every
+    // one must reach PostgreSQL with its OFFSET 0 or it is flattened into a rescanning anti-join.
+    expect(queryText).toMatch(
+      /not exists \( select 1 from "reading_progress" where "reading_progress"\."book_file_id" = "books"\."primary_file_id" and .*? offset 0 \)/,
+    );
+    expect(queryText).toMatch(
+      /not exists \( select 1 from "user_book_status" where "user_book_status"\."book_id" = "books"\."id" and .*? offset 0 \)/,
+    );
+    expect(queryText).toMatch(
+      /case when exists \( select 1 from "book_metadata" issue_metadata inner join "book_series" issue_series on issue_series\.id = issue_metadata\.series_id where issue_metadata\.book_id = "books"\."id" and issue_series\.kind = 'periodical' offset 0 \) then false else not exists \( select 1 from "book_metadata" candidate_metadata .*? offset 0 \) end/,
+    );
+    expect(queryText.match(/offset 0/g)).toHaveLength(8);
     expect(queryText).not.toContain('left join "user_book_status"');
     expect(queryText).toContain('where forward_candidate.id is null');
     expect(queryText).toContain('order by "books"."id" desc');
     expect(Math.random).toHaveBeenCalledTimes(9);
+  });
+
+  it('bounds each pivot by the next one and lets only the highest wrap', async () => {
+    vi.spyOn(Math, 'random').mockReturnValueOnce(0.5).mockReturnValueOnce(0.1).mockReturnValueOnce(0.5);
+    const boundsChain = makeBoundsChain(1, 100);
+    const subqueryChain = makeLimitChain([]);
+    const db = {
+      select: vi.fn().mockReturnValueOnce(boundsChain).mockReturnValue(subqueryChain),
+      execute: vi.fn().mockResolvedValue({ rows: [{ sampleIndex: 1, id: 12 }] }),
+    };
+    const repo = new DashboardRepository(db as never);
+
+    await repo.findRandomBookIds([5], 7, 1);
+    const query = new PgDialect().sqlToQuery(db.execute.mock.calls[0]?.[0] as SQL);
+    const queryText = query.sql.replaceAll(/\s+/g, ' ');
+
+    expect(query.params.slice(0, 12)).toEqual([1, 11, 50, false, 0, 51, 50, false, 2, 51, 2147483647, true]);
+    expect(queryText).toContain('"books"."id" >= p.pivot_id and "books"."id" <= p.last_id');
+    expect(queryText).toContain('where forward_candidate.id is null and p.wraps and');
+  });
+
+  it('only offers a series at its first present volume in the library', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const boundsChain = makeBoundsChain(1, 100);
+    const subqueryChain = makeLimitChain([]);
+    const db = {
+      select: vi.fn().mockReturnValueOnce(boundsChain).mockReturnValue(subqueryChain),
+      execute: vi.fn().mockResolvedValue({ rows: [{ sampleIndex: 0, id: 4 }] }),
+    };
+    const repo = new DashboardRepository(db as never);
+
+    await repo.findRandomBookIds([5], 7, 1);
+    const queryText = compileSql(db.execute.mock.calls[0]?.[0]);
+
+    expect(queryText).toContain('not exists ( select 1 from "book_metadata" candidate_metadata');
+    expect(queryText).toContain('inner join "book_metadata" earlier_metadata on earlier_metadata.series_id = candidate_metadata.series_id');
+    expect(queryText).toContain('split_part(earlier_metadata.series_index::text');
+    expect(queryText).toContain('where candidate_metadata.book_id = "books"."id"');
+    expect(queryText).toContain('earlier_book.library_id = "books"."library_id"');
+    expect(queryText).toContain("earlier_book.status = 'present' offset 0 )");
   });
 
   it('caps distributed candidate probes for large limits', async () => {
@@ -251,17 +308,10 @@ describe('DashboardRepository', () => {
   it('fills a sparse distributed sample from the nearest lower ids', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.99);
     const boundsChain = makeBoundsChain(1, 100);
-    const subqueryChain = makeLimitChain([]);
     const afterPivot = makeLimitChain([]);
     const beforePivot = makeLimitChain([{ id: 9 }, { id: 2 }]);
     const db = {
-      select: vi
-        .fn()
-        .mockReturnValueOnce(boundsChain)
-        .mockReturnValueOnce(subqueryChain)
-        .mockReturnValueOnce(subqueryChain)
-        .mockReturnValueOnce(afterPivot)
-        .mockReturnValueOnce(beforePivot),
+      select: vi.fn().mockReturnValueOnce(boundsChain).mockReturnValueOnce(afterPivot).mockReturnValueOnce(beforePivot),
       execute: vi.fn().mockResolvedValue({
         rows: [
           { sampleIndex: 0, id: 100 },
@@ -314,12 +364,30 @@ describe('DashboardRepository', () => {
 
     await repo.findUpNextInSeriesBookIds([9], 55, 10);
     const query = compileSql(db.execute.mock.calls[0]?.[0]);
-    const gate = "and (os.read_status is null or os.read_status in ('unread', 'want_to_read'))";
+    const gate = 'and os.work_unstarted';
 
     expect(query).toContain('"user_book_status"."status" as read_status');
-    expect(query).toContain('ssb.read_status');
+    expect(query).toContain(
+      "bool_and(ssb.read_status is null or ssb.read_status in ('unread', 'want_to_read')) over (partition by ssb.work_key) as work_unstarted",
+    );
     expect(query.indexOf(gate)).toBeGreaterThan(query.indexOf('from ordered_series os'));
     expect(query.split(gate)).toHaveLength(2);
+  });
+
+  it('judges up-next volumes by their whole work and offers one edition per work', async () => {
+    const db = {
+      select: vi.fn(),
+      execute: vi.fn().mockResolvedValue({ rows: [] }),
+    };
+    const repo = new DashboardRepository(db as never);
+
+    await repo.findUpNextInSeriesBookIds([9], 55, 10);
+    const query = compileSql(db.execute.mock.calls[0]?.[0]);
+
+    expect(query).toContain('bool_or(ssb.is_completed) over (partition by ssb.work_key) as work_completed');
+    expect(query).toContain('lag(ssb.work_completed) over');
+    expect(query).toContain('and os.work_progress = 0');
+    expect(query).toContain('select distinct on (nc.work_key) nc.id');
   });
 
   it('returns empty up-next-in-series ids and does not query when limit is zero', async () => {

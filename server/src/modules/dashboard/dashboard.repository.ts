@@ -1,20 +1,29 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, max, min, notExists, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, max, min, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { BOOK_FORMATS, isAudioFormat, type ContentFilterRules, type ReadStatus } from '@bookorbit/types';
 
 import { DB } from '../../db';
+import { workKeySql } from '../../db/book-work-key';
 import * as schema from '../../db/schema';
-import { audiobookProgress, bookFiles, bookMetadata, books, readingProgress, userBookStatus } from '../../db/schema';
+import { audiobookProgress, bookFiles, bookMetadata, books, bookSeries, readingProgress, userBookStatus } from '../../db/schema';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import { excludeAudioOnlyBooks } from '../../common/utils/audio-only-book-sql.utils';
-import { seriesIndexSortKey } from '../../common/utils/series-index-sql.utils';
+import { seriesIndexSortKey, seriesOrderRank, seriesVolumeSortKey } from '../../common/utils/series-index-sql.utils';
+import { seriesUnitRank } from '../../common/utils/series-unit.utils';
 
 type Db = NodePgDatabase<typeof schema>;
 type UpNextInSeriesRow = { id: number };
 /** Narrows a shelf's selection for a reader whose device cannot play audio. Absent keeps every book. */
 export interface ScrollerSelectionOptions {
   excludeAudioOnly?: boolean;
+}
+export interface RecentArrival {
+  id: number;
+  addedAt: Date;
+  /** The magazine the book is an issue of, null for every other book. */
+  seriesId: number | null;
+  seriesName: string | null;
 }
 type RandomCandidateRow = { sampleIndex: number; id: number };
 const AUDIO_FORMATS = BOOK_FORMATS.filter(isAudioFormat);
@@ -24,6 +33,9 @@ const DISCOVERY_EXCLUDED_READ_STATUSES = ['reading', 'rereading', 'on_hold', 're
 // sparse eligibility. The ceiling prevents large requests from multiplying probes.
 const RANDOM_PIVOT_MULTIPLIER = 3;
 const RANDOM_MAX_PIVOTS = 60;
+// books.id is serial (int4). An explicit ceiling keeps the highest pivot's upper bound an index
+// condition; a null test in its place would leave the bound as a filter the scan cannot stop on.
+const POSTGRES_INTEGER_MAX = 2_147_483_647;
 
 function selectionClauses(options: ScrollerSelectionOptions): SQL[] {
   return options.excludeAudioOnly ? [excludeAudioOnlyBooks()] : [];
@@ -51,6 +63,20 @@ export class DashboardRepository {
       .limit(limit);
 
     return rows.map((row) => row.id);
+  }
+
+  /** The latest books with the magazine each issue belongs to, newest first. */
+  async findRecentArrivals(accessibleLibraryIds: number[], limit: number, contentFilters?: ContentFilterRules): Promise<RecentArrival[]> {
+    if (accessibleLibraryIds.length === 0) return [];
+    const cfClauses = contentFilters ? buildContentFilterClauses(contentFilters, this.db) : [];
+    return this.db
+      .select({ id: books.id, addedAt: books.addedAt, seriesId: bookSeries.id, seriesName: bookSeries.name })
+      .from(books)
+      .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
+      .leftJoin(bookSeries, and(eq(bookSeries.id, bookMetadata.seriesId), eq(bookSeries.kind, 'periodical')))
+      .where(and(inArray(books.libraryId, accessibleLibraryIds), ...cfClauses))
+      .orderBy(desc(books.addedAt), desc(books.id))
+      .limit(limit);
   }
 
   /**
@@ -229,7 +255,7 @@ export class DashboardRepository {
     if (accessibleLibraryIds.length === 0) return 0;
     const cfClauses = contentFilters ? buildContentFilterClauses(contentFilters, this.db) : [];
     const rows = await this.db
-      .select({ value: sql<number>`count(*)::int` })
+      .select({ value: sql<number>`count(distinct ${workKeySql(books.id)})::int` })
       .from(books)
       .innerJoin(userBookStatus, and(eq(userBookStatus.bookId, books.id), eq(userBookStatus.userId, userId)))
       .where(
@@ -249,17 +275,30 @@ export class DashboardRepository {
     if (accessibleLibraryIds.length === 0) return [];
 
     const cfClauses = [...(contentFilters ? buildContentFilterClauses(contentFilters, this.db) : []), ...selectionClauses(options)];
-    const rows = await this.db
-      .select({ id: books.id })
+    // Two editions of one work on the list show once, as the one marked most recently.
+    const marked = this.db
+      .select({
+        id: sql<number>`${books.id}`.as('id'),
+        updatedAt: sql<Date>`${userBookStatus.updatedAt}`.as('updated_at'),
+        workRank:
+          sql<number>`row_number() over (partition by ${workKeySql(books.id)} order by ${userBookStatus.updatedAt} desc, ${books.id} desc)`.as(
+            'work_rank',
+          ),
+      })
       .from(books)
       .innerJoin(userBookStatus, and(eq(userBookStatus.bookId, books.id), eq(userBookStatus.userId, userId)))
       .where(
         and(inArray(books.libraryId, accessibleLibraryIds), eq(books.status, 'present'), eq(userBookStatus.status, 'want_to_read'), ...cfClauses),
       )
-      .orderBy(desc(userBookStatus.updatedAt), desc(books.id))
+      .as('marked');
+    const rows = await this.db
+      .select({ id: marked.id })
+      .from(marked)
+      .where(sql`${marked.workRank} = 1`)
+      .orderBy(desc(marked.updatedAt), desc(marked.id))
       .limit(limit);
 
-    return rows.map((row) => row.id);
+    return rows.map((row) => Number(row.id));
   }
 
   async findUpNextInSeriesBookIds(
@@ -313,7 +352,10 @@ export class DashboardRepository {
           ${books.libraryId} as library_id,
 	          ${bookMetadata.seriesId} as series_id,
           ${bookMetadata.seriesIndex} as series_index,
+          ${seriesUnitRank(bookMetadata.seriesUnit)} as unit_rank,
+          ${seriesVolumeSortKey(bookMetadata.seriesVolumeIndex)} as run_key,
           ${books.addedAt} as added_at,
+          ${workKeySql(books.id)} as work_key,
           ${mergedProgress} as current_progress,
           ${userBookStatus.status} as read_status,
           case
@@ -330,6 +372,8 @@ export class DashboardRepository {
           end as completion_updated_at
         from ${books}
         inner join ${bookMetadata} on ${bookMetadata.bookId} = ${books.id}
+        -- Magazines are read newest first and out of order, so they have no next issue to offer.
+        inner join ${bookSeries} on ${bookSeries.id} = ${bookMetadata.seriesId} and ${bookSeries.kind} = 'books'
         left join ${bookFiles} on ${bookFiles.id} = ${books.primaryFileId}
         left join ${readingProgress} on ${readingProgress.bookFileId} = ${bookFiles.id} and ${readingProgress.userId} = ${userId}
         left join ${audiobookProgress} on ${audiobookProgress.bookId} = ${books.id} and ${audiobookProgress.userId} = ${userId}
@@ -340,45 +384,68 @@ export class DashboardRepository {
           and ${bookMetadata.seriesIndex} is not null
           ${filterSql}
       ),
+      -- A volume counts as read, started or untouched by its whole work: finishing the audiobook
+      -- opens the next volume's ebook, and a started edition keeps the others off the shelf.
+      work_series_books as (
+        select
+          ssb.*,
+          bool_or(ssb.is_completed) over (partition by ssb.work_key) as work_completed,
+          max(ssb.completion_updated_at) over (partition by ssb.work_key) as work_completion_updated_at,
+          max(ssb.current_progress) over (partition by ssb.work_key) as work_progress,
+          bool_and(ssb.read_status is null or ssb.read_status in ('unread', 'want_to_read')) over (partition by ssb.work_key) as work_unstarted
+        from scoped_series_books ssb
+      ),
       ordered_series as (
         select
           ssb.id,
+          ssb.work_key,
+          ssb.work_progress,
+          ssb.work_unstarted,
           ssb.library_id,
 	          ssb.series_id,
           ssb.series_index,
+          ssb.unit_rank,
+          ssb.run_key,
           ssb.added_at,
           ssb.current_progress,
           ssb.read_status,
-          ssb.is_completed,
-          ssb.completion_updated_at,
-          lag(ssb.is_completed) over (
-	            partition by ssb.library_id, ssb.series_id
-            order by ${seriesIndexSortKey(sql.raw('ssb.series_index'))} asc,
+          ssb.work_completed as is_completed,
+          ssb.work_completion_updated_at as completion_updated_at,
+          lag(ssb.work_completed) over (
+	            partition by ssb.library_id, ssb.series_id, ssb.unit_rank
+            order by ssb.run_key asc, ${seriesIndexSortKey(sql.raw('ssb.series_index'))} asc,
               ssb.series_index collate "C" asc, ssb.added_at asc, ssb.id asc
           ) as previous_is_completed,
-          lag(ssb.completion_updated_at) over (
-	            partition by ssb.library_id, ssb.series_id
-            order by ${seriesIndexSortKey(sql.raw('ssb.series_index'))} asc,
+          lag(ssb.work_completion_updated_at) over (
+	            partition by ssb.library_id, ssb.series_id, ssb.unit_rank
+            order by ssb.run_key asc, ${seriesIndexSortKey(sql.raw('ssb.series_index'))} asc,
               ssb.series_index collate "C" asc, ssb.added_at asc, ssb.id asc
           ) as previous_completion_updated_at
-        from scoped_series_books ssb
+        from work_series_books ssb
       ),
       next_candidates as (
-	        select distinct on (os.library_id, os.series_id)
+	        -- Volumes and chapters are separate reading lines: finishing v3 offers v4, never c4.
+	        select distinct on (os.library_id, os.series_id, os.unit_rank)
           os.id,
+          os.work_key,
           os.previous_completion_updated_at
         from ordered_series os
         where os.previous_is_completed = true
           and os.is_completed = false
-          and os.current_progress = 0
-          and (os.read_status is null or os.read_status in ('unread', 'want_to_read'))
+          and os.work_progress = 0
+          and os.work_unstarted
           ${candidateSql}
-	        order by os.library_id, os.series_id, ${seriesIndexSortKey(sql.raw('os.series_index'))} asc,
+	        order by os.library_id, os.series_id, os.unit_rank, os.run_key asc, ${seriesIndexSortKey(sql.raw('os.series_index'))} asc,
             os.series_index collate "C" asc, os.added_at asc, os.id asc
+      ),
+      work_candidates as (
+        select distinct on (nc.work_key) nc.id, nc.previous_completion_updated_at
+        from next_candidates nc
+        order by nc.work_key, nc.previous_completion_updated_at desc nulls last, nc.id asc
       )
-      select nc.id
-      from next_candidates nc
-      order by nc.previous_completion_updated_at desc nulls last, nc.id desc
+      select wc.id
+      from work_candidates wc
+      order by wc.previous_completion_updated_at desc nulls last, wc.id desc
       limit ${limit}
     `);
 
@@ -398,33 +465,70 @@ export class DashboardRepository {
     const bounds = await this.findRandomIdBounds(accessibleLibraryIds);
     if (!bounds) return [];
     const cfClauses = contentFilters ? buildContentFilterClauses(contentFilters, this.db) : [];
-    // OFFSET 0 keeps these as correlated index lookups. Without it PostgreSQL
-    // can flatten them into anti-joins that rescan a user's full status set.
-    const hasNoProgress = notExists(
-      this.db
-        .select({ one: sql`1` })
-        .from(readingProgress)
-        .where(and(eq(readingProgress.bookFileId, books.primaryFileId), eq(readingProgress.userId, userId), sql`${readingProgress.percentage} <> 0`))
-        .offset(0),
-    );
-    const hasNoExcludedReadStatus = notExists(
-      this.db
-        .select({ one: sql`1` })
-        .from(userBookStatus)
-        .where(
-          and(
-            eq(userBookStatus.bookId, books.id),
-            eq(userBookStatus.userId, userId),
-            inArray(userBookStatus.status, [...DISCOVERY_EXCLUDED_READ_STATUSES]),
-          ),
+    // OFFSET 0 keeps these as correlated index lookups. Without it PostgreSQL flattens them into
+    // anti-joins that rescan a user's full status set for every pivot. They are raw SQL because
+    // Drizzle's query builder omits `.offset(0)` from the statement it renders.
+    const hasNoProgress = sql`not exists (
+      select 1
+      from ${readingProgress}
+      where ${readingProgress.bookFileId} = ${books.primaryFileId}
+        and ${readingProgress.userId} = ${userId}
+        and ${readingProgress.percentage} <> 0
+      offset 0
+    )`;
+    const hasNoExcludedReadStatus = sql`not exists (
+      select 1
+      from ${userBookStatus}
+      where ${userBookStatus.bookId} = ${books.id}
+        and ${userBookStatus.userId} = ${userId}
+        and ${inArray(userBookStatus.status, [...DISCOVERY_EXCLUDED_READ_STATUSES])}
+      offset 0
+    )`;
+    // Discovery offers a series only at its first volume present in the library; a started series
+    // belongs to Up Next in Series. Earlier volumes count whatever the reader's filters or status,
+    // so the series stays out rather than surfacing mid-way. The probe stops at the first earlier
+    // present volume it finds. A book with neither a unit nor a number has no known place among
+    // volumes, so only chapters or issues come before it.
+    const isSeriesOpener = sql`not exists (
+      select 1
+      from ${bookMetadata} candidate_metadata
+      inner join ${bookMetadata} earlier_metadata on earlier_metadata.series_id = candidate_metadata.series_id
+        and (
+          ${seriesOrderRank(sql.raw('earlier_metadata.series_unit'), sql.raw('earlier_metadata.series_index'))},
+          ${seriesVolumeSortKey(sql.raw('earlier_metadata.series_volume_index'))},
+          ${seriesIndexSortKey(sql.raw('earlier_metadata.series_index'))}
+        ) < (
+          ${seriesOrderRank(sql.raw('candidate_metadata.series_unit'), sql.raw('candidate_metadata.series_index'))},
+          ${seriesVolumeSortKey(sql.raw('candidate_metadata.series_volume_index'))},
+          ${seriesIndexSortKey(sql.raw('candidate_metadata.series_index'))}
         )
-        .offset(0),
-    );
+        and (
+          candidate_metadata.series_index is not null
+          or candidate_metadata.series_unit is not null
+          or ${seriesUnitRank(sql.raw('earlier_metadata.series_unit'))} = 1
+        )
+      inner join ${books} earlier_book on earlier_book.id = earlier_metadata.book_id
+      where candidate_metadata.book_id = ${books.id}
+        and earlier_book.library_id = ${books.libraryId}
+        and earlier_book.status = 'present'
+      offset 0
+    )`;
+    // One magazine would otherwise fill the shelf with its back issues. CASE, because the planner may
+    // probe for an earlier volume first, and for an issue without a number that reads its whole magazine.
+    const opensSeriesOfBooks = sql`case when exists (
+      select 1
+      from ${bookMetadata} issue_metadata
+      inner join ${bookSeries} issue_series on issue_series.id = issue_metadata.series_id
+      where issue_metadata.book_id = ${books.id}
+        and issue_series.kind = 'periodical'
+      offset 0
+    ) then false else ${isSeriesOpener} end`;
     const eligibility = and(
       inArray(books.libraryId, accessibleLibraryIds),
       eq(books.status, 'present'),
       hasNoProgress,
       hasNoExcludedReadStatus,
+      opensSeriesOfBooks,
       ...cfClauses,
       ...selectionClauses(options),
     )!;
@@ -454,13 +558,26 @@ export class DashboardRepository {
     return [...sampledIds, ...fallbackRows.map((row) => row.id)].slice(0, limit);
   }
 
+  /**
+   * Each pivot searches only up to the next pivot, and only the highest searches to the end and
+   * wraps. A pivot with nothing eligible before the next one would otherwise reach whatever that
+   * pivot reaches, so the set of ids is unchanged, but a long ineligible run (a started series, a
+   * shelf of read books) is walked once rather than once for every pivot that lands in it.
+   */
   private async findDistributedRandomCandidates(pivots: number[], eligibility: SQL): Promise<number[]> {
+    const ordered = pivots
+      .map((pivot, sampleIndex) => ({ pivot, sampleIndex }))
+      .sort((left, right) => left.pivot - right.pivot || left.sampleIndex - right.sampleIndex);
     const pivotValues = sql.join(
-      pivots.map((pivot, sampleIndex) => sql`(${sampleIndex}::integer, ${pivot}::integer)`),
+      ordered.map(({ pivot, sampleIndex }, position) => {
+        const next = ordered[position + 1];
+        const lastId = next ? next.pivot - 1 : POSTGRES_INTEGER_MAX;
+        return sql`(${sampleIndex}::integer, ${pivot}::integer, ${lastId}::integer, ${next === undefined}::boolean)`;
+      }),
       sql`, `,
     );
     const result = await this.db.execute<RandomCandidateRow>(sql`
-      with pivots(sample_index, pivot_id) as (
+      with pivots(sample_index, pivot_id, last_id, wraps) as (
         values ${pivotValues}
       )
       select p.sample_index as "sampleIndex", coalesce(forward_candidate.id, wrap_candidate.id) as id
@@ -468,7 +585,7 @@ export class DashboardRepository {
       left join lateral (
         select ${books.id} as id
         from ${books}
-        where ${eligibility} and ${books.id} >= p.pivot_id
+        where ${eligibility} and ${books.id} >= p.pivot_id and ${books.id} <= p.last_id
         order by ${books.id} asc
         limit 1
       ) forward_candidate on true
@@ -476,6 +593,7 @@ export class DashboardRepository {
         select ${books.id} as id
         from ${books}
         where forward_candidate.id is null
+          and p.wraps
           and ${eligibility}
           and ${books.id} < p.pivot_id
         order by ${books.id} desc

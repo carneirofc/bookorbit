@@ -5,8 +5,12 @@ import {
   Bell,
   BookMarked,
   BookOpen,
+  BrainCircuit,
+  Compass,
   Database,
+  Waypoints,
   DownloadCloud,
+  EyeOff,
   FileText,
   Filter,
   Folder,
@@ -25,7 +29,6 @@ import {
   Mail,
   Palette,
   PanelBottom,
-  Podcast,
   Rss,
   ScrollText,
   Server,
@@ -45,13 +48,15 @@ import {
   Wrench,
   Zap,
 } from '@lucide/vue'
-import { APP_FEATURES, Permission } from '@bookorbit/types'
+import { Permission } from '@bookorbit/types'
 
 export interface SettingsNavContext {
   isSuperuser: boolean
   permissions: readonly string[]
   isDemoRestricted: boolean
   showBookRequests?: boolean
+  /** The server is a public demo: only the pages in PUBLIC_DEMO_SETTINGS_IDS show. */
+  publicDemo?: boolean
 }
 
 /** Live signals the rail renders beside a row. Resolved by the nav, not stored in this file. */
@@ -149,6 +154,14 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
             keywords: 'behaviour animation sorting default view',
           },
           {
+            id: 'appearance-library-visibility',
+            routeName: 'settings-appearance-library-visibility',
+            labelKey: 'settings.appearance.tabs.library-visibility',
+            descriptionKey: 'settings.nav.descriptions.appearanceLibraryVisibility',
+            icon: EyeOff,
+            keywords: 'hide library hidden continue reading shelves series stats statistics year in review goal sync',
+          },
+          {
             id: 'appearance-language',
             routeName: 'settings-appearance-language',
             labelKey: 'settings.appearance.tabs.language',
@@ -223,17 +236,6 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
           },
         ],
       },
-      ...(APP_FEATURES.podcasts
-        ? [
-            {
-              id: 'podcasts',
-              routeName: 'settings-podcasts',
-              labelKey: 'settings.common.nav.podcasts',
-              icon: Podcast,
-              keywords: 'podcast show episode feed download playback queue',
-            },
-          ]
-        : []),
       {
         id: 'notifications',
         routeName: 'settings-notifications',
@@ -259,6 +261,15 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
         icon: Shield,
         keywords: 'restrict age rating mature hide content filter',
       },
+      {
+        id: 'api-keys',
+        routeName: 'settings-account-api-keys',
+        labelKey: 'settings.account.tabs.apiKeys',
+        descriptionKey: 'settings.nav.descriptions.apiKeys',
+        icon: KeyRound,
+        keywords: 'api key token integration automation script developer',
+        isVisible: anyPermission(Permission.ApiKeys),
+      },
     ],
   },
   {
@@ -275,6 +286,15 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
         keywords: 'library folder path scan watch ignore mount storage',
         status: 'libraryScan',
         isVisible: anyPermission('manage_libraries'),
+      },
+      {
+        id: 'discovery',
+        routeName: 'settings-discovery',
+        labelKey: 'discover.settings.title',
+        descriptionKey: 'discover.settings.description',
+        icon: Compass,
+        keywords: 'audible goodreads discovery beyond your library recommendations suggestions marketplace sources',
+        isVisible: anyPermission(Permission.ManageMetadataConfig),
       },
       {
         id: 'metadata',
@@ -509,9 +529,27 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
             descriptionKey: 'settings.nav.descriptions.oidc',
             icon: ShieldCheck,
             keywords: 'oidc sso single sign on auth provider claims',
-            isVisible: anyPermission('manage_app_settings'),
+            isVisible: superuserOnly,
+          },
+          {
+            id: 'admin-api-keys',
+            routeName: 'settings-admin-api-keys',
+            labelKey: 'settings.admin.tabs.api-keys',
+            descriptionKey: 'settings.nav.descriptions.adminApiKeys',
+            icon: KeyRound,
+            keywords: 'api key token integration automation lifetime expiry disable',
+            isVisible: anyPermission(Permission.ManageAppSettings),
           },
         ],
+      },
+      {
+        id: 'setup',
+        routeName: 'settings-admin-setup',
+        labelKey: 'setupOverview.title',
+        descriptionKey: 'setupOverview.navDescription',
+        icon: Waypoints,
+        keywords: 'setup overview wiring flow map how it works dock requests metadata ai delivery',
+        isVisible: anyPermission(Permission.ManageAppSettings),
       },
       {
         id: 'requests',
@@ -532,12 +570,21 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
         isVisible: anyPermission('manage_app_settings'),
       },
       {
+        id: 'admin-ai',
+        routeName: 'settings-admin-ai',
+        labelKey: 'settings.admin.tabs.ai',
+        descriptionKey: 'settings.nav.descriptions.adminAi',
+        icon: BrainCircuit,
+        keywords: 'ai llm model provider openai anthropic gemini openrouter ollama budget story guides constellations',
+        isVisible: anyPermission('manage_app_settings'),
+      },
+      {
         id: 'book-dock',
         routeName: 'settings-admin-book-dock',
         labelKey: 'settings.system.tabs.book-dock',
-        descriptionKey: 'settings.nav.descriptions.bookDock',
+        descriptionKey: 'settings.nav.descriptions.bookDockIntake',
         icon: PanelBottom,
-        keywords: 'dock quick action book page toolbar',
+        keywords: 'dock drop folder upload import incoming inbox metadata fetch auto finalize file',
         isVisible: anyPermission(Permission.ManageBookDock),
       },
       {
@@ -562,7 +609,24 @@ export const SETTINGS_NAV: readonly SettingsNavGroup[] = [
   },
 ]
 
+/** The pages a public demo keeps: their choices stay in the visitor's browser. A page added later stays hidden there. */
+const PUBLIC_DEMO_SETTINGS_IDS: ReadonlySet<string> = new Set([
+  'appearance',
+  'appearance-theme',
+  'appearance-book-covers',
+  'appearance-layout',
+  'appearance-language',
+  'reader',
+  'reader-general',
+  'reader-ebook',
+  'reader-pdf',
+  'reader-comics',
+  'reader-audio',
+  'reader-fonts',
+])
+
 function isItemVisible(item: SettingsNavItem, context: SettingsNavContext): boolean {
+  if (context.publicDemo && !PUBLIC_DEMO_SETTINGS_IDS.has(item.id)) return false
   return item.isVisible ? item.isVisible(context) : true
 }
 

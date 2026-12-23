@@ -9,7 +9,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/user/user.controller.ts",
@@ -21,7 +22,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/user/user.controller.ts",
@@ -33,7 +35,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
@@ -45,55 +48,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
-  },
-  {
-    "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
-    "className": "UserStatisticsController",
-    "methodName": "getDailyReading",
-    "httpMethod": "GET",
-    "path": "/user-statistics/daily-reading",
-    "permissions": [],
-    "libraryAccess": [],
-    "isPublic": false,
-    "allowDefault": false,
-    "useGuards": []
-  },
-  {
-    "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
-    "className": "UserStatisticsController",
-    "methodName": "getReadingHeatmap",
-    "httpMethod": "GET",
-    "path": "/user-statistics/reading-heatmap",
-    "permissions": [],
-    "libraryAccess": [],
-    "isPublic": false,
-    "allowDefault": false,
-    "useGuards": []
-  },
-  {
-    "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
-    "className": "UserStatisticsController",
-    "methodName": "getPeakHours",
-    "httpMethod": "GET",
-    "path": "/user-statistics/peak-hours",
-    "permissions": [],
-    "libraryAccess": [],
-    "isPublic": false,
-    "allowDefault": false,
-    "useGuards": []
-  },
-  {
-    "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
-    "className": "UserStatisticsController",
-    "methodName": "getFavoriteDays",
-    "httpMethod": "GET",
-    "path": "/user-statistics/favorite-days",
-    "permissions": [],
-    "libraryAccess": [],
-    "isPublic": false,
-    "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
@@ -105,7 +61,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
@@ -117,127 +74,138 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getCompletionTimeline",
+    "methodName": "getReadingYear",
     "httpMethod": "GET",
-    "path": "/user-statistics/completion-timeline",
+    "path": "/user-statistics/reading-year",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getGoalTrajectory",
+    "methodName": "getReadingCalendar",
     "httpMethod": "GET",
-    "path": "/user-statistics/goal-trajectory",
+    "path": "/user-statistics/reading-calendar",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getProgressFunnel",
+    "methodName": "getReadingDay",
     "httpMethod": "GET",
-    "path": "/user-statistics/progress-funnel",
+    "path": "/user-statistics/reading-day/:day",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getCompletionLatency",
+    "methodName": "getReadingRhythm",
     "httpMethod": "GET",
-    "path": "/user-statistics/completion-latency",
+    "path": "/user-statistics/reading-rhythm",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getGenreReadingTime",
+    "methodName": "getNightstand",
     "httpMethod": "GET",
-    "path": "/user-statistics/genre-reading-time",
+    "path": "/user-statistics/nightstand",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getReadingPace",
+    "methodName": "getFinishedBooks",
     "httpMethod": "GET",
-    "path": "/user-statistics/reading-pace",
+    "path": "/user-statistics/finished-books",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getReadingSurvival",
+    "methodName": "getGenreHours",
     "httpMethod": "GET",
-    "path": "/user-statistics/reading-survival",
+    "path": "/user-statistics/genre-hours",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getCompletionRace",
+    "methodName": "getWhereYouStop",
     "httpMethod": "GET",
-    "path": "/user-statistics/completion-race",
+    "path": "/user-statistics/where-you-stop",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getSessionArchetypes",
+    "methodName": "getStoppedBooks",
     "httpMethod": "GET",
-    "path": "/user-statistics/session-archetypes",
+    "path": "/user-statistics/where-you-stop/books",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/user-statistics/user-statistics.controller.ts",
     "className": "UserStatisticsController",
-    "methodName": "getAuthorGenreChord",
+    "methodName": "getSessionLength",
     "httpMethod": "GET",
-    "path": "/user-statistics/author-genre-chord",
+    "path": "/user-statistics/session-length",
     "permissions": [],
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -249,7 +217,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -261,7 +230,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -273,7 +243,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -285,7 +256,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -297,7 +269,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -309,7 +282,34 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
+  },
+  {
+    "file": "server/src/modules/koreader/koreader.controller.ts",
+    "className": "KoreaderController",
+    "methodName": "setDeviceName",
+    "httpMethod": "PUT",
+    "path": "/koreader/devices/:deviceId/name",
+    "permissions": ["Permission.KoreaderSync"],
+    "libraryAccess": [],
+    "isPublic": false,
+    "allowDefault": false,
+    "useGuards": [],
+    "apiKey": "write"
+  },
+  {
+    "file": "server/src/modules/koreader/koreader.controller.ts",
+    "className": "KoreaderController",
+    "methodName": "clearDeviceName",
+    "httpMethod": "DELETE",
+    "path": "/koreader/devices/:deviceId/name",
+    "permissions": ["Permission.KoreaderSync"],
+    "libraryAccess": [],
+    "isPublic": false,
+    "allowDefault": false,
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -321,7 +321,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/koreader/koreader.controller.ts",
@@ -333,7 +334,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/notification/notification.controller.ts",
@@ -345,7 +347,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/notification/notification.controller.ts",
@@ -357,7 +360,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "read"
   },
   {
     "file": "server/src/modules/notification/notification.controller.ts",
@@ -369,7 +373,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/notification/notification.controller.ts",
@@ -381,7 +386,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/notification/notification.controller.ts",
@@ -393,7 +399,8 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   },
   {
     "file": "server/src/modules/notification/notification.controller.ts",
@@ -405,6 +412,7 @@
     "libraryAccess": [],
     "isPublic": false,
     "allowDefault": false,
-    "useGuards": []
+    "useGuards": [],
+    "apiKey": "write"
   }
 ]

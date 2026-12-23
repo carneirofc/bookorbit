@@ -1,17 +1,35 @@
 import { toast } from 'vue-sonner'
 import { getCurrentInstance, onUnmounted } from 'vue'
-import type { BookMissingEvent, BookMovedEvent, BookProgressChangedEvent, BookRestoredEvent, BookTransferredEvent } from '@bookorbit/types'
+import type {
+  BookLinksChangedEvent,
+  BookMergedEvent,
+  BookMergeJobEvent,
+  BookMissingEvent,
+  BookMovedEvent,
+  BookProgressChangedEvent,
+  BookRestoredEvent,
+  BookTransferredEvent,
+} from '@bookorbit/types'
 import { getSocket } from '@/features/scanner/composables/useScanProgress'
 
 type BookIdsCallback = (bookIds: number[]) => void
 type BookTransferredCallback = (event: BookTransferredEvent) => void
 type BookProgressChangedCallback = (event: BookProgressChangedEvent) => void
+type BookMergedCallback = (event: BookMergedEvent) => void
+type BookMergeJobCallback = (event: BookMergeJobEvent) => void
+type BookLinksChangedCallback = (event: BookLinksChangedEvent) => void
+type BooksChangedCallback = () => void
 
 const missingCallbacks = new Set<BookIdsCallback>()
 const restoredCallbacks = new Set<BookIdsCallback>()
 const movedCallbacks = new Set<BookIdsCallback>()
 const transferredCallbacks = new Set<BookTransferredCallback>()
 const progressChangedCallbacks = new Set<BookProgressChangedCallback>()
+const mergedCallbacks = new Set<BookMergedCallback>()
+const mergeProgressCallbacks = new Set<BookMergeJobCallback>()
+const mergeFinishedCallbacks = new Set<BookMergeJobCallback>()
+const linksChangedCallbacks = new Set<BookLinksChangedCallback>()
+const booksChangedCallbacks = new Set<BooksChangedCallback>()
 
 let pendingMissingCount = 0
 let pendingRestoredCount = 0
@@ -44,7 +62,12 @@ function flushMovedToast() {
   toast.info(count === 1 ? '1 book was moved to a new location.' : `${count} books were moved to new locations.`)
 }
 
+function announceBooksChanged() {
+  for (const cb of booksChangedCallbacks) cb()
+}
+
 let initialized = false
+let missedChanges = false
 
 function ensureInitialized() {
   if (initialized) return
@@ -80,6 +103,35 @@ function ensureInitialized() {
   socket.on('book:progress-changed', (event: BookProgressChangedEvent) => {
     for (const cb of progressChangedCallbacks) cb(event)
   })
+
+  socket.on('book:merged', (event: BookMergedEvent) => {
+    for (const cb of mergedCallbacks) cb(event)
+  })
+
+  socket.on('book-merge:progress', (event: BookMergeJobEvent) => {
+    for (const cb of mergeProgressCallbacks) cb(event)
+  })
+
+  socket.on('book-merge:finished', (event: BookMergeJobEvent) => {
+    for (const cb of mergeFinishedCallbacks) cb(event)
+  })
+
+  socket.on('book:links-changed', (event: BookLinksChangedEvent) => {
+    for (const cb of linksChangedCallbacks) cb(event)
+  })
+
+  socket.on('books:changed', announceBooksChanged)
+
+  socket.on('disconnect', () => {
+    missedChanges = true
+  })
+
+  // Nothing is replayed after a dropped connection, so whatever changed meanwhile is assumed here.
+  socket.on('connect', () => {
+    if (!missedChanges) return
+    missedChanges = false
+    announceBooksChanged()
+  })
 }
 
 function registerCallback<T extends (...args: never[]) => void>(callbacks: Set<T>, cb: T): () => void {
@@ -112,5 +164,42 @@ export function useBookEvents() {
     return registerCallback(progressChangedCallbacks, cb)
   }
 
-  return { onBookMissing, onBookRestored, onBookMoved, onBookTransferred, onBookProgressChanged }
+  function onBookMerged(cb: BookMergedCallback): () => void {
+    return registerCallback(mergedCallbacks, cb)
+  }
+
+  /** Progress of a merge this user started. Arrives on the user's own room, not the library's. */
+  function onBookMergeProgress(cb: BookMergeJobCallback): () => void {
+    return registerCallback(mergeProgressCallbacks, cb)
+  }
+
+  function onBookMergeFinished(cb: BookMergeJobCallback): () => void {
+    return registerCallback(mergeFinishedCallbacks, cb)
+  }
+
+  /** Books were linked or unlinked, or a group's main book changed. One event per affected library. */
+  function onBookLinksChanged(cb: BookLinksChangedCallback): () => void {
+    return registerCallback(linksChangedCallbacks, cb)
+  }
+
+  /**
+   * Something a book query can filter on changed, for this reader or in a library they can see. It
+   * names no books: read again whatever was counted or listed from such a query.
+   */
+  function onBooksChanged(cb: BooksChangedCallback): () => void {
+    return registerCallback(booksChangedCallbacks, cb)
+  }
+
+  return {
+    onBookMissing,
+    onBookRestored,
+    onBookMoved,
+    onBookTransferred,
+    onBookProgressChanged,
+    onBookMerged,
+    onBookMergeProgress,
+    onBookMergeFinished,
+    onBookLinksChanged,
+    onBooksChanged,
+  }
 }

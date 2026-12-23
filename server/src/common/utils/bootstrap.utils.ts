@@ -37,6 +37,7 @@ export function parseBooleanEnv(value: string | undefined, fallback = false): bo
 
 export interface CspOptions {
   allowCloudflareInsights?: boolean;
+  allowTurnstile?: boolean;
 }
 
 const CLOUDFLARE_INSIGHTS_SCRIPT_SRC = 'https://static.cloudflareinsights.com';
@@ -47,7 +48,8 @@ const TRANSLATE_CONNECT_SRC = 'https://translate.googleapis.com';
 export function buildCspDirectives(options: CspOptions = {}) {
   const { allowCloudflareInsights = false } = options;
 
-  const scriptSrc = ["'self'", "'wasm-unsafe-eval'", ...(allowCloudflareInsights ? [CLOUDFLARE_INSIGHTS_SCRIPT_SRC] : [])];
+  const turnstile = options.allowTurnstile ? ['https://challenges.cloudflare.com'] : [];
+  const scriptSrc = ["'self'", "'wasm-unsafe-eval'", ...(allowCloudflareInsights ? [CLOUDFLARE_INSIGHTS_SCRIPT_SRC] : []), ...turnstile];
   const connectSrc = [
     "'self'",
     'ws:',
@@ -67,7 +69,7 @@ export function buildCspDirectives(options: CspOptions = {}) {
     mediaSrc: ["'self'", 'data:', 'blob:'],
     fontSrc: ["'self'", 'data:', 'blob:', 'https://fonts.gstatic.com'],
     objectSrc: ["'none'"],
-    frameSrc: ["'self'", 'blob:'],
+    frameSrc: ["'self'", 'blob:', ...turnstile],
     frameAncestors: ["'self'"],
     workerSrc: ["'self'", 'blob:'],
     upgradeInsecureRequests: null,
@@ -114,6 +116,18 @@ export function shouldInjectEmptyJsonBody(method: string, headers: IncomingHttpH
 
   const contentLength = getHeaderValue(headers['content-length'])?.trim();
   return contentLength === undefined || contentLength === '0';
+}
+
+// The injected '{}' rewrites content-length and becomes the parsed body, so only this marker still
+// says the client sent nothing. App Attest needs that to hash the bytes the client really signed.
+const requestsWithInjectedEmptyBody = new WeakSet<object>();
+
+export function markEmptyBodyInjected(request: object): void {
+  requestsWithInjectedEmptyBody.add(request);
+}
+
+export function hasInjectedEmptyBody(request: object): boolean {
+  return requestsWithInjectedEmptyBody.has(request);
 }
 
 export function buildEmptyJsonBodyStream(headers: IncomingHttpHeaders): Readable {

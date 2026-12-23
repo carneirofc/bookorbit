@@ -9,10 +9,12 @@ import type {
   UserBookStatus,
 } from '@bookorbit/types';
 
-import { ReadingAttemptRepository, type AttemptProjection } from './reading-attempt.repository';
+import type { ReadingAttemptRow } from '../../db/schema';
+import { ReadingAttemptRepository, type AttemptProjection, type AttemptTransaction } from './reading-attempt.repository';
 import { ReadingAttemptEventsService } from './reading-attempt-events.service';
 import { READING_DATE_ERROR_CODES } from './user-book-status.constants';
 import { hasReachedProgressThreshold } from '../../common/utils/progress-threshold.utils';
+import { cawpileFromColumns, withoutCawpileColumns, type CawpileColumnValues } from '../../common/utils/cawpile.utils';
 
 function dateToUtcDate(value: string | null): Date | null {
   return value ? new Date(`${value}T00:00:00.000Z`) : null;
@@ -48,6 +50,8 @@ function projectionDatesFor(
 
 type ManualStatusOptions = {
   statusWasExplicit?: boolean;
+  /** The reader's timezone, which dates their sessions; looked up when absent. */
+  timeZone?: string;
 };
 
 @Injectable()
@@ -71,7 +75,7 @@ export class ReadingAttemptService {
     options: ManualStatusOptions = {},
   ): Promise<UserBookStatus> {
     let changed = false;
-    const result = await this.repo.transaction<UserBookStatus>(async (tx) => {
+    const result = await this.repo.bookTransaction<UserBookStatus>(userId, bookId, async (tx) => {
       let active: Awaited<ReturnType<ReadingAttemptRepository['findActive']>> | null = await this.repo.findActive(tx, userId, bookId);
       let latest = active ?? (await this.repo.findLatest(tx, userId, bookId));
       const hasStartedOn = startedOn !== undefined;
@@ -244,6 +248,10 @@ export class ReadingAttemptService {
         }
       }
 
+      if (changed && !active && latest) {
+        latest = (await this.adoptSessions(tx, userId, bookId, latest, options.timeZone, startedOn === undefined)).read;
+      }
+
       const current = await this.repo.findStatus(tx, userId, bookId);
       const projectionTarget = active ?? latest;
       const projected = projectionDatesFor(projectedStatus, projectionTarget);
@@ -273,14 +281,22 @@ export class ReadingAttemptService {
     occurredOn: string;
     origin: Exclude<ReadingAttemptOrigin, 'manual' | 'hardcover' | 'migration'>;
     progress: number;
+    readingThreshold: number;
     finishThreshold: number;
     strongRereadEvidence: boolean;
-    meaningfulActivity: boolean;
+    openingSession?: boolean;
+    occurredAt?: Date;
+    positionUnchanged?: boolean;
     /** The reader's timezone, which files late sessions into the read they belong to. */
     timeZone?: string;
   }): Promise<UserBookStatus | null> {
     let changed = false;
-    const result = await this.repo.transaction<UserBookStatus | null>(async (tx) => {
+    const result = await this.repo.bookTransaction<UserBookStatus | null>(input.userId, input.bookId, async (tx) => {
+      const current = await this.repo.findStatus(tx, input.userId, input.bookId);
+      // Only reading done after a book was put on hold resumes it. A device sends its status first
+      // and the position it had already reached second, which must not undo the hold.
+      if (current?.status === 'on_hold' && (input.positionUnchanged || (input.occurredAt && input.occurredAt <= current.updatedAt))) return null;
+
       let active: Awaited<ReturnType<ReadingAttemptRepository['findActive']>> | null = await this.repo.findActive(tx, input.userId, input.bookId);
       let latest = active ?? (await this.repo.findLatest(tx, input.userId, input.bookId));
       const hasCompleted = await this.repo.hasCompleted(tx, input.userId, input.bookId);
@@ -309,7 +325,7 @@ export class ReadingAttemptService {
         }
         return null;
       }
-      if (!active && hasCompleted && !input.strongRereadEvidence && !input.meaningfulActivity) return null;
+      if (!active && hasCompleted && !input.strongRereadEvidence && (!input.openingSession || isFinished)) return null;
       if (!active && isFinished && !hasCompleted) {
         latest = await this.repo.create(tx, {
           userId: input.userId,
@@ -332,7 +348,8 @@ export class ReadingAttemptService {
         });
         changed = true;
       }
-      if (!active && !isFinished && (input.progress > 0 || input.strongRereadEvidence || input.meaningfulActivity)) {
+      if (!active && !isFinished) {
+        if (!hasCompleted && !hasReachedProgressThreshold(input.progress, input.readingThreshold)) return null;
         active = await this.repo.createActive(tx, {
           userId: input.userId,
           bookId: input.bookId,
@@ -358,8 +375,10 @@ export class ReadingAttemptService {
       } else {
         return null;
       }
+      if (changed && projectionTarget) {
+        projectionTarget = (await this.adoptSessions(tx, input.userId, input.bookId, projectionTarget, input.timeZone, true)).read;
+      }
 
-      const current = await this.repo.findStatus(tx, input.userId, input.bookId);
       const projection: AttemptProjection = {
         status,
         source: 'auto',
@@ -383,7 +402,7 @@ export class ReadingAttemptService {
   async list(userId: number, bookId: number, page = 1, pageSize = 20): Promise<ReadingAttemptListResponse> {
     const result = await this.repo.list(userId, bookId, page, pageSize);
     return {
-      items: result.items.map((row) => this.toDto(row)),
+      items: result.items.map((row) => this.toDto(row, bookId)),
       page,
       pageSize,
       total: result.total,
@@ -396,18 +415,19 @@ export class ReadingAttemptService {
     input: { startedOn?: string | null; endedOn?: string | null; outcome: ReadingAttemptOutcome },
   ): Promise<ReadingAttempt> {
     this.validateDates(input.startedOn ?? null, input.endedOn ?? null);
-    const row = await this.repo.transaction((tx) =>
-      this.repo.create(tx, {
+    const row = await this.repo.bookTransaction(userId, bookId, async (tx) => {
+      const created = await this.repo.create(tx, {
         userId,
         bookId,
         startedOn: input.startedOn ?? null,
         endedOn: input.endedOn ?? null,
         outcome: input.outcome,
         origin: 'manual',
-      }),
-    );
+      });
+      return (await this.adoptSessions(tx, userId, bookId, created, undefined, input.startedOn === undefined)).read;
+    });
     await this.rebuildProjection(userId, bookId);
-    return this.toDto({ ...row, totalSessions: 0, totalSeconds: 0 });
+    return this.toDto({ ...row, totalSessions: 0, totalSeconds: 0 }, bookId);
   }
 
   async importExternalRead(
@@ -425,7 +445,9 @@ export class ReadingAttemptService {
           ...(existing.endedOn === null && input.endedOn !== null ? { endedOn: input.endedOn, outcome: 'completed' as const } : {}),
         };
         if (Object.keys(patch).length === 0) return false;
-        return (await this.repo.update(tx, userId, bookId, existing.id, patch)) !== null;
+        const updated = await this.repo.update(tx, userId, bookId, existing.id, patch);
+        if (updated) await this.adoptSessions(tx, userId, bookId, updated, undefined, false);
+        return updated !== null;
       }
       const active = input.endedOn === null ? await this.repo.findActive(tx, userId, bookId) : null;
       if (input.endedOn === null && !active) {
@@ -438,7 +460,7 @@ export class ReadingAttemptService {
           externalId: input.externalId,
         });
       } else {
-        await this.repo.create(tx, {
+        const created = await this.repo.create(tx, {
           userId,
           bookId,
           startedOn: input.startedOn,
@@ -448,6 +470,7 @@ export class ReadingAttemptService {
           externalProvider: input.provider,
           externalId: input.externalId,
         });
+        await this.adoptSessions(tx, userId, bookId, created, undefined, false);
       }
       return true;
     });
@@ -455,7 +478,7 @@ export class ReadingAttemptService {
   }
 
   async update(userId: number, bookId: number, attemptId: number, patch: ReadingAttemptPatch): Promise<ReadingAttempt> {
-    const { row, changed } = await this.repo.transaction(async (tx) => {
+    const { row, changed } = await this.repo.bookTransaction(userId, bookId, async (tx) => {
       const existing = await this.repo.findOwned(userId, bookId, attemptId, tx);
       if (!existing) throw new NotFoundException('Reading attempt not found');
       const startedOn = patch.startedOn === undefined ? existing.startedOn : patch.startedOn;
@@ -464,17 +487,40 @@ export class ReadingAttemptService {
       this.validateDates(startedOn, endedOn);
       if (endedOn && outcome === null) throw new BadRequestException('A closed attempt requires an outcome');
       const changed = Object.entries(patch).some(([key, value]) => existing[key as keyof typeof existing] !== value);
-      const row = await this.repo.update(tx, userId, bookId, attemptId, patch);
-      if (!row) throw new NotFoundException('Reading attempt not found');
-      return { row, changed };
+      const updated = await this.repo.update(tx, userId, bookId, attemptId, patch);
+      if (!updated) throw new NotFoundException('Reading attempt not found');
+      // Saving a read again also files the sessions its dates cover, so a read left without them can be repaired.
+      const adopted = await this.adoptSessions(tx, userId, bookId, updated, undefined, patch.startedOn === undefined);
+      return { row: adopted.read, changed: changed || adopted.changed };
     });
     await this.rebuildProjection(userId, bookId, changed);
-    return this.toDto({ ...row, totalSessions: 0, totalSeconds: 0 });
+    return this.toDto({ ...row, totalSessions: 0, totalSeconds: 0 }, bookId);
   }
 
   async delete(userId: number, bookId: number, attemptId: number): Promise<void> {
     if (!(await this.repo.softDelete(userId, bookId, attemptId))) throw new NotFoundException('Reading attempt not found');
     await this.rebuildProjection(userId, bookId);
+  }
+
+  /**
+   * A finished read takes the book's unlinked sessions its dates cover (#2656): a book can reach the
+   * server already finished, after its sessions were stored with no read to join. Its start is then
+   * taken from its earliest session, unless the caller stated the start, even as empty.
+   */
+  private async adoptSessions<T extends ReadingAttemptRow>(
+    tx: AttemptTransaction,
+    userId: number,
+    bookId: number,
+    read: T,
+    timeZone: string | undefined,
+    mayInferStart: boolean,
+  ): Promise<{ read: T; changed: boolean }> {
+    if (read.outcome === null || read.endedOn === null) return { read, changed: false };
+    const zone = timeZone ?? (await this.repo.findUserTimeZone(tx, userId));
+    const linked = await this.repo.linkSessionsToRead(tx, userId, bookId, read.id, zone);
+    if (!mayInferStart || read.startedOn !== null) return { read, changed: linked > 0 };
+    const [inferred] = await this.repo.inferStarts(tx, userId, bookId, [read.id], zone);
+    return inferred ? { read: { ...read, startedOn: inferred.startedOn }, changed: true } : { read, changed: linked > 0 };
   }
 
   private async rebuildProjection(userId: number, bookId: number, changed = true): Promise<void> {
@@ -525,20 +571,32 @@ export class ReadingAttemptService {
     }
   }
 
-  private toDto(row: {
-    id: number;
-    bookId: number;
-    startedOn: string | null;
-    endedOn: string | null;
-    outcome: ReadingAttemptOutcome | null;
-    origin: ReadingAttemptOrigin;
-    externalProvider: string | null;
-    externalId: string | null;
-    totalSessions: number;
-    totalSeconds: number;
-    createdAt: Date;
-    updatedAt: Date;
-  }): ReadingAttempt {
-    return { ...row, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
+  /** `bookId` comes from the route: these attempts are always listed and edited through their book. */
+  private toDto(
+    row: {
+      id: number;
+      startedOn: string | null;
+      endedOn: string | null;
+      outcome: ReadingAttemptOutcome | null;
+      origin: ReadingAttemptOrigin;
+      externalProvider: string | null;
+      externalId: string | null;
+      rating?: number | null;
+      ratingExact?: number | null;
+      totalSessions: number;
+      totalSeconds: number;
+      createdAt: Date;
+      updatedAt: Date;
+    } & Partial<CawpileColumnValues>,
+    bookId: number,
+  ): ReadingAttempt {
+    return {
+      ...withoutCawpileColumns(row),
+      bookId,
+      rating: row.rating ?? null,
+      cawpile: cawpileFromColumns(row),
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
   }
 }

@@ -18,7 +18,7 @@ local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local UIManager = require("ui/uimanager")
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BoardMetrics = require("bookorbit_board_metrics")
 local BoardUI = require("bookorbit_board_ui")
@@ -37,7 +37,7 @@ local function bottomGap()
 end
 
 local function maxWidth()
-    local W = BoardMetrics.get().W
+    local W = BoardMetrics.layoutW()
     local mx = px(W >= 900 and 28 or W >= 700 and 24 or W >= 560 and 20 or 16)
     return Screen:getWidth() - 2 * mx
 end

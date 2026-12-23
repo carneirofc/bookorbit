@@ -14,12 +14,13 @@ local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local md5 = require("ffi/sha2").md5
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BookOrbitApi = require("bookorbit_api")
 local BookOrbitHighlightDiagnostics = require("bookorbit_highlight_diagnostics")
 local BookOrbitSweep = require("bookorbit_sweep")
 local BoardStore = require("bookorbit_board_store")
+local WifiSession = require("bookorbit_wifi_session")
 
 local MainMenu = {}
 
@@ -49,10 +50,22 @@ local function versionText(version)
     return "v" .. version:gsub("^v", "")
 end
 
+-- Which translation catalog loaded, for bug reports about wording.
+local function languageText()
+    local info = type(_) == "table" and _.info and _.info() or {}
+    if info.catalog then
+        return T(_.ngettext("%1, %2 string", "%1, %2 strings", info.strings), info.catalog, info.strings)
+    end
+    local lang = info.language
+    if type(lang) ~= "string" or lang == "" or lang == "C" or lang:match("^en") then return _("English") end
+    -- TRANSLATORS: %1 is KOReader's language code, such as de or pt_BR.
+    return T(_("%1, no plugin translation"), lang)
+end
+
 local function recordText(entry)
     if type(entry) ~= "table" then return _("none") end
     local when = formatTime(entry.at)
-    local message = entry.message or entry.event or _("unknown")
+    local message = require("bookorbit_activity").detailText(entry.detail) or entry.message or entry.event or _("unknown")
     return T(_("%1 at %2"), tostring(message), when)
 end
 
@@ -106,6 +119,7 @@ function MainMenu:diagnosticsSections()
             { _("Device ID"), deviceIdPrefix(self.device_id) },
             { _("Plugin"), versionText(self.PLUGIN_VERSION) },
             { _("Latest plugin"), versionText(self.settings.update_latest_version) },
+            { _("Language"), languageText() },
         } },
         { title = _("Account"), rows = {
             { _("Server"), self.settings.server_url or _("not set") },
@@ -153,6 +167,7 @@ function MainMenu:diagnosticsSections()
             annotation_sync = self.settings.annotation_sync,
             has_open_book = has_open_book,
             matched = self.isOpenBookMatched and self:isOpenBookMatched(digest) or false,
+            position_incompatible = self.isOpenBookPositionIncompatible and self:isOpenBookPositionIncompatible(digest) or false,
             scheduler_status = scheduler,
             last_highlight_sync = self.settings.last_highlight_sync,
         } },
@@ -221,7 +236,7 @@ function MainMenu:testConnection(on_done)
         local body, err = self:newClient():auth()
         if checking then checking:close() end
         if body then
-            self:recordSyncSuccess("connection_test", _("Connection test succeeded"))
+            self:recordSyncSuccess("connection_test", require("bookorbit_activity").detail("connection_ok"))
         else
             self:recordSyncError("connection_test", err)
         end
@@ -255,6 +270,10 @@ function MainMenu:menuBarIconEnabled()
     return self.settings.menu_bar_icon ~= false
 end
 
+function MainMenu:menuBarIconActive()
+    return require("bookorbit_menu_pin").tab
+end
+
 function MainMenu:menuBarIconPath()
     if not self.path then return nil end
     local path = self.path .. "/assets/bookorbit.tab.svg"
@@ -277,9 +296,9 @@ end
 function MainMenu:setMenuBarIconEnabled(enabled)
     self.settings.menu_bar_icon = enabled == true
     G_reader_settings:flush()
-    require("bookorbit_menu_pin").refresh(enabled == true)
-    -- The menu rebuilds from the rewritten order the next time it opens.
-    if self.ui and self.ui.menu then self.ui.menu.tab_item_table = nil end
+    if self:menuBarIconActive() ~= self:menuBarIconEnabled() then
+        UIManager:askForRestart()
+    end
 end
 
 local function closeKOReaderMenu(ui)
@@ -352,7 +371,7 @@ function MainMenu:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = items,
     }
-    if self:menuBarIconEnabled() then
+    if self:menuBarIconActive() then
         -- A tab that acts as a button, like the reader's file browser tab.
         -- BookOrbitMenuPin lists it in KOReader's menu bar order.
         menu_items.bookorbit_tab = {
@@ -427,7 +446,7 @@ function MainMenu:onMenuSheetAction(page, catalog, action)
         local start = function()
             self:startSheetSync(page, catalog)
         end
-        if kind == "connect" then NetworkMgr:runWhenConnected(start) else start() end
+        if kind == "connect" then WifiSession.runWhenConnected(start, { manual = true }) else start() end
     elseif kind == "sync-stop" then
         self:confirmStopSync()
     elseif kind == "customize" then
@@ -437,6 +456,14 @@ function MainMenu:onMenuSheetAction(page, catalog, action)
         after(function() if catalog and catalog.goDashboard then catalog:goDashboard() end end)
     elseif kind == "exit" then
         after(function() if catalog then catalog:onCloseAllMenus() end end)
+    elseif kind == "files" then
+        self.skip_return_home_once = true
+        after(function()
+            if catalog then catalog:onCloseAllMenus() end
+            UIManager:nextTick(function()
+                UIManager:sendEvent(require("ui/event"):new("Home"))
+            end)
+        end)
     elseif kind == "search" then
         after(function() if catalog then catalog:onSearchButtonTap() end end)
     elseif kind == "link" then
@@ -559,6 +586,15 @@ function MainMenu:applyBoardTiles(catalog, tiles)
         catalog:boardSetTiles(tiles)
     else
         self.settings[BoardStore.SETTING_KEY] = BoardStore.withTiles(self.settings, tiles)
+        G_reader_settings:flush()
+    end
+end
+
+function MainMenu:applyBoardColour(catalog, colour)
+    if catalog and catalog.boardSetColour then
+        catalog:boardSetColour(colour)
+    else
+        self.settings[BoardStore.SETTING_KEY] = BoardStore.withColour(self.settings, colour)
         G_reader_settings:flush()
     end
 end

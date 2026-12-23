@@ -3,6 +3,9 @@ import type { HighlightOfTheDayWidgetData, ReadingGoalWidgetData, ReadingStreakW
 import type { SeriesIndex } from "./series-index";
 import type { AchievementRarity } from "./achievement";
 
+/** Longest name a user can give a KOReader device. */
+export const KOREADER_DEVICE_NAME_MAX_LENGTH = 100;
+
 export interface KoreaderCredentials {
   readAloudDelivery?: ReadAloudDeliveryPreference;
   username: string;
@@ -15,6 +18,8 @@ export interface KoreaderCredentials {
 export interface KoreaderDeviceInfo {
   readAloudDelivery?: ReadAloudDeliveryPreference;
   device: string;
+  /** The name the user gave this device in BookOrbit, or null to show its model. */
+  deviceName?: string | null;
   deviceId: string;
   lastSyncAt: string;
   lastBookTitle: string | null;
@@ -27,6 +32,8 @@ export interface KoreaderDeviceInfo {
 
 export interface KoreaderBookProgress {
   device: string;
+  /** The name the user gave this device in BookOrbit, or null to show its model. */
+  deviceName?: string | null;
   deviceId: string;
   percentage: number;
   chapterIndex: number | null;
@@ -38,6 +45,8 @@ export interface KoreaderDeviceSweepInfo {
   readAloudDelivery?: ReadAloudDeliveryPreference;
   deviceId: string;
   deviceModel: string;
+  /** The name the user gave this device in BookOrbit, or null to show its model. */
+  deviceName?: string | null;
   pluginVersion: string | null;
   latestPluginVersion: string | null;
   updateAvailable: boolean | null;
@@ -97,6 +106,8 @@ export interface KoreaderBookSyncInfo {
 
 export interface KoreaderResetHeldDevice {
   device: string;
+  /** The name the user gave this device in BookOrbit, or null to show its model. */
+  deviceName?: string | null;
   deviceId: string;
   percentage: number;
   updatedAt: string;
@@ -120,8 +131,33 @@ export interface KoreaderManualHashLink {
   koreaderTitle: string | null;
   koreaderAuthors: string | null;
   koreaderLastOpen: number | null;
+  /**
+   * False when the device copy's bytes differ from the linked library file: reading status, rating, reading time
+   * and progress (as a percentage) sync; highlights, bookmarks and exact positions do not.
+   */
+  positionCompatible: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+/** A library book whose title and authors equal an unmatched KOReader book's, offered for the user to confirm. */
+export interface KoreaderLinkSuggestionCandidate {
+  bookId: number;
+  title: string | null;
+  subtitle: string | null;
+  authors: string[];
+  /** Format of the book's primary file, which is what a link targets. */
+  format: string | null;
+  language: string | null;
+  publishedYear: number | null;
+  libraryName: string | null;
+}
+
+export interface KoreaderUnmatchedBookSuggestion {
+  hash: string;
+  candidates: KoreaderLinkSuggestionCandidate[];
+  /** More library books share the title than were checked, so none of the candidates may be presented as the only match. */
+  moreCandidates: boolean;
 }
 
 export interface LinkKoreaderUnmatchedBookPayload {
@@ -173,7 +209,7 @@ export interface TestKoreaderConnectionResult {
 export type KoreaderCatalogSection =
   "libraries" | "collections" | "smart-scopes" | "authors" | "series" | "search" | "recent" | "all-books" | "continue-reading";
 
-export type KoreaderCatalogSort = "title" | "author" | "recently_added" | "recently_updated" | "recently_read" | "series";
+export type KoreaderCatalogSort = "title" | "author" | "published" | "recently_added" | "recently_updated" | "recently_read" | "series";
 
 export type KoreaderCatalogSortOrder = "asc" | "desc";
 
@@ -371,6 +407,7 @@ export interface KoreaderCatalogPage<T> {
   offset?: number;
   hasNext: boolean;
   hasPrevious: boolean;
+  // Null for a page asked for in a request body (POST books/query): a URL cannot carry its exclusions.
   nextUrl: string | null;
   previousUrl: string | null;
   // Present when the page is scoped to a single series, summarising
@@ -566,8 +603,11 @@ export type KoreaderPluginCapability =
   | "readAloudDeliveryVariants"
   | "readAloudDeliverySettings"
   | "catalogListsV2"
+  | "catalogPublishedSort"
   | "sidecarState"
-  | "annotationPendingBooks";
+  | "annotationPendingBooks"
+  | "annotationExchangeLongText"
+  | "catalogBooksQuery";
 
 export interface KoreaderPluginVersionInfo {
   pluginVersion: string;

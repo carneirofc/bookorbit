@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { Permission } from '@bookorbit/types'
+import { Permission, type UserLibraryGrant } from '@bookorbit/types'
 import UserFormDrawer from '../UserFormDrawer.vue'
+import { grantingPermissions } from '../lib/permission-presets'
 
 const { apiMock } = vi.hoisted(() => ({
   apiMock: vi.fn<(input: string, init?: RequestInit) => Promise<unknown>>(),
@@ -21,7 +22,6 @@ vi.mock('@/components/ui/sheet', () => ({
 const LIBRARIES = [
   { id: 1, name: 'Novels', bookCount: 120 },
   { id: 2, name: 'Comics', bookCount: 30 },
-  { id: 3, name: 'Podcasts', bookCount: 0 },
 ]
 
 const USER = {
@@ -40,9 +40,12 @@ function jsonResponse(body: unknown) {
   return { ok: true, json: async () => body }
 }
 
-function stubApi(overrides: { libraryIds?: number[]; filters?: unknown } = {}) {
+function stubApi(overrides: { grants?: UserLibraryGrant[]; filters?: unknown } = {}) {
   apiMock.mockImplementation(async (input: string) => {
-    if (input.endsWith('/libraries')) return jsonResponse(overrides.libraryIds ?? [1])
+    if (input === '/api/v1/api-keys/settings') return jsonResponse({ enabled: true, maxLifetimeDays: null })
+    if (input.endsWith('/kindle-recipients')) return jsonResponse([])
+    if (input.endsWith('/api-keys')) return jsonResponse([])
+    if (input.endsWith('/library-access')) return jsonResponse(overrides.grants ?? [{ libraryId: 1, accessLevel: 'viewer' }])
     if (input.endsWith('/content-filters')) {
       return jsonResponse(overrides.filters ?? { includeTags: [], excludeTags: [], includeGenres: [], excludeGenres: [] })
     }
@@ -97,7 +100,7 @@ describe('UserFormDrawer sections', () => {
     const nav = wrapper.find('nav').text()
 
     expect(nav).toContain('Profile')
-    expect(nav).toContain('1 of 3')
+    expect(nav).toContain('1 of 2')
     expect(nav).toContain('2 granted')
     expect(nav).toContain('None')
   })
@@ -131,7 +134,7 @@ describe('UserFormDrawer sections', () => {
   })
 
   it('warns when no library is selected at all', async () => {
-    stubApi({ libraryIds: [] })
+    stubApi({ grants: [] })
     const wrapper = await mountDrawer()
     await openSection(wrapper, 'Libraries')
 
@@ -146,7 +149,7 @@ describe('UserFormDrawer permissions', () => {
 
     const deleteBooks = wrapper.findAll('label').find((label) => label.text().includes('Delete books'))
     expect(deleteBooks?.text()).toContain('Manage')
-    expect(wrapper.text()).toContain('What this account is allowed to do. 2 of 26 granted.')
+    expect(wrapper.text()).toContain(`What this account is allowed to do. 2 of ${grantingPermissions().length} granted.`)
   })
 
   it('reports the preset the selection matches', async () => {
@@ -202,6 +205,64 @@ describe('UserFormDrawer permissions', () => {
     expect(wrapper.text()).not.toContain('Upload books')
   })
 
+  describe('Edit metadata note', () => {
+    const editor = { ...USER, permissions: [Permission.LibraryEditMetadata] }
+
+    function noteFor(wrapper: Drawer) {
+      const id = checkboxFor(wrapper, 'Edit metadata')?.attributes('aria-describedby')
+      return id ? wrapper.find(`[id="${id}"]`) : undefined
+    }
+
+    it('warns that the permission does nothing while every selected library is Viewer only', async () => {
+      stubApi({
+        grants: [
+          { libraryId: 1, accessLevel: 'viewer' },
+          { libraryId: 2, accessLevel: 'viewer' },
+        ],
+      })
+      const wrapper = await mountDrawer({ user: editor })
+      await openSection(wrapper, 'Permissions')
+
+      expect(noteFor(wrapper)?.text()).toContain('No effect yet')
+    })
+
+    it('names the libraries where the account is still a Viewer', async () => {
+      stubApi({
+        grants: [
+          { libraryId: 1, accessLevel: 'editor' },
+          { libraryId: 2, accessLevel: 'viewer' },
+        ],
+      })
+      const wrapper = await mountDrawer({ user: editor })
+      await openSection(wrapper, 'Permissions')
+
+      expect(noteFor(wrapper)?.text()).toContain('Not in Comics, where this account is a Viewer.')
+    })
+
+    it('treats a library ticked in this form as Viewer, since that is how it saves', async () => {
+      stubApi({ grants: [{ libraryId: 1, accessLevel: 'owner' }] })
+      const wrapper = await mountDrawer({ user: editor })
+      await openSection(wrapper, 'Permissions')
+      expect(noteFor(wrapper)).toBeUndefined()
+
+      await openSection(wrapper, 'Libraries')
+      await checkboxFor(wrapper, 'Comics')?.trigger('change')
+      await openSection(wrapper, 'Permissions')
+
+      expect(noteFor(wrapper)?.text()).toContain('Not in Comics')
+    })
+
+    it('stays quiet without the permission or for a superuser', async () => {
+      const wrapper = await mountDrawer()
+      await openSection(wrapper, 'Permissions')
+      expect(wrapper.text()).not.toContain('No effect yet')
+
+      const superuser = await mountDrawer({ user: { ...editor, isSuperuser: true } })
+      await openSection(superuser, 'Permissions')
+      expect(superuser.text()).not.toContain('No effect yet')
+    })
+  })
+
   it('says so when a filter matches nothing', async () => {
     const wrapper = await mountDrawer()
     await openSection(wrapper, 'Permissions')
@@ -226,17 +287,22 @@ describe('UserFormDrawer saving', () => {
     expect(wrapper.text()).toContain('2 unsaved changes')
   })
 
-  it('writes the profile, permissions, libraries and filters of an existing user', async () => {
-    const wrapper = await mountDrawer()
-    const save = wrapper.findAll('button').find((button) => button.text() === 'Save')
-    await save?.trigger('click')
+  it('adds a Kindle address without rewriting unrelated grants or filters', async () => {
+    const wrapper = await mountDrawer({ canManageRecipients: true })
+    await openSection(wrapper, 'Add Kindle recipient')
+    await wrapper.get('#user-kindle-email').setValue('reader@kindle.com')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Save')
+      ?.trigger('click')
     await flushPromises()
-
-    const calls = apiMock.mock.calls.map(([input, init]) => `${(init as RequestInit)?.method ?? 'GET'} ${input}`)
-    expect(calls).toContain('PATCH /api/v1/users/7')
-    expect(calls).toContain('PUT /api/v1/users/7/permissions')
-    expect(calls).toContain('PUT /api/v1/users/7/libraries')
-    expect(calls).toContain('PUT /api/v1/users/7/content-filters')
+    const writes = apiMock.mock.calls.filter(([, init]) => init?.method)
+    expect(writes).toEqual([
+      [
+        '/api/v1/users/7',
+        { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kindleEmail: 'reader@kindle.com' }) },
+      ],
+    ])
     expect(wrapper.emitted('saved')).toHaveLength(1)
   })
 
@@ -245,12 +311,14 @@ describe('UserFormDrawer saving', () => {
       if (input.endsWith('/permissions') && init?.method === 'PUT') {
         return { ok: false, json: async () => ({ message: 'Permission denied' }) }
       }
-      if (input.endsWith('/libraries')) return jsonResponse([1])
+      if (input.endsWith('/library-access')) return jsonResponse([{ libraryId: 1, accessLevel: 'viewer' }])
       if (input.endsWith('/content-filters')) return jsonResponse({})
       return jsonResponse({})
     })
 
     const wrapper = await mountDrawer()
+    await openSection(wrapper, 'Permissions')
+    await checkboxFor(wrapper, 'Download books')?.setValue(false)
     const save = wrapper.findAll('button').find((button) => button.text() === 'Save')
     await save?.trigger('click')
     await flushPromises()
@@ -273,9 +341,29 @@ describe('UserFormDrawer saving', () => {
     expect(apiMock).not.toHaveBeenCalled()
   })
 
+  it('starts with the saved permissions and allows an explicit empty override on creation', async () => {
+    const wrapper = await mountDrawer({ user: null, startingPermissions: [Permission.EmailSend], canManageRecipients: true })
+    await wrapper.get('#user-form-name').setValue('Reader')
+    await wrapper.get('#user-form-username').setValue('reader')
+    await wrapper.get('#user-form-email').setValue('reader@example.org')
+    await openSection(wrapper, 'Add Kindle recipient')
+    await wrapper.get('#user-kindle-email').setValue('reader@kindle.com')
+    await openSection(wrapper, 'Permissions')
+    const email = checkboxFor(wrapper, 'Send by email')!
+    expect(email.element.checked).toBe(true)
+    await email.setValue(false)
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Save')
+      ?.trigger('click')
+    await flushPromises()
+    const create = apiMock.mock.calls.find(([path, init]) => path === '/api/v1/users' && init?.method === 'POST')
+    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ permissionNames: [], kindleEmail: 'reader@kindle.com' })
+  })
+
   it('creates a password account and hands back its reset link', async () => {
     apiMock.mockImplementation(async (input: string) => {
-      if (input === '/api/v1/users') return jsonResponse({ resetUrl: 'https://example.test/reset/abc' })
+      if (input === '/api/v1/users') return jsonResponse({ resetUrl: 'https://example.test/reset/abc', resetLinkExpiresAt: '2026-07-01T12:00:00Z' })
       return jsonResponse({})
     })
 
@@ -288,7 +376,7 @@ describe('UserFormDrawer saving', () => {
     await save?.trigger('click')
     await flushPromises()
 
-    expect(wrapper.emitted('saved')?.[0]).toEqual(['https://example.test/reset/abc'])
+    expect(wrapper.emitted('saved')?.[0]).toEqual([{ resetUrl: 'https://example.test/reset/abc', resetLinkExpiresAt: '2026-07-01T12:00:00Z' }])
   })
 
   it('asks the page to delete rather than confirming inside the editor', async () => {
@@ -297,5 +385,38 @@ describe('UserFormDrawer saving', () => {
     await remove?.trigger('click')
 
     expect(wrapper.emitted('delete')).toHaveLength(1)
+  })
+})
+
+describe('UserFormDrawer API keys', () => {
+  it('offers the section only to someone allowed to manage keys, and never on a shared account', async () => {
+    expect((await mountDrawer()).find('nav').text()).not.toContain('API keys')
+    expect((await mountDrawer({ canManageApiKeys: true })).find('nav').text()).toContain('API keys')
+    expect((await mountDrawer({ canManageApiKeys: true, user: { ...USER, provisioningMethod: 'shared' } })).find('nav').text()).not.toContain(
+      'API keys',
+    )
+  })
+
+  it("keeps an administrator's keys away from a manager who is not one", async () => {
+    const admin = { ...USER, isSuperuser: true }
+    expect((await mountDrawer({ canManageApiKeys: true, user: admin })).find('nav').text()).not.toContain('API keys')
+    expect((await mountDrawer({ canManageApiKeys: true, canManageSuperuser: true, user: admin })).find('nav').text()).toContain('API keys')
+  })
+
+  it("lists the person's keys and says why none can be issued without the permission", async () => {
+    const wrapper = await mountDrawer({ canManageApiKeys: true })
+    await openSection(wrapper, 'API keys')
+
+    expect(apiMock).toHaveBeenCalledWith('/api/v1/users/7/api-keys', undefined)
+    expect(wrapper.find('[data-testid="api-keys-owner-not-permitted"]').exists()).toBe(true)
+    expect(wrapper.findAll('button').some((button) => button.text().includes('Issue key'))).toBe(false)
+  })
+
+  it('lets a key be issued once the person holds the permission', async () => {
+    const wrapper = await mountDrawer({ canManageApiKeys: true, user: { ...USER, permissions: [...USER.permissions, Permission.ApiKeys] } })
+    await openSection(wrapper, 'API keys')
+
+    expect(wrapper.find('[data-testid="api-keys-owner-not-permitted"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some((button) => button.text().includes('Issue key'))).toBe(true)
   })
 })

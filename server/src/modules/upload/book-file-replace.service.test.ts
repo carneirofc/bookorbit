@@ -64,7 +64,7 @@ describe('BookFileReplaceService', () => {
     transaction: vi.fn(),
   };
 
-  const libraryService = { verifyUserAccess: vi.fn() };
+  const libraryService = { verifyAccess: vi.fn() };
   const validator = { sanitizeFilename: vi.fn(), validateFormat: vi.fn(), validateContent: vi.fn() };
   const storage = { streamToTemp: vi.fn(), moveToPath: vi.fn(), cleanup: vi.fn() };
   const processor = {
@@ -100,7 +100,7 @@ describe('BookFileReplaceService', () => {
 
     db.select.mockReturnValue(targetSelectChain([targetRow()]));
     db.transaction.mockImplementation(async (callback: (trx: typeof tx) => Promise<unknown>) => callback(tx));
-    libraryService.verifyUserAccess.mockResolvedValue(undefined);
+    libraryService.verifyAccess.mockResolvedValue(undefined);
     validator.sanitizeFilename.mockImplementation((name: string) => name);
     validator.validateFormat.mockReturnValue('epub');
     validator.validateContent.mockResolvedValue(undefined);
@@ -221,7 +221,7 @@ describe('BookFileReplaceService', () => {
     });
 
     it('propagates ForbiddenException when the user cannot access the library', async () => {
-      libraryService.verifyUserAccess.mockRejectedValue(new ForbiddenException('No access'));
+      libraryService.verifyAccess.mockRejectedValue(new ForbiddenException('No access'));
 
       await expect(service.replaceFile(7, 12, 'fic.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
       expect(storage.streamToTemp).not.toHaveBeenCalled();

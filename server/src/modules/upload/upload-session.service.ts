@@ -1,3 +1,4 @@
+import { libraryFilePolicy } from '../../common/services/library-file-policy';
 import { ConflictException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { Interval } from '@nestjs/schedule';
@@ -25,9 +26,11 @@ import {
 import { AppSettingsService } from '../app-settings/app-settings.service';
 import { LibraryService } from '../library/library.service';
 import { BookDockIngestService } from '../book-dock/book-dock-ingest.service';
+import { LibraryDockService } from '../book-dock/library-dock.service';
 import type { CreateUploadSessionDto } from './dto/create-upload-session.dto';
 import { UploadProcessorService } from './upload-processor.service';
 import { UploadService } from './upload.service';
+import { RequestUploadReceiver } from './request-upload-receiver';
 import { UploadSessionRepository } from './upload-session.repository';
 import { UploadStorageService } from './upload-storage.service';
 import { CONTENT_SIGNATURE_BYTES, UploadValidatorService } from './upload-validator.service';
@@ -111,7 +114,8 @@ export class UploadSessionService implements OnApplicationBootstrap {
 
     const filename = this.validator.sanitizeFilename(dto.filename);
     const target = this.parseTarget(dto);
-    await this.validateTarget(target, filename, user);
+    if (target.kind === 'book_request') await this.requestReceiver().admit(target.requestFileId, filename, dto.sizeBytes, user);
+    else await this.validateTarget(target, filename, user);
 
     const id = randomUUID();
     const stagingPath = join(this.stagingDirectory, `${id}.upload`);
@@ -123,9 +127,10 @@ export class UploadSessionService implements OnApplicationBootstrap {
         userId: user.id,
         idempotencyKey: dto.idempotencyKey,
         targetKind: target.kind,
-        targetLibraryId: target.kind === 'library' ? target.libraryId : null,
+        targetLibraryId: targetLibraryId(target),
         targetFolderId: target.kind === 'library' ? (target.folderId ?? null) : null,
         targetBookId: target.kind === 'existing_book' ? target.bookId : null,
+        targetRequestFileId: target.kind === 'book_request' ? target.requestFileId : null,
         filename,
         contentType: dto.contentType ?? null,
         sizeBytes: dto.sizeBytes,
@@ -188,6 +193,7 @@ export class UploadSessionService implements OnApplicationBootstrap {
 
         const receivedBytes = row.receivedBytes + stagedChunk.sizeBytes;
         row = (await this.repo.update(row.id, { receivedBytes, expiresAt: new Date(Date.now() + UPLOAD_SESSION_TTL_MS) }))!;
+        if (row.targetKind === 'book_request' && row.targetRequestFileId !== null) await this.reportRequestProgress(row);
         return this.toResponse(row);
       });
     } finally {
@@ -204,6 +210,11 @@ export class UploadSessionService implements OnApplicationBootstrap {
         throw uploadError.invalidSessionState(`Upload is incomplete: ${row.receivedBytes} of ${row.sizeBytes} bytes received`);
       }
 
+      if (row.targetKind === 'book_request') {
+        await this.assertChecksum(row);
+        return this.completeRequestFile(row, user);
+      }
+
       row = (await this.repo.update(row.id, { status: 'processing', errorCode: null, errorMessage: null }))!;
       // Hashing, validating and importing a multi-gigabyte file outlasts the ~100 s a reverse proxy
       // such as a Cloudflare Tunnel waits for a response, so the request only starts the work and
@@ -213,16 +224,19 @@ export class UploadSessionService implements OnApplicationBootstrap {
     });
   }
 
+  private async assertChecksum(row: UploadSessionRow): Promise<void> {
+    if (!row.expectedSha256) return;
+    const actual = await sha256File(row.stagingPath);
+    if (actual !== row.expectedSha256) throw uploadError.checksumMismatch('File checksum does not match');
+  }
+
   private async processCompletedUpload(row: UploadSessionRow, user: RequestUser): Promise<void> {
     const startedAt = Date.now();
     this.logger.log(
       `[upload.complete_session] [start] sessionId=${row.id} userId=${user.id} target=${row.targetKind} sizeBytes=${row.sizeBytes} - upload import started`,
     );
     try {
-      if (row.expectedSha256) {
-        const actual = await sha256File(row.stagingPath);
-        if (actual !== row.expectedSha256) throw uploadError.checksumMismatch('File checksum does not match');
-      }
+      await this.assertChecksum(row);
       const format = this.validator.validateFormat(row.filename, await this.allowedFormats(row));
       await this.refuseUnreadable(row, () => this.validator.validateContent(row.stagingPath, format));
 
@@ -245,7 +259,9 @@ export class UploadSessionService implements OnApplicationBootstrap {
         await this.storageService.cleanup(row.stagingPath);
       } else {
         const ingest = this.moduleRef.get(BookDockIngestService, { strict: false });
-        const fileId = await ingest.ingestUpload(row.filename, createReadStream(row.stagingPath), user.id);
+        // Checked again: the dock may have been turned off while the bytes were arriving.
+        const dock = row.targetLibraryId ? await this.libraryDocks().resolveUploadDock(user, row.targetLibraryId, row.filename) : undefined;
+        const fileId = await ingest.ingestUpload(row.filename, createReadStream(row.stagingPath), user.id, dock);
         await this.repo.update(row.id, { status: 'completed', resultBookDockFileId: fileId, completedAt: new Date() });
         await this.storageService.cleanup(row.stagingPath);
       }
@@ -269,6 +285,22 @@ export class UploadSessionService implements OnApplicationBootstrap {
       await this.storageService.cleanup(row.stagingPath);
       return this.toResponse(row);
     });
+  }
+
+  /**
+   * Ends the sessions still delivering these request files, because the attempt they belong to is
+   * over. Each waits for its own lock, so a chunk in flight lands or fails before its file goes.
+   */
+  async cancelForRequestFiles(requestFileIds: number[]): Promise<void> {
+    if (requestFileIds.length === 0) return;
+    for (const row of await this.repo.findReceivingForRequestFiles(requestFileIds)) {
+      await this.withLock(row.id, async () => {
+        const current = await this.repo.findById(row.id);
+        if (!current || current.status !== 'receiving') return;
+        await this.repo.update(current.id, { status: 'cancelled', completedAt: new Date() });
+        await this.storageService.cleanup(current.stagingPath);
+      });
+    }
   }
 
   @Interval(60 * 60 * 1_000)
@@ -306,18 +338,53 @@ export class UploadSessionService implements OnApplicationBootstrap {
     }
   }
 
+  /**
+   * A request file is checked against what the attempt declared rather than against a library's
+   * formats: the import decides what the files become, and artwork and archives travel with them.
+   * The contents are still checked wherever the extension names a format with a signature.
+   */
+  private async completeRequestFile(row: UploadSessionRow, user: RequestUser): Promise<UploadSessionResponse> {
+    const format = this.validator.signatureFormatOf(row.filename);
+    if (format) await this.refuseUnreadable(row, () => this.validator.validateContent(row.stagingPath, format));
+    row = (await this.repo.update(row.id, { status: 'processing', errorCode: null, errorMessage: null }))!;
+    try {
+      if (row.targetRequestFileId === null) throw uploadError.invalidTarget('This upload is no longer expected');
+      await this.requestReceiver().receive(row.targetRequestFileId, row.stagingPath, user);
+      row = (await this.repo.update(row.id, { status: 'completed', completedAt: new Date() }))!;
+      await this.storageService.cleanup(row.stagingPath);
+      return this.toResponse(row);
+    } catch (error) {
+      await this.failImport(row.id, error);
+      await this.storageService.cleanup(row.stagingPath);
+      throw error;
+    }
+  }
+
+  private async reportRequestProgress(row: UploadSessionRow): Promise<void> {
+    try {
+      await this.requestReceiver().progress(row.targetRequestFileId!, row.receivedBytes);
+    } catch (error) {
+      const message = sanitizeLogValue(error instanceof Error ? error.message : String(error));
+      this.logger.warn(
+        `[upload_session.request_progress] [fail] sessionId=${row.id} requestFileId=${row.targetRequestFileId} errorClass=${error instanceof Error ? error.name : typeof error} error="${message}" - request upload progress was not recorded`,
+      );
+    }
+  }
+
   private async validateTarget(target: UploadTarget, filename: string, user: RequestUser): Promise<void> {
+    if (target.kind === 'book_request') return;
     if (target.kind === 'book_dock') {
-      if (!this.hasPermission(user, Permission.BookDockAccess)) throw new ForbiddenException('Book Dock access is required');
-      this.validator.validateFormat(filename, []);
+      if (!this.hasPermission(user, Permission.BookDockAccess)) throw new ForbiddenException('Library Dock access is required');
+      if (target.libraryId) await this.libraryDocks().resolveUploadDock(user, target.libraryId, filename);
+      else this.validator.validateFormat(filename, []);
       return;
     }
     if (!this.hasPermission(user, Permission.LibraryUpload)) throw new ForbiddenException('Library upload permission is required');
     if (target.kind === 'library') {
       const library = await this.repo.findLibrary(target.libraryId);
       if (!library) throw uploadError.invalidTarget('Library not found');
-      await this.libraryService.verifyUserAccess(user.id, library.id, user.isSuperuser);
-      if (library.type !== 'books') throw uploadError.invalidTarget('Files can only be uploaded to a book library');
+      await this.libraryService.verifyAccess(user, library.id);
+      libraryFilePolicy.assertWritable(library.id, library.readOnly);
       if (target.folderId) {
         if (!(await this.repo.folderBelongsToLibrary(target.folderId, target.libraryId))) {
           throw uploadError.invalidTarget('Folder does not belong to this library');
@@ -328,8 +395,8 @@ export class UploadSessionService implements OnApplicationBootstrap {
     }
     const book = await this.repo.findBookTarget(target.bookId);
     if (!book) throw uploadError.invalidTarget('Book not found');
-    await this.libraryService.verifyUserAccess(user.id, book.libraryId, user.isSuperuser);
-    if (book.libraryType !== 'books') throw uploadError.invalidTarget('Files can only be uploaded to a book library');
+    await this.libraryService.verifyAccess(user, book.libraryId);
+    libraryFilePolicy.assertWritable(book.libraryId, book.readOnly);
     if (book.organizationMode === 'book_per_file') throw uploadError.invalidTarget('This library does not allow multiple files per book');
     await this.assertBookFolderIsADirectory(book.folderPath);
     this.validator.validateFormat(filename, book.allowedFormats);
@@ -366,12 +433,13 @@ export class UploadSessionService implements OnApplicationBootstrap {
       return { kind: 'library', libraryId: dto.target.libraryId, folderId: dto.target.folderId };
     }
     if (dto.target.kind === 'existing_book' && dto.target.bookId) return { kind: 'existing_book', bookId: dto.target.bookId };
-    if (dto.target.kind === 'book_dock') return { kind: 'book_dock' };
+    if (dto.target.kind === 'book_dock') return dto.target.libraryId ? { kind: 'book_dock', libraryId: dto.target.libraryId } : { kind: 'book_dock' };
+    if (dto.target.kind === 'book_request' && dto.target.requestFileId) return { kind: 'book_request', requestFileId: dto.target.requestFileId };
     throw uploadError.invalidTarget('Upload target fields are invalid');
   }
 
   private async allowedFormats(row: UploadSessionRow): Promise<string[]> {
-    if (row.targetKind === 'book_dock') return [];
+    if (row.targetKind === 'book_dock' && !row.targetLibraryId) return [];
     const libraryId = row.targetLibraryId ?? (await this.repo.findBookLibraryId(row.targetBookId!));
     if (!libraryId) throw uploadError.invalidTarget('Target library no longer exists');
     const allowedFormats = await this.repo.findLibraryAllowedFormats(libraryId);
@@ -385,9 +453,10 @@ export class UploadSessionService implements OnApplicationBootstrap {
       row.filename === this.validator.sanitizeFilename(dto.filename) &&
       row.sizeBytes === dto.sizeBytes &&
       row.targetKind === target.kind &&
-      row.targetLibraryId === (target.kind === 'library' ? target.libraryId : null) &&
+      row.targetLibraryId === targetLibraryId(target) &&
       row.targetFolderId === (target.kind === 'library' ? (target.folderId ?? null) : null) &&
-      row.targetBookId === (target.kind === 'existing_book' ? target.bookId : null);
+      row.targetBookId === (target.kind === 'existing_book' ? target.bookId : null) &&
+      row.targetRequestFileId === (target.kind === 'book_request' ? target.requestFileId : null);
     if (!matches) throw uploadError.invalidSessionState('Idempotency key is already used by a different upload');
   }
 
@@ -415,6 +484,16 @@ export class UploadSessionService implements OnApplicationBootstrap {
     return row;
   }
 
+  /** Resolved lazily, like the ingest service: the Book Dock module imports this one. */
+  private libraryDocks(): LibraryDockService {
+    return this.moduleRef.get(LibraryDockService, { strict: false });
+  }
+
+  /** Provided by the book request module, which imports this one. */
+  private requestReceiver(): RequestUploadReceiver {
+    return this.moduleRef.get(RequestUploadReceiver, { strict: false });
+  }
+
   private hasPermission(user: RequestUser, permission: Permission): boolean {
     return user.isSuperuser || user.permissions.includes(permission);
   }
@@ -425,7 +504,9 @@ export class UploadSessionService implements OnApplicationBootstrap {
    */
   private async refuseUnreadableStart(row: UploadSessionRow, chunk: { tempPath: string; sizeBytes: number }): Promise<void> {
     if (chunk.sizeBytes < CONTENT_SIGNATURE_BYTES && chunk.sizeBytes < row.sizeBytes) return;
-    const format = this.validator.validateFormat(row.filename, []);
+    const format =
+      row.targetKind === 'book_request' ? this.validator.signatureFormatOf(row.filename) : this.validator.validateFormat(row.filename, []);
+    if (!format) return;
     await this.refuseUnreadable(row, () => this.validator.validateContent(chunk.tempPath, format));
   }
 
@@ -471,12 +552,7 @@ export class UploadSessionService implements OnApplicationBootstrap {
       receivedBytes: row.receivedBytes,
       chunkSizeBytes: UPLOAD_CHUNK_SIZE_BYTES,
       status: row.status as UploadSessionResponse['status'],
-      target:
-        row.targetKind === 'library'
-          ? { kind: 'library', libraryId: row.targetLibraryId!, ...(row.targetFolderId ? { folderId: row.targetFolderId } : {}) }
-          : row.targetKind === 'existing_book'
-            ? { kind: 'existing_book', bookId: row.targetBookId! }
-            : { kind: 'book_dock' },
+      target: responseTarget(row),
       errorCode: (row.errorCode as UploadSessionResponse['errorCode']) ?? null,
       errorMessage: row.errorMessage,
       bookId: row.resultBookId,
@@ -504,6 +580,27 @@ export class UploadSessionService implements OnApplicationBootstrap {
       if (this.locks.get(id) === queued) this.locks.delete(id);
     }
   }
+}
+
+function responseTarget(row: UploadSessionRow): UploadTarget {
+  switch (row.targetKind) {
+    case 'library':
+      return { kind: 'library', libraryId: row.targetLibraryId!, ...(row.targetFolderId ? { folderId: row.targetFolderId } : {}) };
+    case 'existing_book':
+      return { kind: 'existing_book', bookId: row.targetBookId! };
+    case 'book_request':
+      // The manifest entry outlives nothing it belongs to, so a session can outlive the entry.
+      return { kind: 'book_request', requestFileId: row.targetRequestFileId ?? 0 };
+    default:
+      return { kind: 'book_dock', ...(row.targetLibraryId ? { libraryId: row.targetLibraryId } : {}) };
+  }
+}
+
+/** The library a session is for: a library upload's, or a library dock's. */
+function targetLibraryId(target: UploadTarget): number | null {
+  if (target.kind === 'library') return target.libraryId;
+  if (target.kind === 'book_dock') return target.libraryId ?? null;
+  return null;
 }
 
 /** A session a repeated create may hand back: still able to take bytes, importing, or added. */

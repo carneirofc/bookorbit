@@ -23,7 +23,8 @@ function reqUser(overrides: Partial<{ id: number; isSuperuser: boolean; permissi
 
 describe('UserService', () => {
   const userRepo = {
-    findByUsername: vi.fn(),
+    findByUsernameExact: vi.fn(),
+    findByUsernameIgnoreCase: vi.fn(),
     findByEmail: vi.fn(),
     findByOidcSubject: vi.fn(),
     linkOidcIdentity: vi.fn(),
@@ -33,6 +34,7 @@ describe('UserService', () => {
     incrementTokenVersion: vi.fn(),
     findByIdWithPermissions: vi.fn(),
     create: vi.fn(),
+    createManagedAccount: vi.fn(),
     findAll: vi.fn(),
     findAssignable: vi.fn(),
     update: vi.fn(),
@@ -43,6 +45,7 @@ describe('UserService', () => {
     setSuperuser: vi.fn(),
     assignViewerLibraries: vi.fn(),
     findLibraryIdsByUserId: vi.fn(),
+    findLibraryGrantsByUserId: vi.fn(),
     replaceLibraries: vi.fn(),
     findExistingLibraryIds: vi.fn(),
     findSettingsById: vi.fn(),
@@ -52,8 +55,10 @@ describe('UserService', () => {
     replaceFilters: vi.fn(),
   };
 
+  const issuedToken = { rawToken: 'reset-token', expiresAt: new Date('2026-07-01T12:00:00Z') };
   const appConfiguration = { appUrl: '' };
   const appSettingsService = {
+    getInvitationLifetimeMinutes: vi.fn(),
     getDefaultLibraryAccessLibraryIds: vi.fn(),
   };
   const userStatistics = {
@@ -83,12 +88,14 @@ describe('UserService', () => {
     mockHash.mockResolvedValue('hashed-secret');
     mockRandomBytes.mockReturnValue(Buffer.from('abcd', 'hex'));
     appConfiguration.appUrl = 'https://app.example.com';
+    appSettingsService.getInvitationLifetimeMinutes.mockResolvedValue(1440);
     appSettingsService.getDefaultLibraryAccessLibraryIds.mockResolvedValue([]);
 
+    userRepo.createManagedAccount.mockResolvedValue({ id: 10, username: 'newuser', name: 'New User', resetToken: issuedToken });
     userRepo.create.mockResolvedValue({ id: 10, username: 'newuser', name: 'New User' });
     userRepo.createOidcUser.mockResolvedValue({ id: 11, username: 'oidcuser', name: 'OIDC User' });
     userRepo.findByEmail.mockResolvedValue(null);
-    userRepo.generateResetToken.mockResolvedValue('reset-token');
+    userRepo.generateResetToken.mockResolvedValue(issuedToken);
     userRepo.findExistingLibraryIds.mockImplementation((ids: number[]) => Promise.resolve(ids));
     userRepo.updateManagedUser.mockResolvedValue({ status: 'updated', user: { id: 2 } });
     userRepo.deleteManagedUser.mockResolvedValue('updated');
@@ -96,7 +103,7 @@ describe('UserService', () => {
   });
 
   it('createUser rejects duplicate usernames', async () => {
-    userRepo.findByUsername.mockResolvedValue({ id: 2 });
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue({ id: 2 });
 
     await expect(service.createUser({ username: 'taken', name: 'Name', email: 'taken@example.com' } as any)).rejects.toBeInstanceOf(
       ConflictException,
@@ -104,12 +111,13 @@ describe('UserService', () => {
   });
 
   it('delegates basic repository passthrough methods', async () => {
-    await service.findByUsername('alice');
+    await service.findByUsernameExact('Alice');
+    await service.findByUsernameIgnoreCase('alice');
     await service.findByEmail('alice@example.com');
     await service.findByOidcSubject('subject', 'issuer');
     await service.linkOidcIdentity(7, 'subject', 'issuer', 'https://img.example/a.jpg');
     await service.createOidcUser({ username: 'oidc', name: 'OIDC', email: 'oidc@example.com', oidcSubject: 'sub', oidcIssuer: 'iss' });
-    await service.generatePasswordResetToken(7);
+    await expect(service.generatePasswordResetToken(7)).resolves.toBe(issuedToken.rawToken);
     await service.incrementTokenVersion(7);
     await service.findByIdWithPermissions(7);
     await service.create({ username: 'new' } as any);
@@ -117,7 +125,8 @@ describe('UserService', () => {
     await service.findAssignable();
     await service.setPermissionsDirectly(7, [Permission.LibraryDownload]);
 
-    expect(userRepo.findByUsername).toHaveBeenCalledWith('alice');
+    expect(userRepo.findByUsernameExact).toHaveBeenCalledWith('Alice');
+    expect(userRepo.findByUsernameIgnoreCase).toHaveBeenCalledWith('alice');
     expect(userRepo.findByEmail).toHaveBeenCalledWith('alice@example.com');
     expect(userRepo.findByOidcSubject).toHaveBeenCalledWith('subject', 'issuer');
     expect(userRepo.linkOidcIdentity).toHaveBeenCalledWith(7, 'subject', 'issuer', 'https://img.example/a.jpg');
@@ -132,7 +141,7 @@ describe('UserService', () => {
   });
 
   it('createUser rejects duplicate emails', async () => {
-    userRepo.findByUsername.mockResolvedValue(null);
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
     userRepo.findByEmail.mockResolvedValue({ id: 3 });
 
     await expect(service.createUser({ username: 'newuser', name: 'Name', email: 'taken@example.com' } as any)).rejects.toBeInstanceOf(
@@ -141,7 +150,7 @@ describe('UserService', () => {
   });
 
   it('createUser creates user, deduplicates permission/library lists, and returns reset URL', async () => {
-    userRepo.findByUsername.mockResolvedValue(null);
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
 
     const result = await service.createUser({
       username: 'newuser',
@@ -151,7 +160,7 @@ describe('UserService', () => {
       libraryIds: [3, 5, 3],
     } as any);
 
-    expect(userRepo.create).toHaveBeenCalledWith(
+    expect(userRepo.createManagedAccount).toHaveBeenCalledWith(
       expect.objectContaining({
         username: 'newuser',
         name: 'New User',
@@ -159,14 +168,22 @@ describe('UserService', () => {
         passwordHash: 'hashed-secret',
         isDefaultPassword: true,
       }),
+      [Permission.LibraryDownload, Permission.KoboSync],
+      [3, 5],
+      undefined,
+      1440,
     );
-    expect(userRepo.setPermissions).toHaveBeenCalledWith(10, [Permission.LibraryDownload, Permission.KoboSync]);
-    expect(userRepo.assignViewerLibraries).toHaveBeenCalledWith(10, [3, 5]);
-    expect(result).toEqual({ id: 10, username: 'newuser', name: 'New User', resetUrl: 'https://app.example.com/reset-password?token=reset-token' });
+    expect(result).toEqual({
+      id: 10,
+      username: 'newuser',
+      name: 'New User',
+      resetUrl: 'https://app.example.com/reset-password?token=reset-token',
+      resetLinkExpiresAt: issuedToken.expiresAt.toISOString(),
+    });
   });
 
   it('createUser applies default library access when libraries are omitted', async () => {
-    userRepo.findByUsername.mockResolvedValue(null);
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
     appSettingsService.getDefaultLibraryAccessLibraryIds.mockResolvedValue([2, 4]);
 
     await service.createUser({
@@ -176,7 +193,7 @@ describe('UserService', () => {
       permissionNames: [],
     } as any);
 
-    expect(userRepo.assignViewerLibraries).toHaveBeenCalledWith(10, [2, 4]);
+    expect(userRepo.createManagedAccount).toHaveBeenCalledWith(expect.anything(), [], [2, 4], undefined, 1440);
   });
 
   it('createOidcUser applies default library access', async () => {
@@ -189,7 +206,7 @@ describe('UserService', () => {
   });
 
   it('createUser rejects unknown library IDs', async () => {
-    userRepo.findByUsername.mockResolvedValue(null);
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
     userRepo.findExistingLibraryIds.mockResolvedValue([7]);
 
     await expect(
@@ -203,7 +220,7 @@ describe('UserService', () => {
   });
 
   it('createUser skips permission/library writes when lists are empty', async () => {
-    userRepo.findByUsername.mockResolvedValue(null);
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
 
     const result = await service.createUser({
       username: 'newuser',
@@ -213,8 +230,7 @@ describe('UserService', () => {
       libraryIds: [],
     } as any);
 
-    expect(userRepo.setPermissions).not.toHaveBeenCalled();
-    expect(userRepo.assignViewerLibraries).not.toHaveBeenCalled();
+    expect(userRepo.createManagedAccount).toHaveBeenCalledWith(expect.anything(), [], [], undefined, 1440);
     expect(result.resetUrl).toBe('https://app.example.com/reset-password?token=reset-token');
   });
 
@@ -639,6 +655,25 @@ describe('UserService', () => {
     await expect(service.getLibraryIds(4)).resolves.toEqual([11, 12]);
   });
 
+  it('getLibraryGrants throws when target user does not exist', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue(null);
+
+    await expect(service.getLibraryGrants(4)).rejects.toBeInstanceOf(NotFoundException);
+    expect(userRepo.findLibraryGrantsByUserId).not.toHaveBeenCalled();
+  });
+
+  it('getLibraryGrants returns each library with its access level', async () => {
+    const grants = [
+      { libraryId: 11, accessLevel: 'viewer' },
+      { libraryId: 12, accessLevel: 'editor' },
+    ];
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 4, isSuperuser: false });
+    userRepo.findLibraryGrantsByUserId.mockResolvedValue(grants);
+
+    await expect(service.getLibraryGrants(4)).resolves.toEqual(grants);
+    expect(userRepo.findLibraryGrantsByUserId).toHaveBeenCalledWith(4);
+  });
+
   it('setLibraries rejects unknown libraries', async () => {
     userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false });
     userRepo.findExistingLibraryIds.mockResolvedValue([3]);
@@ -782,30 +817,26 @@ describe('UserService', () => {
   });
 
   it('adminResetPassword forbids non-superuser reset of superuser account', async () => {
-    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: true, provisioningMethod: 'local' });
-
+    userRepo.generateResetToken.mockImplementation((_id, lifetimeFor) => lifetimeFor({ isSuperuser: true, provisioningMethod: 'local' }));
     await expect(service.adminResetPassword(2, reqUser())).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('adminResetPassword throws when target user does not exist', async () => {
-    userRepo.findByIdWithPermissions.mockResolvedValue(null);
-
-    await expect(service.adminResetPassword(9, reqUser({ isSuperuser: true }))).rejects.toBeInstanceOf(NotFoundException);
+  it.each(['oidc', 'shared'])('adminResetPassword rejects %s users', async (provisioningMethod) => {
+    userRepo.generateResetToken.mockImplementation((_id, lifetimeFor) => lifetimeFor({ provisioningMethod }));
+    await expect(service.adminResetPassword(2, reqUser())).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it('adminResetPassword rejects OIDC users', async () => {
-    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, provisioningMethod: 'oidc' });
-
-    await expect(service.adminResetPassword(2, reqUser({ isSuperuser: true }))).rejects.toBeInstanceOf(BadRequestException);
-  });
-
-  it('adminResetPassword builds the reset link from the configured app URL', async () => {
-    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, provisioningMethod: 'local' });
-    userRepo.generateResetToken.mockResolvedValue('token-2');
-    appConfiguration.appUrl = 'http://localhost:6263';
-
-    await expect(service.adminResetPassword(2, reqUser({ isSuperuser: true }))).resolves.toEqual({
-      resetUrl: 'http://localhost:6263/reset-password?token=token-2',
+  it.each([
+    [true, 1440],
+    [false, 15],
+  ] as const)('adminResetPassword chooses the lifetime for isDefaultPassword=%s', async (isDefaultPassword, expected) => {
+    userRepo.generateResetToken.mockImplementation((_id, lifetimeFor) => {
+      expect(lifetimeFor({ provisioningMethod: 'local', isDefaultPassword })).toBe(expected);
+      return issuedToken;
+    });
+    await expect(service.adminResetPassword(2, reqUser())).resolves.toEqual({
+      resetUrl: 'https://app.example.com/reset-password?token=reset-token',
+      resetLinkExpiresAt: issuedToken.expiresAt.toISOString(),
     });
   });
 });
@@ -813,7 +844,7 @@ describe('UserService', () => {
 describe('UserService.updateSeriesCollapsePreferences', () => {
   let service: UserService;
   const userRepo = {
-    findByUsername: vi.fn(),
+    findByUsernameIgnoreCase: vi.fn(),
     findByEmail: vi.fn(),
     findByOidcSubject: vi.fn(),
     linkOidcIdentity: vi.fn(),
@@ -831,6 +862,7 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
     setSuperuser: vi.fn(),
     assignViewerLibraries: vi.fn(),
     findLibraryIdsByUserId: vi.fn(),
+    findLibraryGrantsByUserId: vi.fn(),
     replaceLibraries: vi.fn(),
     findExistingLibraryIds: vi.fn(),
   };
@@ -874,7 +906,15 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
 
     expect(userRepo.update).toHaveBeenCalledWith(1, {
       settings: {
-        seriesCollapsePreferences: { global: true, libraries: {}, collections: {}, smartScopes: {}, authorPages: false },
+        seriesCollapsePreferences: {
+          global: true,
+          libraries: {},
+          collections: {},
+          smartScopes: {},
+          authorPages: false,
+          taxonomyPages: false,
+          statisticsPages: false,
+        },
       },
     });
   });
@@ -891,7 +931,15 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
 
     expect(userRepo.update).toHaveBeenCalledWith(1, {
       settings: {
-        seriesCollapsePreferences: { global: true, libraries: { '3': true }, collections: { '7': false }, smartScopes: {}, authorPages: false },
+        seriesCollapsePreferences: {
+          global: true,
+          libraries: { '3': true },
+          collections: { '7': false },
+          smartScopes: {},
+          authorPages: false,
+          taxonomyPages: false,
+          statisticsPages: false,
+        },
       },
     });
   });
@@ -908,7 +956,15 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
 
     expect(userRepo.update).toHaveBeenCalledWith(1, {
       settings: {
-        seriesCollapsePreferences: { global: false, libraries: { '1': true, '2': false }, collections: {}, smartScopes: {}, authorPages: false },
+        seriesCollapsePreferences: {
+          global: false,
+          libraries: { '1': true, '2': false },
+          collections: {},
+          smartScopes: {},
+          authorPages: false,
+          taxonomyPages: false,
+          statisticsPages: false,
+        },
       },
     });
   });
@@ -925,7 +981,15 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
 
     expect(userRepo.update).toHaveBeenCalledWith(1, {
       settings: {
-        seriesCollapsePreferences: { global: true, libraries: {}, collections: { '5': false, '9': true }, smartScopes: {}, authorPages: false },
+        seriesCollapsePreferences: {
+          global: true,
+          libraries: {},
+          collections: { '5': false, '9': true },
+          smartScopes: {},
+          authorPages: false,
+          taxonomyPages: false,
+          statisticsPages: false,
+        },
       },
     });
   });
@@ -962,7 +1026,15 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
 
     expect(userRepo.update).toHaveBeenCalledWith(1, {
       settings: {
-        seriesCollapsePreferences: { global: false, libraries: {}, collections: {}, smartScopes: { '3': true }, authorPages: false },
+        seriesCollapsePreferences: {
+          global: false,
+          libraries: {},
+          collections: {},
+          smartScopes: { '3': true },
+          authorPages: false,
+          taxonomyPages: false,
+          statisticsPages: false,
+        },
       },
     });
   });
@@ -979,9 +1051,81 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
 
     expect(userRepo.update).toHaveBeenCalledWith(1, {
       settings: {
-        seriesCollapsePreferences: { global: false, libraries: { '3': true }, collections: {}, smartScopes: {}, authorPages: true },
+        seriesCollapsePreferences: {
+          global: false,
+          libraries: { '3': true },
+          collections: {},
+          smartScopes: {},
+          authorPages: true,
+          taxonomyPages: false,
+          statisticsPages: false,
+        },
       },
     });
+  });
+
+  it('sets the genre and tag pages flag on its own', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({
+      id: 1,
+      settings: {
+        seriesCollapsePreferences: { global: true, libraries: {}, collections: {}, authorPages: true },
+      },
+    });
+
+    await service.updateSeriesCollapsePreferences(1, { taxonomyPages: true });
+
+    expect(userRepo.update).toHaveBeenCalledWith(1, {
+      settings: {
+        seriesCollapsePreferences: {
+          global: true,
+          libraries: {},
+          collections: {},
+          smartScopes: {},
+          authorPages: true,
+          taxonomyPages: true,
+          statisticsPages: false,
+        },
+      },
+    });
+  });
+
+  it('sets the Library Stats books flag on its own and keeps it when another scope is written', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({
+      id: 1,
+      settings: {
+        seriesCollapsePreferences: { global: false, libraries: {}, collections: {}, taxonomyPages: true },
+      },
+    });
+
+    await service.updateSeriesCollapsePreferences(1, { statisticsPages: true });
+
+    expect(userRepo.update).toHaveBeenCalledWith(1, {
+      settings: {
+        seriesCollapsePreferences: {
+          global: false,
+          libraries: {},
+          collections: {},
+          smartScopes: {},
+          authorPages: false,
+          taxonomyPages: true,
+          statisticsPages: true,
+        },
+      },
+    });
+
+    userRepo.findByIdWithPermissions.mockResolvedValue({
+      id: 1,
+      settings: { seriesCollapsePreferences: { global: false, libraries: {}, collections: {}, statisticsPages: true } },
+    });
+
+    await service.updateSeriesCollapsePreferences(1, { global: true });
+
+    expect(userRepo.update).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({
+        settings: expect.objectContaining({ seriesCollapsePreferences: expect.objectContaining({ statisticsPages: true }) }),
+      }),
+    );
   });
 
   it('leaves the author pages flag alone when another scope is written', async () => {

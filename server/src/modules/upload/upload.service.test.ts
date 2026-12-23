@@ -13,11 +13,18 @@ vi.mock('../metadata/lib/pdf-parser', () => ({ parsePdfFile: vi.fn() }));
 
 import { access as fsAccess, lstat, readdir, stat } from 'fs/promises';
 import { BadRequestException, ConflictException, ForbiddenException, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import { DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE } from '@bookorbit/types';
+import { FileLockService, bookOperationLockKey } from '../../common/services/file-lock.service';
+import {
+  DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE,
+  DEFAULT_UPLOAD_PATTERN_MAGAZINES,
+  FOLDER_SERIES_REGEX_METADATA,
+  MAGAZINES_REGEX_METADATA,
+} from '@bookorbit/types';
 import { extractEpubMetadata } from '../metadata/lib/epub';
 import { extractCbzMetadata } from '../metadata/lib/cbz-metadata';
 import { parseMobiFile } from '../metadata/lib/mobi-parser';
 import { parsePdfFile } from '../metadata/lib/pdf-parser';
+import { RegexMetadataService } from '../metadata/regex/regex-metadata.service';
 import { computeFileHash } from '../scanner/lib/hash';
 import { realignAudioTrackOrder } from '../../db/audio-track-order';
 import { books } from '../../db/schema';
@@ -89,7 +96,7 @@ describe('UploadService', () => {
   };
 
   const appSettings = { getUploadPattern: vi.fn(), getUploadPatternBookPerFolder: vi.fn(), isCrossPlatformPathSanitizationEnabled: vi.fn() };
-  const libraryService = { verifyUserAccess: vi.fn(), verifyUserAccessLevel: vi.fn() };
+  const libraryService = { verifyAccess: vi.fn(), verifyAccessLevel: vi.fn() };
   const validator = {
     sanitizeFilename: vi.fn(),
     validateFormat: vi.fn(),
@@ -101,6 +108,7 @@ describe('UploadService', () => {
     cleanup: vi.fn(),
   };
   const processor = {
+    withFolderBookLock: vi.fn(),
     createBookRecord: vi.fn(),
     processNewBookImportAsync: vi.fn(),
     extractMetadataAsync: vi.fn(),
@@ -113,6 +121,8 @@ describe('UploadService', () => {
 
   const moduleRef = { get: vi.fn().mockReturnValue(null) };
   const pathPolicy = { assertWithinRoot: vi.fn() };
+  const regexMetadata = { readIncomingVolume: vi.fn(), readIncomingIssue: vi.fn() };
+  const bookChanges = { notify: vi.fn() };
 
   let service: UploadService;
 
@@ -123,6 +133,7 @@ describe('UploadService', () => {
     vi.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
     vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     service = new UploadService(
+      { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
       db as any,
       appSettings as any,
       libraryService as any,
@@ -131,6 +142,9 @@ describe('UploadService', () => {
       processor as any,
       moduleRef as any,
       pathPolicy as any,
+      new FileLockService(),
+      regexMetadata as any,
+      bookChanges as any,
     );
 
     validator.sanitizeFilename.mockReturnValue('book.epub');
@@ -141,8 +155,9 @@ describe('UploadService', () => {
     storage.moveToPath.mockResolvedValue(undefined);
     storage.cleanup.mockResolvedValue(undefined);
     processor.createBookRecord.mockResolvedValue({ bookId: 99, created: true });
-    libraryService.verifyUserAccess.mockResolvedValue(undefined);
-    libraryService.verifyUserAccessLevel.mockResolvedValue(undefined);
+    processor.withFolderBookLock.mockImplementation((_libraryId: number, _folderPath: string, work: () => Promise<unknown>) => work());
+    libraryService.verifyAccess.mockResolvedValue(undefined);
+    libraryService.verifyAccessLevel.mockResolvedValue(undefined);
     appSettings.getUploadPattern.mockResolvedValue(null);
     appSettings.getUploadPatternBookPerFolder.mockResolvedValue(null);
     appSettings.isCrossPlatformPathSanitizationEnabled.mockResolvedValue(false);
@@ -214,7 +229,7 @@ describe('UploadService', () => {
       'epub',
       456,
     );
-    expect(processor.processNewBookImportAsync).toHaveBeenCalledWith(99, 1, '/library/Frank Herbert/Dune.epub', 'epub');
+    expect(processor.processNewBookImportAsync).toHaveBeenCalledWith(99, 1, '/library/Frank Herbert/Dune.epub', 'epub', undefined);
   });
 
   it('inspects and marks a read-aloud EPUB when the upload pattern references the token', async () => {
@@ -303,7 +318,9 @@ describe('UploadService', () => {
 
     await service.upload(1, 2, 'raw.epub', {} as any, user);
 
-    expect(mockReaddir.mock.calls.map((call) => call[0])).toEqual(['/library', '/library/bell hooks']);
+    // The book folder is spelled once to find the book that owns it, and the file once it has landed.
+    expect(mockReaddir.mock.calls.map((call) => call[0])).toEqual(['/library', '/library', '/library/bell hooks']);
+    expect(processor.withFolderBookLock).toHaveBeenCalledWith(1, '/library/bell hooks', expect.any(Function));
     expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', '/library/Bell Hooks/Dune.epub');
     expect(processor.createBookRecord).toHaveBeenCalledWith(
       1,
@@ -314,7 +331,7 @@ describe('UploadService', () => {
       'epub',
       456,
     );
-    expect(processor.processNewBookImportAsync).toHaveBeenCalledWith(99, 1, '/library/bell hooks/Dune.epub', 'epub');
+    expect(processor.processNewBookImportAsync).toHaveBeenCalledWith(99, 1, '/library/bell hooks/Dune.epub', 'epub', undefined);
   });
 
   it('only extracts metadata when an upload adds a file to an existing book', async () => {
@@ -325,8 +342,28 @@ describe('UploadService', () => {
 
     await service.upload(1, 2, 'raw.epub', {} as any, user);
 
-    expect(processor.extractMetadataAsync).toHaveBeenCalledWith(99, '/library/book/book.epub', 'epub');
+    expect(processor.extractMetadataAsync).toHaveBeenCalledWith(99, '/library/book/book.epub', 'epub', undefined);
     expect(processor.processNewBookImportAsync).not.toHaveBeenCalled();
+  });
+
+  it('places the file and records it under the lock of the book that owns its folder', async () => {
+    processor.createBookRecord.mockResolvedValue({ bookId: 99, created: false });
+    db.select
+      .mockReturnValueOnce(selectChain([{ id: 1, allowedFormats: ['epub'], fileNamingPattern: null }]))
+      .mockReturnValueOnce(selectChain([{ id: 2, libraryId: 1, path: '/library' }]));
+    const insideLock: string[] = [];
+    processor.withFolderBookLock.mockImplementation(async (_libraryId: number, _folderPath: string, work: () => Promise<unknown>) => {
+      expect(storage.moveToPath).not.toHaveBeenCalled();
+      const result = await work();
+      if (storage.moveToPath.mock.calls.length > 0) insideLock.push('move');
+      if (processor.createBookRecord.mock.calls.length > 0) insideLock.push('record');
+      return result;
+    });
+
+    await service.upload(1, 2, 'raw.epub', {} as any, user);
+
+    expect(processor.withFolderBookLock).toHaveBeenCalledWith(1, '/library/book', expect.any(Function));
+    expect(insideLock).toEqual(['move', 'record']);
   });
 
   it('sanitizes generated destination path tokens when cross-platform mode is enabled', async () => {
@@ -720,6 +757,74 @@ describe('UploadService', () => {
     expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', '/library/Batman/Issue 1.cbz');
   });
 
+  it.each([
+    ['{series}/<Volume {volume}/>{title}', { rules: [] }, '/library/Batman/Volume 02/Knightfall.cbz'],
+    ['{series}/{title}', null, '/library/Batman/Knightfall.cbz'],
+  ])('reads a comic volume from its name only for a pattern that files by it: %s', async (fileNamingPattern, rules, expected) => {
+    validator.validateFormat.mockReturnValue('cbz');
+    validator.sanitizeFilename.mockReturnValue('Batman v02 017.cbz');
+    db.select
+      .mockReturnValueOnce(selectChain([{ id: 1, allowedFormats: ['cbz'], fileNamingPattern, regexMetadata: { rules: [] } }]))
+      .mockReturnValueOnce(selectChain([{ id: 2, libraryId: 1, path: '/library' }]));
+    mockExtractCbzMetadata.mockResolvedValue({ title: 'Knightfall', seriesName: 'Batman', seriesIndex: '17', authors: [] } as never);
+    regexMetadata.readIncomingVolume.mockImplementation((config: unknown) =>
+      Promise.resolve(config ? { seriesUnit: 'issue', seriesVolumeIndex: '2' } : null),
+    );
+
+    await service.upload(1, 2, 'raw.cbz', {} as any, user);
+
+    expect(regexMetadata.readIncomingVolume).toHaveBeenCalledWith(rules, {
+      fileName: 'Batman v02 017.cbz',
+      seriesName: 'Batman',
+      seriesIndex: '17',
+    });
+    expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', expected);
+    expect(processor.processNewBookImportAsync).toHaveBeenCalledWith(
+      99,
+      1,
+      expected,
+      'cbz',
+      rules ? { seriesUnit: 'issue', seriesVolumeIndex: '2', seriesIndex: '17' } : undefined,
+    );
+  });
+
+  it.each([
+    [
+      'in the folder of its magazine',
+      'Edge 1993-07 No. 4.pdf',
+      DEFAULT_UPLOAD_PATTERN_MAGAZINES,
+      MAGAZINES_REGEX_METADATA,
+      'Edge/Edge 1993-07 No. 4.pdf',
+    ],
+    [
+      'by the number, year and title of the issue',
+      'Edge 1993-07 No. 4.pdf',
+      '{series}/{year}/{seriesIndex} - {title}',
+      MAGAZINES_REGEX_METADATA,
+      'Edge/1993/04 - Edge 1993-07 No. 4.pdf',
+    ],
+    ['at the root when its name has no magazine', 'scan 12.pdf', DEFAULT_UPLOAD_PATTERN_MAGAZINES, MAGAZINES_REGEX_METADATA, 'scan 12.pdf'],
+    ['as a book in any other library', 'Edge 1993-07 No. 4.pdf', '<{series}/>{title}', FOLDER_SERIES_REGEX_METADATA, 'Layout 1.pdf'],
+  ])('files a magazine issue %s', async (_case, filename, fileNamingPattern, rules, expected) => {
+    const reader = new RegexMetadataService();
+    regexMetadata.readIncomingIssue.mockImplementation((...args: Parameters<RegexMetadataService['readIncomingIssue']>) =>
+      reader.readIncomingIssue(...args),
+    );
+    validator.validateFormat.mockReturnValue('pdf');
+    validator.sanitizeFilename.mockReturnValue(filename);
+    mockStat.mockResolvedValue({ size: 456 } as any);
+    vi.mocked(parsePdfFile).mockResolvedValue({ title: 'Layout 1', publisher: null, authors: [] } as any);
+    db.select
+      .mockReturnValueOnce(
+        selectChain([{ id: 1, allowedFormats: ['pdf'], fileNamingPattern, organizationMode: 'book_per_file', regexMetadata: rules }]),
+      )
+      .mockReturnValueOnce(selectChain([{ id: 2, libraryId: 1, path: '/library' }]));
+
+    await service.upload(1, 2, 'raw.pdf', {} as any, user);
+
+    expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', `/library/${expected}`);
+  });
+
   it('unsupported format returns base tokens only', async () => {
     validator.validateFormat.mockReturnValue('fb2');
     validator.sanitizeFilename.mockReturnValue('book.fb2');
@@ -809,7 +914,7 @@ describe('UploadService', () => {
 
   it('throws when user has no access to library', async () => {
     db.select.mockReturnValueOnce(selectChain([{ id: 1, allowedFormats: ['epub'], fileNamingPattern: null }]));
-    libraryService.verifyUserAccess.mockRejectedValue(new ForbiddenException('No access'));
+    libraryService.verifyAccess.mockRejectedValue(new ForbiddenException('No access'));
 
     await expect(service.upload(1, undefined, 'raw.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
     expect(storage.streamToTemp).not.toHaveBeenCalled();
@@ -1049,8 +1154,46 @@ describe('UploadService', () => {
       ]);
     }
 
+    it('waits for the book lock and writes into the folder the book has by then', async () => {
+      const locks = new FileLockService();
+      service = new UploadService(
+        { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
+        db as any,
+        appSettings as any,
+        libraryService as any,
+        validator as any,
+        storage as any,
+        processor as any,
+        moduleRef as any,
+        pathPolicy as any,
+        locks,
+        regexMetadata as any,
+        bookChanges as any,
+      );
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ folderPath: '/library/Merged Folder' })]))
+        .mockReturnValueOnce(noHashConflict());
+
+      let releaseHolder!: () => void;
+      const holder = locks.withLock(bookOperationLockKey(10), () => new Promise<void>((resolve) => (releaseHolder = resolve)));
+      const adding = service.addFileToBook(10, 'book.epub', {} as any, user);
+
+      await vi.waitFor(() => expect(storage.streamToTemp).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(storage.moveToPath).not.toHaveBeenCalled();
+
+      releaseHolder();
+      await holder;
+      await adding;
+      expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', '/library/Merged Folder/book.epub');
+    });
+
     it('adds a file successfully to an existing book with a primary file', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       const result = await service.addFileToBook(10, 'book.epub', {} as any, user);
 
@@ -1117,7 +1260,10 @@ describe('UploadService', () => {
       },
     ])('$name', async ({ currentFormat, uploadedFormat, formatPriority, expectedPrimaryFileId }) => {
       mockUploadedFormat(uploadedFormat);
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 99, status: 'present', formatPriority }, [
         { id: 55, format: uploadedFormat, sizeBytes: 456 },
         { id: 99, format: currentFormat, sizeBytes: 1000 },
@@ -1137,7 +1283,10 @@ describe('UploadService', () => {
 
     it('elects an existing higher-priority file when the book has no primary', async () => {
       mockUploadedFormat('m4b');
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null })])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null })]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: null, status: 'present', formatPriority: ['epub', 'm4b'] }, [
         { id: 10, format: 'epub', sizeBytes: 1000 },
         { id: 55, format: 'm4b', sizeBytes: 456 },
@@ -1150,7 +1299,10 @@ describe('UploadService', () => {
     });
 
     it('promotes an uploaded read-aloud EPUB over an automatically selected plain EPUB', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 99, status: 'present', formatPriority: ['epub'] }, [
         { id: 55, format: 'epub', sizeBytes: 456, mediaOverlayAvailable: true },
         { id: 99, format: 'epub', sizeBytes: 1000, mediaOverlayAvailable: false },
@@ -1164,7 +1316,10 @@ describe('UploadService', () => {
 
     it('repairs a stale primary reference using the highest-priority eligible file', async () => {
       mockUploadedFormat('m4b');
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: 777 })])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: 777 })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: 777 })]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 777, status: 'present', formatPriority: ['pdf', 'm4b'] }, [
         { id: 10, format: 'pdf', sizeBytes: 1000 },
         { id: 55, format: 'm4b', sizeBytes: 456 },
@@ -1178,7 +1333,10 @@ describe('UploadService', () => {
 
     it('ignores a zero-byte higher-priority legacy file during election', async () => {
       mockUploadedFormat('pdf');
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 99, status: 'present', formatPriority: ['epub', 'pdf', 'm4b'] }, [
         { id: 10, format: 'epub', sizeBytes: 0 },
         { id: 55, format: 'pdf', sizeBytes: 456 },
@@ -1192,7 +1350,10 @@ describe('UploadService', () => {
     });
 
     it('updates status and primary file together when a higher-priority format restores a missing book', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ status: 'missing' })])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ status: 'missing' })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ status: 'missing' })]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 99, status: 'missing', formatPriority: ['epub', 'm4b'] }, [
         { id: 55, format: 'epub', sizeBytes: 456 },
         { id: 99, format: 'm4b', sizeBytes: 1000 },
@@ -1208,7 +1369,10 @@ describe('UploadService', () => {
     it('kicks off per-file audio duration extraction for an added audio file', async () => {
       validator.sanitizeFilename.mockReturnValue('chapter-02.mp3');
       validator.validateFormat.mockReturnValue('mp3');
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       await service.addFileToBook(10, 'chapter-02.mp3', {} as any, user);
 
@@ -1219,7 +1383,10 @@ describe('UploadService', () => {
     it('places an added track by its name before the transaction commits, instead of after every other track', async () => {
       validator.sanitizeFilename.mockReturnValue('chapter-02.mp3');
       validator.validateFormat.mockReturnValue('mp3');
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       await service.addFileToBook(10, 'chapter-02.mp3', {} as any, user);
 
@@ -1229,7 +1396,10 @@ describe('UploadService', () => {
     });
 
     it('leaves track order alone when the added file is not audio', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       await service.addFileToBook(10, 'book.epub', {} as any, user);
 
@@ -1238,7 +1408,10 @@ describe('UploadService', () => {
 
     it('schedules audio chapter extraction when an M4B is added to an EPUB-primary book', async () => {
       mockUploadedFormat('m4b');
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 99, status: 'present', formatPriority: ['epub', 'm4b'] }, [
         { id: 99, format: 'epub', sizeBytes: 1000 },
         { id: 55, format: 'm4b', sizeBytes: 456 },
@@ -1251,7 +1424,10 @@ describe('UploadService', () => {
     });
 
     it('delegates duration extraction to the processor regardless of format (processor gates on audio)', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       await service.addFileToBook(10, 'book.epub', {} as any, user);
 
@@ -1259,7 +1435,10 @@ describe('UploadService', () => {
     });
 
     it('promotes new file to primary when book has no primary file', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null })])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null })]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: null, status: 'present', formatPriority: ['epub', 'm4b'] }, [{ id: 55, format: 'epub', sizeBytes: 456 }]);
 
       const result = await service.addFileToBook(10, 'book.epub', {} as any, user);
@@ -1271,7 +1450,10 @@ describe('UploadService', () => {
     });
 
     it('updates book status from missing to present and promotes primary when null', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null, status: 'missing' })])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null, status: 'missing' })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: null, status: 'missing' })]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: null, status: 'missing', formatPriority: ['epub', 'm4b'] }, [{ id: 55, format: 'epub', sizeBytes: 456 }]);
 
       const result = await service.addFileToBook(10, 'book.epub', {} as any, user);
@@ -1283,7 +1465,10 @@ describe('UploadService', () => {
     });
 
     it('updates only status when book is missing but already has a primary file', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: 42, status: 'missing' })])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: 42, status: 'missing' })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ primaryFileId: 42, status: 'missing' })]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 42, status: 'missing', formatPriority: ['epub', 'm4b'] }, [
         { id: 42, format: 'epub', sizeBytes: 1000 },
         { id: 55, format: 'epub', sizeBytes: 456 },
@@ -1299,7 +1484,10 @@ describe('UploadService', () => {
     });
 
     it('does not call db.update when book is present and already has a primary', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       await service.addFileToBook(10, 'book.epub', {} as any, user);
 
@@ -1307,14 +1495,17 @@ describe('UploadService', () => {
     });
 
     it('throws NotFoundException when book does not exist', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([]));
+      db.select.mockReturnValueOnce(selectJoinChain([])).mockReturnValueOnce(selectJoinChain([]));
 
       await expect(service.addFileToBook(999, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(NotFoundException);
       expect(storage.streamToTemp).not.toHaveBeenCalled();
     });
 
     it('does not insert when the book is deleted while the file is being uploaded', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       tx.select.mockReset().mockReturnValueOnce(lockedBookSelectChain([], forUpdate));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(NotFoundException);
@@ -1326,22 +1517,24 @@ describe('UploadService', () => {
     });
 
     it('throws ForbiddenException when user has no library access', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()]));
-      libraryService.verifyUserAccess.mockRejectedValue(new ForbiddenException('No access'));
+      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(selectJoinChain([makeBookRow()]));
+      libraryService.verifyAccess.mockRejectedValue(new ForbiddenException('No access'));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
       expect(storage.streamToTemp).not.toHaveBeenCalled();
     });
 
     it('throws BadRequestException for book_per_file organization mode', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow({ organizationMode: 'book_per_file' })]));
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ organizationMode: 'book_per_file' })]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow({ organizationMode: 'book_per_file' })]));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(BadRequestException);
       expect(storage.streamToTemp).not.toHaveBeenCalled();
     });
 
     it('throws BadRequestException when format validation fails', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()]));
+      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(selectJoinChain([makeBookRow()]));
       validator.validateFormat.mockImplementation(() => {
         throw new BadRequestException('Unsupported format');
       });
@@ -1351,7 +1544,7 @@ describe('UploadService', () => {
     });
 
     it('throws BadRequestException for empty file and cleans up temp', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()]));
+      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(selectJoinChain([makeBookRow()]));
       storage.streamToTemp.mockResolvedValue({ tempPath: '/tmp/upload.bin', sizeBytes: 0 });
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(BadRequestException);
@@ -1359,7 +1552,10 @@ describe('UploadService', () => {
     });
 
     it('throws ConflictException for duplicate content hash and cleans up temp', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(selectChain([{ id: 77 }]));
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectChain([{ id: 77 }]));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(ConflictException);
       expect(storage.cleanup).toHaveBeenCalledWith('/tmp/upload.bin');
@@ -1367,7 +1563,10 @@ describe('UploadService', () => {
     });
 
     it('throws ConflictException when destination file already exists and cleans up temp', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockFsAccess.mockResolvedValue(undefined);
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(ConflictException);
@@ -1376,7 +1575,10 @@ describe('UploadService', () => {
     });
 
     it('cleans up only temp when DB insert fails after move (file remains for scanner)', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       insertReturning.mockRejectedValue(new Error('DB error'));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toThrow('DB error');
@@ -1385,7 +1587,10 @@ describe('UploadService', () => {
     });
 
     it('does not dispatch processing when the primary election update fails', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockElection({ primaryFileId: 99, status: 'present', formatPriority: ['epub', 'm4b'] }, [
         { id: 55, format: 'epub', sizeBytes: 456 },
         { id: 99, format: 'm4b', sizeBytes: 1000 },
@@ -1401,7 +1606,10 @@ describe('UploadService', () => {
     });
 
     it('cleans up only temp when move fails (destination not yet written)', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       storage.moveToPath.mockRejectedValue(new Error('disk full'));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toThrow('disk full');
@@ -1409,7 +1617,10 @@ describe('UploadService', () => {
     });
 
     it('propagates access errors other than ENOENT from destinationExists check', async () => {
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
       mockFsAccess.mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toThrow('permission denied');
@@ -1429,7 +1640,10 @@ describe('UploadService', () => {
           durationSeconds: null,
         },
       ]);
-      db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(noHashConflict());
+      db.select
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
+        .mockReturnValueOnce(noHashConflict());
 
       const result = await service.addFileToBook(10, 'book.epub', {} as any, user);
 
@@ -1444,7 +1658,7 @@ describe('UploadService', () => {
       db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
 
       await expect(service.renameBookFiles(10, user)).resolves.toBeUndefined();
-      expect(libraryService.verifyUserAccessLevel).toHaveBeenCalledWith(user.id, 1, false, 'editor');
+      expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(expect.objectContaining({ id: user.id, isSuperuser: false }), 1, 'editor');
       expect(mockRenameService.performRename).toHaveBeenCalledWith(10, user.id, true, false);
     });
 
@@ -1452,7 +1666,7 @@ describe('UploadService', () => {
       const renameService = { performRename: vi.fn() };
       moduleRef.get.mockReturnValue(renameService);
       db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
-      libraryService.verifyUserAccessLevel.mockRejectedValue(new ForbiddenException('Editor access required'));
+      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Editor access required'));
 
       await expect(service.renameBookFiles(10, user)).rejects.toThrow(ForbiddenException);
       expect(moduleRef.get).not.toHaveBeenCalled();
@@ -1465,7 +1679,7 @@ describe('UploadService', () => {
       db.select.mockReturnValue(selectChain([{ id: 10, libraryId: 1 }]));
       await service.renameBookFiles(10, user);
       renameService.performRename.mockClear();
-      libraryService.verifyUserAccessLevel.mockRejectedValue(new ForbiddenException('Editor access required'));
+      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Editor access required'));
 
       await expect(service.renameBookFiles(10, user)).rejects.toThrow(ForbiddenException);
       expect(renameService.performRename).not.toHaveBeenCalled();
@@ -1478,7 +1692,7 @@ describe('UploadService', () => {
       db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
 
       await service.renameBookFiles(10, caller);
-      expect(libraryService.verifyUserAccessLevel).toHaveBeenCalledWith(caller.id, 1, true, 'editor');
+      expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(expect.objectContaining({ id: caller.id, isSuperuser: true }), 1, 'editor');
       expect(renameService.performRename).toHaveBeenCalledWith(10, caller.id, true, false);
     });
 
@@ -1490,7 +1704,7 @@ describe('UploadService', () => {
 
     it('throws ForbiddenException when user has no library access', async () => {
       db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
-      libraryService.verifyUserAccessLevel.mockRejectedValue(new ForbiddenException('No access to this library'));
+      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('No access to this library'));
 
       await expect(service.renameBookFiles(10, user)).rejects.toBeInstanceOf(ForbiddenException);
     });

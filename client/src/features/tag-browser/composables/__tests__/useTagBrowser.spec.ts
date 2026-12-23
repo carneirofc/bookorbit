@@ -10,17 +10,17 @@ vi.mock('@/features/library/composables/useLibraries', () => ({
 
 import { MAX_TAG_PANELS, MAX_TAGS_PER_PANEL, useTagBrowser } from '../useTagBrowser'
 
-function library(id: number, name: string, type: Library['type'] = 'books'): Library {
-  return { id, name, type } as Library
+function library(id: number, name: string): Library {
+  return { id, name } as Library
 }
 
 describe('useTagBrowser', () => {
   beforeEach(() => {
     localStorage.clear()
-    libraries.value = [library(1, 'Fiction'), library(2, 'Comics'), library(3, 'Podcasts', 'podcasts')]
+    libraries.value = [library(1, 'Fiction'), library(2, 'Comics')]
   })
 
-  it('offers only book libraries, all selected by default', () => {
+  it('offers every library, all selected by default', () => {
     const browser = useTagBrowser()
     expect(browser.libraries.value.map((lib) => lib.name)).toEqual(['Fiction', 'Comics'])
     expect(browser.selectedLibraries.value).toHaveLength(2)

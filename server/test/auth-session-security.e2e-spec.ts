@@ -8,9 +8,18 @@ import { hash } from 'bcryptjs';
 import { Permission } from '@bookorbit/types';
 
 import { AppModule } from '../src/app.module';
+import {
+  PUBLIC_DEMO_BOOTSTRAP_ROUTES,
+  PUBLIC_DEMO_BROWSE_ROUTES,
+  PUBLIC_DEMO_PERSONAL_ROUTES,
+  PUBLIC_DEMO_READ_ROUTES,
+} from '../src/common/guards/public-demo.guard';
+import { authConfig } from '../src/config/config';
 import { DB } from '../src/db';
 import * as schema from '../src/db/schema';
 import { MetadataService } from '../src/modules/metadata/metadata.service';
+import { NotificationGateway } from '../src/modules/notification/notification.gateway';
+import { WS_UNAUTHORIZED_EVENT } from '../src/common/utils/ws-auth.utils';
 import { makeMetadataNoopMock } from './e2e/app-harness';
 import type { Db } from './e2e/app-harness';
 
@@ -259,14 +268,14 @@ describe('Auth session security (e2e)', () => {
       expect(setupAgain.statusCode).toBe(409);
     });
 
-    it('allows admin login and rejects invalid credentials', async () => {
-      const credentials = await createLocalUser(context.db, { password: 'AuthUserLogin123' });
+    it('accepts a different username casing and still requires the correct password', async () => {
+      const credentials = await createLocalUser(context.db, { username: `Auth_User-${randomUUID()}`, password: 'AuthUserLogin123' });
 
       const loginResponse = await context.app.inject({
         method: 'POST',
         url: '/api/v1/auth/login',
         payload: {
-          username: credentials.username,
+          username: credentials.username.toLowerCase(),
           password: credentials.password,
         },
       });
@@ -274,6 +283,7 @@ describe('Auth session security (e2e)', () => {
       expect(loginResponse.statusCode).toBe(200);
       expect(loginResponse.json()).toMatchObject({
         user: {
+          id: credentials.userId,
           username: credentials.username,
         },
       });
@@ -292,6 +302,7 @@ describe('Auth session security (e2e)', () => {
       });
 
       expect(invalidLoginResponse.statusCode).toBe(401);
+      expect(invalidLoginResponse.json()).toMatchObject({ message: 'Invalid credentials' });
       expect(getSetCookieLines(invalidLoginResponse.headers)).toHaveLength(0);
     });
   });
@@ -392,8 +403,9 @@ describe('Auth session security (e2e)', () => {
     }
 
     async function lockAccount(credentials: LocalUserCredentials) {
+      const usernames = [credentials.username, credentials.username.toUpperCase()];
       for (let attempt = 0; attempt < 5; attempt++) {
-        const response = await attemptLogin(credentials.username, 'DefinitelyWrong123');
+        const response = await attemptLogin(usernames[attempt % usernames.length], 'DefinitelyWrong123');
         expect(response.statusCode).toBe(401);
       }
       const locked = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
@@ -443,8 +455,9 @@ describe('Auth session security (e2e)', () => {
       });
       expect(resetResponse.statusCode).toBe(204);
 
-      const afterReset = await attemptLogin(credentials.username, 'UnlockedPass123');
+      const afterReset = await attemptLogin(credentials.username.toUpperCase(), 'UnlockedPass123');
       expect(afterReset.statusCode).toBe(200);
+      expect(afterReset.json()).toMatchObject({ user: { id: credentials.userId, username: credentials.username } });
     });
   });
 
@@ -470,7 +483,7 @@ describe('Auth session security (e2e)', () => {
       expect(response.statusCode).toBe(401);
     });
 
-    it('rejects refresh with expired token and clears the refresh cookie', async () => {
+    it('rejects refresh with expired token and clears the session cookies', async () => {
       const credentials = await createLocalUser(context.db);
       const loginResult = await login(context.app, credentials.username, credentials.password);
       const tokenRow = await findRefreshTokenByRawToken(context.db, loginResult.refreshToken);
@@ -492,7 +505,7 @@ describe('Auth session security (e2e)', () => {
       expect(response.statusCode).toBe(401);
       const responseCookies = getSetCookieLines(response.headers);
       expect(cookieValue(responseCookies, 'refresh_token')).toBe('');
-      expect(cookieValue(responseCookies, 'access_token')).toBeNull();
+      expect(cookieValue(responseCookies, 'access_token')).toBe('');
     });
 
     it('rejects refresh for disabled users and clears both auth cookies', async () => {
@@ -594,7 +607,7 @@ describe('Auth session security (e2e)', () => {
       expect(replayAccessToken).toEqual(expect.any(String));
 
       const reuseCookies = getSetCookieLines(reuseResponse.headers);
-      expect(cookieValue(reuseCookies, 'refresh_token')).toBeNull();
+      expect(cookieValue(reuseCookies, 'refresh_token')).toEqual(expect.any(String));
       expect(cookieValue(reuseCookies, 'access_token')).toEqual(expect.any(String));
 
       expect(await activeSessionCount(context.db, credentials.userId)).toBe(1);
@@ -798,6 +811,92 @@ describe('Auth session security (e2e)', () => {
     }, 15_000);
   });
 
+  it('lets demo mode through only on routes the app really registers', () => {
+    const fastify = context.app.getHttpAdapter().getInstance();
+    const missing = [
+      ...PUBLIC_DEMO_BOOTSTRAP_ROUTES,
+      ...PUBLIC_DEMO_BROWSE_ROUTES,
+      ...PUBLIC_DEMO_READ_ROUTES,
+      ...PUBLIC_DEMO_PERSONAL_ROUTES,
+    ].filter((entry) => {
+      const [method, path] = entry.split(' ');
+      return !fastify.hasRoute({ method: method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: `/api/v1/${path}` });
+    });
+    expect(missing).toEqual([]);
+  });
+
+  it('requires a fresh browser grant for demo visitors, never serves them downloads, and leaves admins their full access', async () => {
+    const { app, db } = context;
+    const { userId } = await createLocalUser(db);
+    await db.update(schema.users).set({ provisioningMethod: 'shared' }).where(eq(schema.users.id, userId));
+    await db.insert(schema.userPermissions).values({ userId, permissionName: Permission.LibraryDownload });
+    const token = randomUUID();
+    await db.insert(schema.magicAccessTokens).values({ userId, rawToken: token, tokenHash: sha256(token), label: 'Public demo test' });
+    const config = app.get<ReturnType<typeof authConfig>>(authConfig.KEY);
+    const before = { ...config };
+    const hostname = 'demo.example.org';
+    const loginUrl = '/api/v1/auth/magic-links/login';
+    const unverified = await app.inject({ method: 'POST', url: loginUrl, payload: { token } });
+    expect(unverified.statusCode).toBe(200);
+    const oldJar: CookieJar = new Map();
+    mergeCookieJar(oldJar, getSetCookieLines(unverified.headers));
+    Object.assign(config, {
+      publicDemo: true,
+      magicLinkTurnstileSiteKey: 'site',
+      magicLinkTurnstileSecretKey: 'secret',
+      magicLinkTurnstileHostname: hostname,
+    });
+    const siteverify = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ success: true, hostname, action: 'magic_link_login' }));
+    try {
+      const options = await app.inject({ url: '/api/v1/auth/login-options' });
+      expect(options.json()).toMatchObject({ publicDemo: true, allowRegistration: false });
+      expect((await app.inject({ url: '/api/v1/auth/me', headers: { cookie: cookieHeader(oldJar) } })).statusCode).toBe(401);
+      expect((await app.inject({ method: 'POST', url: loginUrl, payload: { token } })).statusCode).toBe(403);
+      const verified = await app.inject({ method: 'POST', url: loginUrl, payload: { token, turnstileToken: 'fixture' } });
+      expect(verified.statusCode).toBe(200);
+      const jar: CookieJar = new Map();
+      mergeCookieJar(jar, getSetCookieLines(verified.headers));
+      const headers = { cookie: cookieHeader(jar) };
+      expect((await app.inject({ url: '/api/v1/libraries', headers })).statusCode).toBe(200);
+      const me = (await app.inject({ url: '/api/v1/auth/me', headers })).json();
+      expect(me).toMatchObject({ publicDemo: true });
+      expect(me.permissions).not.toContain(Permission.LibraryDownload);
+      // OPDS signs in on its own, so it turns the visitor away with 401 before the guard could say 403.
+      for (const path of ['books/files/1/download', 'books/files/1/audioless-epub/download', 'opds/1/download', 'watch-downloads/files/1']) {
+        expect([401, 403], path).toContain((await app.inject({ url: '/api/v1/' + path, headers })).statusCode);
+      }
+      for (const path of ['books/files/1/serve', 'epub/1/info', 'audiobooks/1/manifest']) {
+        expect((await app.inject({ url: '/api/v1/' + path, headers })).statusCode, path).not.toBe(403);
+      }
+      const refreshed = await app.inject({ method: 'POST', url: '/api/v1/auth/refresh', headers });
+      expect(refreshed.statusCode).toBe(200);
+      expect(getSetCookieLines(refreshed.headers).some((line) => line.startsWith('__Host-bookorbit-demo='))).toBe(false);
+      mergeCookieJar(jar, getSetCookieLines(refreshed.headers));
+      expect((await app.inject({ url: '/api/v1/auth/me', headers: { cookie: cookieHeader(jar) } })).statusCode).toBe(200);
+      jar.delete('__Host-bookorbit-demo');
+      expect((await app.inject({ method: 'POST', url: '/api/v1/auth/refresh', headers: { cookie: cookieHeader(jar) } })).statusCode).toBe(401);
+      const admin = await createLocalUser(db, { password: 'DemoAdmin123' });
+      await db.update(schema.users).set({ isSuperuser: true }).where(eq(schema.users.id, admin.userId));
+      const adminSession = await login(app, admin.username, admin.password);
+      const adminHeaders = { authorization: `Bearer ${adminSession.accessToken}` };
+      const adminMe = (await app.inject({ url: '/api/v1/auth/me', headers: adminHeaders })).json();
+      expect(adminMe.permissions).toEqual(['*']);
+      expect(adminMe).not.toHaveProperty('publicDemo');
+      expect((await app.inject({ url: '/api/v1/auth/sessions', headers })).statusCode).toBe(403);
+      expect((await app.inject({ url: '/api/v1/auth/sessions', headers: adminHeaders })).statusCode).toBe(200);
+      const adminDownload = await app.inject({ url: '/api/v1/books/files/1/download', headers: adminHeaders });
+      expect([401, 403]).not.toContain(adminDownload.statusCode);
+      const siteverifyCalls = siteverify.mock.calls.filter(([input]) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return url.endsWith('/siteverify');
+      });
+      expect(siteverifyCalls).toHaveLength(1);
+    } finally {
+      siteverify.mockRestore();
+      Object.assign(config, before);
+    }
+  });
+
   describe('session revocation endpoint', () => {
     it('revokes target session only and enforces ownership', async () => {
       const owner = await createLocalUser(context.db, { password: 'OwnerPass123' });
@@ -819,11 +918,11 @@ describe('Auth session security (e2e)', () => {
 
       expect(sessionsResponse.statusCode).toBe(200);
       const sessions = sessionsResponse.json() as Array<{ id: number }>;
-      expect(sessions.map((session) => session.id)).toEqual(expect.arrayContaining([sessionARow!.id, sessionBRow!.id]));
+      expect(sessions.map((session) => session.id)).toEqual(expect.arrayContaining([sessionARow!.sessionId, sessionBRow!.sessionId]));
 
       const revokeResponse = await context.app.inject({
         method: 'DELETE',
-        url: `/api/v1/auth/sessions/${sessionARow!.id}`,
+        url: `/api/v1/auth/sessions/${sessionARow!.sessionId}`,
         headers: {
           authorization: `Bearer ${sessionB.accessToken}`,
         },
@@ -839,14 +938,14 @@ describe('Auth session security (e2e)', () => {
       });
       expect(sessionsAfterRevoke.statusCode).toBe(200);
       const activeSessionIds = (sessionsAfterRevoke.json() as Array<{ id: number }>).map((session) => session.id);
-      expect(activeSessionIds).toContain(sessionBRow!.id);
-      expect(activeSessionIds).not.toContain(sessionARow!.id);
+      expect(activeSessionIds).toContain(sessionBRow!.sessionId);
+      expect(activeSessionIds).not.toContain(sessionARow!.sessionId);
 
       const otherUser = await createLocalUser(context.db, { password: 'OtherPass123' });
       const otherSession = await login(context.app, otherUser.username, otherUser.password);
       const forbiddenResponse = await context.app.inject({
         method: 'DELETE',
-        url: `/api/v1/auth/sessions/${sessionBRow!.id}`,
+        url: `/api/v1/auth/sessions/${sessionBRow!.sessionId}`,
         headers: {
           authorization: `Bearer ${otherSession.accessToken}`,
         },
@@ -879,6 +978,39 @@ describe('Auth session security (e2e)', () => {
         },
       });
       expect(revokedSessionRefresh.statusCode).toBe(401);
+    }, 15_000);
+
+    it('refuses the notification socket for a revoked session while its access token is still unexpired', async () => {
+      const owner = await createLocalUser(context.db, { password: 'SocketPass123' });
+      await context.db.insert(schema.userPermissions).values({ userId: owner.userId, permissionName: Permission.NotificationAccess });
+      const revoked = await login(context.app, owner.username, owner.password);
+      const kept = await login(context.app, owner.username, owner.password);
+      const revokedRow = await findRefreshTokenByRawToken(context.db, revoked.refreshToken);
+      const gateway = context.app.get(NotificationGateway);
+      const connect = async (token: string) => {
+        const client = { id: `socket-${randomUUID()}`, handshake: { auth: { token } }, data: {}, join: vi.fn(), emit: vi.fn(), disconnect: vi.fn() };
+        await gateway.handleConnection(client as never);
+        return client;
+      };
+
+      const before = await connect(revoked.accessToken);
+      expect(before.disconnect).not.toHaveBeenCalled();
+      expect(before.join).toHaveBeenCalledWith(`user:${owner.userId}`);
+
+      const revokeResponse = await context.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/auth/sessions/${revokedRow!.sessionId}`,
+        headers: { authorization: `Bearer ${kept.accessToken}` },
+      });
+      expect(revokeResponse.statusCode).toBe(204);
+
+      const after = await connect(revoked.accessToken);
+      expect(after.emit).toHaveBeenCalledWith(WS_UNAUTHORIZED_EVENT, { reason: 'invalid_token' });
+      expect(after.disconnect).toHaveBeenCalledTimes(1);
+      expect(after.join).not.toHaveBeenCalled();
+
+      const other = await connect(kept.accessToken);
+      expect(other.disconnect).not.toHaveBeenCalled();
     }, 15_000);
   });
 });

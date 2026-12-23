@@ -15,7 +15,7 @@ import type { MockedFunction } from 'vitest';
 
 import { formatSeriesIndex } from '../../common/utils/series-index-format.utils';
 import { makeUser } from '../../common/test-utils/make-user';
-import { KoreaderCatalogBooksQueryDto, KoreaderCatalogManifestQueryDto } from './dto/koreader-catalog-query.dto';
+import { KoreaderCatalogBooksQueryDto, KoreaderCatalogBooksSearchDto, KoreaderCatalogManifestQueryDto } from './dto/koreader-catalog-query.dto';
 import { KoreaderCatalogService } from './koreader-catalog.service';
 
 const mockCreateReadStream = createReadStream as MockedFunction<typeof createReadStream>;
@@ -864,6 +864,48 @@ describe('KoreaderCatalogService', () => {
     expect(res.nextUrl).toBe('/api/v1/koreader/plugin/catalog/books?page=3&size=12&sort=title');
   });
 
+  it('leaves out the excluded books and offers no GET links, which could not carry the exclusion', async () => {
+    const { service, opdsBookService } = makeService();
+    opdsBookService.getBooksPage.mockResolvedValue({ total: 50, entries: [] });
+    const user = makeUser({ id: 4 });
+
+    const paged = await service.getBooksPage(
+      user,
+      Object.assign(new KoreaderCatalogBooksSearchDto(), { page: 2, size: 12, sort: 'title', libraryId: 3, excludeIds: [8, 9] }),
+    );
+    const offset = await service.getBooksPage(
+      user,
+      Object.assign(new KoreaderCatalogBooksSearchDto(), { offset: 12, size: 12, sort: 'title', excludeIds: [8, 9] }),
+    );
+
+    expect(opdsBookService.getBooksPage).toHaveBeenNthCalledWith(
+      1,
+      4,
+      'title_asc',
+      2,
+      12,
+      { libraryId: 3, excludeIds: [8, 9] },
+      false,
+      user.contentFilters,
+    );
+    expect(paged).toEqual(expect.objectContaining({ hasNext: true, hasPrevious: true, nextUrl: null, previousUrl: null }));
+    expect(offset).toEqual(expect.objectContaining({ offset: 12, hasNext: true, hasPrevious: true, nextUrl: null, previousUrl: null }));
+  });
+
+  it('treats an empty exclusion as no filter at all', async () => {
+    const { service, opdsBookService } = makeService();
+    opdsBookService.getBooksPage.mockResolvedValueOnce({ total: 50, entries: [] });
+    const user = makeUser({ id: 4 });
+
+    const res = await service.getBooksPage(
+      user,
+      Object.assign(new KoreaderCatalogBooksSearchDto(), { page: 2, size: 12, sort: 'title', excludeIds: [] }),
+    );
+
+    expect(opdsBookService.getBooksPage).toHaveBeenCalledWith(4, 'title_asc', 2, 12, {}, false, user.contentFilters);
+    expect(res.nextUrl).toBe('/api/v1/koreader/plugin/catalog/books?page=3&size=12&sort=title');
+  });
+
   it('maps explicit sort order to ascending/descending variants', async () => {
     const { service, opdsBookService } = makeService();
     const user = makeUser({ id: 11 });
@@ -876,6 +918,12 @@ describe('KoreaderCatalogService', () => {
 
     await service.getBooksPage(user, Object.assign(new KoreaderCatalogBooksQueryDto(), { sort: 'recently_read', order: 'asc' }));
     expect(opdsBookService.getBooksPage).toHaveBeenLastCalledWith(11, 'last_read_asc', 1, 20, {}, false, user.contentFilters);
+
+    await service.getBooksPage(user, Object.assign(new KoreaderCatalogBooksQueryDto(), { sort: 'published' }));
+    expect(opdsBookService.getBooksPage).toHaveBeenLastCalledWith(11, 'published_asc', 1, 20, {}, false, user.contentFilters);
+
+    await service.getBooksPage(user, Object.assign(new KoreaderCatalogBooksQueryDto(), { sort: 'published', order: 'desc' }));
+    expect(opdsBookService.getBooksPage).toHaveBeenLastCalledWith(11, 'published_desc', 1, 20, {}, false, user.contentFilters);
   });
 
   it('reports when a book was last opened, the newest across its files', async () => {
@@ -1222,6 +1270,15 @@ describe('KoreaderCatalogService', () => {
     organization.standaloneFileNamingPattern = '   ';
     const fallback = await service.getBookDetail(makeUser(), 10, 'device-1');
     expect(fallback.files[0]?.devicePath).toBe('Default/Dune.epub');
+  });
+
+  it('files a standalone book without an author under the default pattern by title alone', async () => {
+    const { service, bookService } = makeService();
+    bookService.getDetail.mockResolvedValue(makeDetail({ seriesId: null, seriesName: null, seriesIndex: null, authors: [] }));
+
+    const detail = await service.getBookDetail(makeUser(), 10);
+
+    expect(detail.files[0]?.devicePath).toBe('Standalone/Dune.epub');
   });
 
   it('streams thumbnails with access checks and etags', async () => {
@@ -2048,6 +2105,55 @@ describe('KoreaderCatalogService', () => {
       await expect(detailDevicePath(seriesIndex)).resolves.toBe(expected);
     });
 
+    it('uses the same indexed membership and work year for both manifest and detail paths', async () => {
+      const metadata = {
+        title: 'Men at Arms',
+        seriesName: 'Discworld',
+        seriesIndex: '15',
+        seriesMemberships: [
+          { seriesName: 'Discworld', seriesIndex: '15' },
+          { seriesName: 'City Watch', seriesIndex: '2' },
+        ],
+        originalPublishedYear: 1993,
+        publishedYear: 2013,
+      };
+      const { service, opdsBookService, bookService } = makeService({
+        ...seriesPattern,
+        seriesFileNamingPattern: '{series}/<{series[1]}/><{seriesIndex[1]} - >{title}< ({firstPublishedYear})>',
+      });
+      opdsBookService.getBookManifestPage.mockResolvedValueOnce({ rows: [makeManifestRow(metadata)], hasNext: false });
+      bookService.getDetail.mockResolvedValue(makeDetail(metadata));
+
+      const user = makeUser({ id: 7 });
+      const manifest = await service.getBulkManifest(user, makeQuery({ deviceId: 'device-1' }));
+      const detail = await service.getBookDetail(user, 10, 'device-1');
+      const expected = 'Discworld/City Watch/02 - Men at Arms (1993).epub';
+      expect(manifest.items[0]!.files[0]!.devicePath).toBe(expected);
+      expect(detail.files[0]?.devicePath).toBe(expected);
+    });
+
+    it('uses the volume of an issue for both manifest and detail paths', async () => {
+      const metadata = {
+        title: 'Knightfall',
+        seriesName: 'Batman',
+        seriesIndex: '17',
+        seriesMemberships: [{ seriesName: 'Batman', seriesIndex: '17', unit: 'issue' as const, volumeIndex: '2' }],
+      };
+      const { service, opdsBookService, bookService } = makeService({
+        ...seriesPattern,
+        seriesFileNamingPattern: '{series}/<Volume {volume}/>{seriesIndex} - {title}',
+      });
+      opdsBookService.getBookManifestPage.mockResolvedValueOnce({ rows: [makeManifestRow(metadata)], hasNext: false });
+      bookService.getDetail.mockResolvedValue(makeDetail(metadata));
+
+      const user = makeUser({ id: 7 });
+      const manifest = await service.getBulkManifest(user, makeQuery({ deviceId: 'device-1' }));
+      const detail = await service.getBookDetail(user, 10, 'device-1');
+      const expected = 'Batman/Volume 02/17 - Knightfall.epub';
+      expect(manifest.items[0]!.files[0]!.devicePath).toBe(expected);
+      expect(detail.files[0]?.devicePath).toBe(expected);
+    });
+
     it('pads only the whole part of a fractional index', async () => {
       await expect(manifestDevicePath('5.10')).resolves.toBe('Dune/05.10 - Dune.epub');
       await expect(detailDevicePath('5.10')).resolves.toBe('Dune/05.10 - Dune.epub');
@@ -2088,6 +2194,116 @@ describe('KoreaderCatalogService', () => {
 
       await expect(manifestDevicePath(seriesIndex, defaultOrganization)).resolves.toBe(expected);
       await expect(detailDevicePath(seriesIndex, defaultOrganization)).resolves.toBe(expected);
+    });
+  });
+
+  describe('device paths for variant requests', () => {
+    const organization = { fileNamingPattern: '{authors}/{title}', seriesFileNamingPattern: '', standaloneFileNamingPattern: '' };
+
+    function detailFile(id: number, narrated: boolean, role = 'content') {
+      return {
+        id,
+        format: 'epub',
+        role,
+        sizeBytes: 1234,
+        absolutePath: `/books/dune-${id}.epub`,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        filename: `dune-${id}.epub`,
+        durationSeconds: null,
+        mediaOverlay: narrated ? { available: true, durationSeconds: 100 } : null,
+      };
+    }
+
+    function manifestFile(id: number, narrated: boolean) {
+      return {
+        id,
+        format: 'epub',
+        mediaOverlayAvailable: narrated,
+        sizeBytes: 1234,
+        fileHash: `${id}-hash`,
+        filename: `dune-${id}.epub`,
+        contentVersion: new Date('2026-02-01T00:00:00.000Z'),
+      };
+    }
+
+    async function devicePaths(
+      variant: 'original' | 'audioless_epub' | undefined,
+      files: { id: number; narrated: boolean; role?: string }[],
+      overrides: Record<string, unknown> = {},
+      deviceOrganization: typeof organization | null = organization,
+    ) {
+      const { service, opdsBookService, bookService } = makeService(deviceOrganization);
+      const contentFiles = files.filter((file) => file.role !== 'supplement');
+      opdsBookService.getBookManifestPage.mockResolvedValueOnce({
+        rows: [makeManifestRow({ ...overrides, files: contentFiles.map((file) => manifestFile(file.id, file.narrated)) })],
+        hasNext: false,
+      });
+      bookService.getDetail.mockResolvedValueOnce(
+        makeDetail({ ...overrides, files: files.map((file) => detailFile(file.id, file.narrated, file.role)) }),
+      );
+
+      const [manifest, detail] = await Promise.all([
+        service.getBulkManifest(makeUser({ id: 7 }), makeQuery({ deviceId: 'device-1', variant })),
+        service.getBookDetail(makeUser({ id: 7 }), 10, 'device-1', variant),
+      ]);
+      const byId = (list: { id: number; devicePath: string }[]) => Object.fromEntries(list.map((file) => [file.id, file.devicePath]));
+      const detailPaths = byId(detail.files);
+      expect(byId(manifest.items[0]!.files)).toEqual(detailPaths);
+      return detailPaths;
+    }
+
+    it.each(['original', 'audioless_epub'] as const)('keeps the configured name for a plain EPUB requested as %s', async (variant) => {
+      await expect(devicePaths(variant, [{ id: 100, narrated: false }])).resolves.toEqual({ 100: 'Frank Herbert/Dune.epub' });
+    });
+
+    it('names a single-file book exactly as a request without a variant does', async () => {
+      const legacy = await devicePaths(undefined, [{ id: 100, narrated: false }], {}, null);
+
+      expect(legacy).toEqual({ 100: 'Series/Dune/01.00 - Dune.epub' });
+      await expect(devicePaths('original', [{ id: 100, narrated: false }], {}, null)).resolves.toEqual(legacy);
+      await expect(devicePaths('audioless_epub', [{ id: 100, narrated: false }], {}, null)).resolves.toEqual(legacy);
+    });
+
+    it('keeps the configured name for a narrated original and marks only its text-only copy', async () => {
+      await expect(devicePaths('original', [{ id: 100, narrated: true }])).resolves.toEqual({ 100: 'Frank Herbert/Dune.epub' });
+      await expect(devicePaths('audioless_epub', [{ id: 100, narrated: true }])).resolves.toEqual({
+        100: 'Frank Herbert/Dune - Text Only.epub',
+      });
+    });
+
+    it('keeps the configured name for the first same-format file and marks later ones by file id', async () => {
+      const files = [
+        { id: 101, narrated: true },
+        { id: 100, narrated: false },
+      ];
+
+      await expect(devicePaths('original', files)).resolves.toEqual({
+        100: 'Frank Herbert/Dune.epub',
+        101: 'Frank Herbert/Dune [101].epub',
+      });
+      await expect(devicePaths('audioless_epub', files)).resolves.toEqual({
+        100: 'Frank Herbert/Dune.epub',
+        101: 'Frank Herbert/Dune - Text Only [101].epub',
+      });
+    });
+
+    it('does not count a supplement of the same format as a sibling', async () => {
+      await expect(
+        devicePaths('original', [
+          { id: 99, narrated: false, role: 'supplement' },
+          { id: 100, narrated: false, role: 'primary' },
+        ]),
+      ).resolves.toEqual({ 100: 'Frank Herbert/Dune.epub' });
+    });
+
+    it('keeps a marked long name within the segment limit and distinct from the original', async () => {
+      const overrides = { title: 'Long Title '.repeat(30).trim() };
+      const original = (await devicePaths('original', [{ id: 100, narrated: true }], overrides))[100]!;
+      const textOnly = (await devicePaths('audioless_epub', [{ id: 100, narrated: true }], overrides))[100]!;
+
+      expect(textOnly).not.toBe(original);
+      expect(textOnly.endsWith('.epub')).toBe(true);
+      expect(Buffer.byteLength(textOnly.split('/').pop()!, 'utf8')).toBeLessThanOrEqual(255);
     });
   });
 

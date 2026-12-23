@@ -139,6 +139,28 @@ describe('useMetadataDiff', () => {
     expect(diff.buildPatch().formPatch.authors).toEqual(['Google Author'])
   })
 
+  it('keeps the ID and chosen fields when URL encoding makes the source link too long to save', () => {
+    const sourceUrl = new URL('https://example.test/' + '书'.repeat(300)).href
+    const diff = setup({ provider: 'douban', providerId: '42', title: 'First', sourceUrl })
+    diff.setField('title', 'use')
+    expect(diff.buildPatch().formPatch).toEqual({ title: 'First', externalProviderIds: { douban: '42' } })
+  })
+
+  it('never pairs an external record ID with a link from another result', () => {
+    const active = ref<MetadataCandidate | null>({ provider: 'douban', providerId: '42', title: 'First', sourceUrl: 'https://example.test/42' })
+    const diff = setup(active)
+    diff.setField('title', 'use')
+    expect(diff.buildPatch().formPatch).toMatchObject({
+      externalProviderIds: { douban: '42' },
+      externalProviderLinks: { douban: 'https://example.test/42' },
+    })
+    active.value = { provider: 'douban', providerId: '43', title: 'Second', pageCount: 412 }
+    diff.setField('pageCount', 'use')
+    const { formPatch } = diff.buildPatch()
+    expect(formPatch.externalProviderIds).toEqual({ douban: '43' })
+    expect(formPatch.externalProviderLinks?.douban).toBeUndefined()
+  })
+
   it('keeps picks from two results of the same provider apart', () => {
     const second: MetadataCandidate = { provider: 'google', providerId: 'g2', title: 'Second Edition', pageCount: 412 }
     const active = ref<MetadataCandidate | null>(google)
@@ -151,6 +173,28 @@ describe('useMetadataDiff', () => {
     expect(diff.buildPatch().formPatch).toMatchObject({ title: 'Google Title', pageCount: 412 })
     expect(diff.stagedByCandidate.value.get('google:g1')).toBe(1)
     expect(diff.stagedByCandidate.value.get('google:g2')).toBe(1)
+  })
+
+  it('offers the first published year as its own row and applies it as a number, leaving the published year alone', () => {
+    const hardcover: MetadataCandidate = { provider: 'hardcover', providerId: 'dune', originalPublishedYear: 1965, publishedYear: 2019 }
+    const diff = setup(hardcover, { current: { ...mockCurrent, originalPublishedYear: null } })
+
+    expect(field(diff, 'originalPublishedYear')).toMatchObject({ kind: 'fill', candidateDisplay: '1965', bookValue: '' })
+    diff.setField('originalPublishedYear', 'use')
+
+    const { formPatch } = diff.buildPatch()
+    expect(formPatch.originalPublishedYear).toBe(1965)
+    expect(formPatch).not.toHaveProperty('publishedYear')
+    expect(formPatch).not.toHaveProperty('publishedDate')
+  })
+
+  it('keeps a locked first published year out of the patch', () => {
+    const hardcover: MetadataCandidate = { provider: 'hardcover', providerId: 'dune', originalPublishedYear: 1965 }
+    const diff = setup(hardcover, { current: { ...mockCurrent, originalPublishedYear: 1966 }, lockedFields: ['originalPublishedYear'] })
+
+    expect(field(diff, 'originalPublishedYear')).toMatchObject({ kind: 'change', isLocked: true })
+    diff.setField('originalPublishedYear', 'use')
+    expect(diff.buildPatch().formPatch).not.toHaveProperty('originalPublishedYear')
   })
 
   it('stages a field from another result', () => {
@@ -423,6 +467,14 @@ describe('useMetadataDiff', () => {
     const diff = setup({ provider: 'google', providerId: 'c1', title: 'Comic', comicMetadata: { issueNumber: '42', volumeName: 'Volume 1' } })
 
     expect(field(diff, 'comicIssueNumber')).toMatchObject({ candidateDisplay: '42', kind: 'fill' })
+  })
+
+  it('keeps stored comic metadata available when the result provides none', () => {
+    const current = { ...mockCurrent, comicMetadata: { issueNumber: '42', pencillers: ['Mara Chen'] } }
+    const diff = setup(google, { current })
+
+    expect(field(diff, 'comicIssueNumber')).toMatchObject({ bookValue: '42', kind: 'missing', hasDiff: false })
+    expect(field(diff, 'comicPencillers')).toMatchObject({ bookList: ['Mara Chen'], kind: 'missing', hasDiff: false })
   })
 
   it('marks locked fields and prevents them from being picked', () => {

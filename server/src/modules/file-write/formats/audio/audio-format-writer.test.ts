@@ -1,3 +1,5 @@
+import type { Mock } from 'vitest';
+
 import {
   AudioFormatWriter,
   FlacAudioFormatWriter,
@@ -36,6 +38,24 @@ describe('AudioFormatWriter', () => {
 
     expect(result).toEqual(expect.objectContaining({ status: 'skipped', fieldsWritten: ['title', 'coverBytes'], reason: 'dry-run' }));
     expect(embedder.embedMetadata).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [['publishedYear', 'publishedDate'] as const, 'month' as const, '1928-07'],
+    [['publishedDate'] as const, 'month' as const, '1928-07'],
+    [['publishedYear', 'publishedDate'] as const, 'day' as const, '1928-07-01'],
+  ])('writes the date of %o known to the %s as %s', async (fields, publishedDatePrecision, date) => {
+    const { writer, embedder } = makeWriter('mp3');
+
+    await writer.write(
+      '/books/audio/issue.mp3',
+      { publishedDate: '1928-07-01', publishedDatePrecision, publishedYear: 1928 },
+      { dryRun: false, fieldMask: new Set(fields) },
+    );
+
+    const written = JSON.stringify((embedder.embedMetadata as Mock).mock.calls[0]);
+    expect(written).toContain(`"${date}"`);
+    if (publishedDatePrecision === 'month') expect(written).not.toContain('1928-07-01');
   });
 
   it('embeds modern audiobook tags and returns success', async () => {
@@ -170,6 +190,49 @@ describe('AudioFormatWriter', () => {
     await writer.write('/books/audio/book.flac', { title: 'Book', coverBytes: null }, { dryRun: false, fieldMask: new Set(['title', 'coverBytes']) });
 
     expect(embedder.embedMetadata).toHaveBeenCalledWith('/books/audio/book.flac', 'flac', expect.objectContaining({ coverBytes: null }));
+  });
+
+  it('writes only the chapters when a chapter write passes them with an empty field mask', async () => {
+    const { writer, embedder } = makeWriter('m4b');
+    const chapters = [
+      { title: 'One', startMs: 0, endMs: 1_000 },
+      { title: 'Two', startMs: 1_000, endMs: 2_000 },
+    ];
+
+    const result = await writer.write('/books/audio/Part 1.m4b', {}, { dryRun: false, fieldMask: new Set(), chapters });
+
+    expect(result).toEqual(expect.objectContaining({ status: 'success', fieldsWritten: ['chapters'] }));
+    expect(embedder.embedMetadata).toHaveBeenCalledWith('/books/audio/Part 1.m4b', 'm4b', { coverBytes: null, metadata: [], chapters });
+  });
+
+  it('lists the chapters after the tags written alongside them', async () => {
+    const { writer } = makeWriter('mp3');
+
+    const result = await writer.write(
+      '/books/audio/book.mp3',
+      { title: 'Dune' },
+      { dryRun: false, fieldMask: new Set(['title']), chapters: [{ title: 'One', startMs: 0, endMs: 1_000 }] },
+    );
+
+    expect(result.fieldsWritten).toEqual(['title', 'chapters']);
+  });
+
+  it('reports chapters for a dry run without touching the file', async () => {
+    const { writer, embedder } = makeWriter('m4b');
+
+    const result = await writer.write('/books/audio/book.m4b', {}, { dryRun: true, fieldMask: new Set(), chapters: [] });
+
+    expect(result).toEqual(expect.objectContaining({ status: 'skipped', reason: 'dry-run', fieldsWritten: ['chapters'] }));
+    expect(embedder.embedMetadata).not.toHaveBeenCalled();
+  });
+
+  it('passes no chapters on an ordinary metadata write, so the file keeps its own', async () => {
+    const { writer, embedder } = makeWriter('m4b');
+
+    const result = await writer.write('/books/audio/book.m4b', { title: 'Dune' }, { dryRun: false, fieldMask: new Set(['title']) });
+
+    expect(result.fieldsWritten).toEqual(['title']);
+    expect(embedder.embedMetadata).toHaveBeenCalledWith('/books/audio/book.m4b', 'm4b', expect.objectContaining({ chapters: null }));
   });
 
   describe('track argument snapshots', () => {

@@ -46,6 +46,8 @@ type ListAuthorBooksParams = {
   order: SortDirection
   libraryId?: number | null
   collapseSeries?: boolean
+  /** Folds linked editions into one card. Servers without editions support reject it. */
+  collapseLinked?: boolean
 }
 
 export type UpdateAuthorPayload = AuthorFactsPayload & {
@@ -59,11 +61,13 @@ export type AuthorMetadataMatchPayload = {
   providerId: string
 }
 
-/** Carries the status so the picker can tell "no such author" (404) from a provider outage (503). */
+export const AUTHOR_METADATA_PROVIDER_UNAVAILABLE = 'AUTHOR_METADATA_PROVIDER_UNAVAILABLE'
+
 export class AuthorMetadataMatchError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly errorCode?: string,
   ) {
     super(message)
     this.name = 'AuthorMetadataMatchError'
@@ -181,6 +185,7 @@ export async function fetchAuthorBooks(authorId: number, params: ListAuthorBooks
     order: params.order,
     libraryId: params.libraryId ?? undefined,
     collapseSeries: params.collapseSeries ? 'true' : undefined,
+    collapseLinked: params.collapseLinked ? 'true' : undefined,
   })
 
   const res = await api(`/api/v1/authors/${authorId}/books${query}`)
@@ -304,59 +309,22 @@ export async function streamAuthorMetadataCandidates(
   }
 }
 
-export async function bulkRefreshAuthorsMetadata(
-  authorIds: number[],
-  onProgress?: (event: BulkAuthorMetadataRefreshEvent) => void,
-  options: IgnoreCacheOptions = {},
-): Promise<BulkAuthorMetadataRefreshResult> {
-  if (authorIds.length === 0) {
-    return { processed: 0, failed: 0, updated: 0 }
-  }
+/** What a bulk author refresh streams: one event per author, then the summary. */
+export type BulkAuthorMetadataRefreshStreamEvent =
+  (BulkAuthorMetadataRefreshEvent & { done?: false }) | (BulkAuthorMetadataRefreshResult & { done: true })
 
-  const res = await api('/api/v1/authors/bulk-refresh-metadata', {
+/**
+ * Starts refreshing several authors as a bulk run on the server. The response streams one
+ * `BulkAuthorMetadataRefreshStreamEvent` per author and then the summary, and names the run in its
+ * `X-Bulk-Run-Id` header. Aborting `signal` only stops reading: the run goes on.
+ */
+export function startBulkAuthorsMetadataRefresh(authorIds: number[], options: IgnoreCacheOptions = {}, signal?: AbortSignal): Promise<Response> {
+  return api('/api/v1/authors/bulk-refresh-metadata', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(withIgnoreCache({ authorIds }, options)),
+    signal,
   })
-  if (!res.ok || !res.body) throw new Error('Failed to refresh author metadata')
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let summary: BulkAuthorMetadataRefreshResult = { processed: 0, failed: 0, updated: 0 }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-
-    for (const line of decoder.decode(value, { stream: true }).split('\n')) {
-      if (!line.startsWith('data: ')) continue
-      try {
-        const payload = JSON.parse(line.slice(6)) as
-          (BulkAuthorMetadataRefreshEvent & { done?: false }) | (BulkAuthorMetadataRefreshResult & { done: true })
-
-        if ('done' in payload && payload.done) {
-          summary = {
-            processed: payload.processed,
-            failed: payload.failed,
-            updated: payload.updated,
-          }
-          continue
-        }
-
-        onProgress?.({
-          authorId: payload.authorId,
-          updated: payload.updated,
-          imageUpdated: payload.imageUpdated,
-          imageUrl: payload.imageUrl,
-          error: payload.error,
-        })
-      } catch {
-        // Ignore malformed SSE payloads
-      }
-    }
-  }
-
-  return summary
 }
 
 /** One provider's person by id; null when the id matches nobody. The cache marker comes back beside it. */
@@ -371,8 +339,10 @@ export async function lookupAuthorMetadata(
     cache: options.cache === METADATA_CACHE_REFRESH ? METADATA_CACHE_REFRESH : undefined,
   })
   const res = await api(`/api/v1/authors/metadata/lookup${query}`, { signal: options.signal })
-  if (!res.ok) throw new AuthorMetadataMatchError(res.status, 'Failed to look up author metadata')
-  // A lookup that matched nobody answers 200 with an empty body.
+  if (!res.ok) {
+    const body: { errorCode?: string } | null = await res.json().catch(() => null)
+    throw new AuthorMetadataMatchError(res.status, 'Failed to look up author metadata', body?.errorCode)
+  }
   const text = await res.text()
   if (!text) return null
   const event = JSON.parse(text) as AuthorMetadataSearchCandidateEvent | null

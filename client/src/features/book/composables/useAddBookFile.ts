@@ -1,8 +1,11 @@
 import { computed, ref } from 'vue'
 import { getValidToken } from '@/lib/api'
-import { UPLOAD_SUPPORTED_FORMATS } from '@bookorbit/types'
-import { uploadViaSession } from '@/features/upload/uploadSession'
+import { isSamePick, PackagedEpub, PackagedEpubError, packForUpload } from '@/lib/packaged-epub'
+import { cancelUploadSession, explainUploadFailure, needsUploadSession, uploadWithSession, type UploadFailure } from '@/lib/upload-session'
+import { createUuid } from '@/lib/uuid'
+import { UPLOAD_SUPPORTED_FORMATS, type AddBookFileResult } from '@bookorbit/types'
 import { useAppInfo } from '@/features/settings/composables/useAppInfo'
+import { i18n } from '@/i18n'
 
 export const SUPPORTED_FORMATS: readonly string[] = UPLOAD_SUPPORTED_FORMATS
 export const SUPPORTED_FORMATS_ACCEPT = SUPPORTED_FORMATS.map((f) => `.${f}`).join(',')
@@ -13,44 +16,143 @@ export type FileUploadStatus = 'pending' | 'uploading' | 'done' | 'error'
 export interface BookFileUploadItem {
   id: string
   file: File
+  /** The one file made of an EPUB folder, which is what gets sent. */
+  packed?: File
   status: FileUploadStatus
   progress: number
   error?: string
+  result?: AddBookFileResult
   validationError?: boolean
+  /** Kept across retries, so a retried large file carries on from the bytes the server already has. */
+  resumeKey: string
+  /** A large file's unfinished session, cancelled when the file is removed from the list. */
+  uploadSessionId?: string
 }
 
 const UPLOAD_CONCURRENCY = 3
+
+function uploadLimitBytes(): number {
+  return useAppInfo().maxUploadSizeMb.value * 1024 * 1024
+}
+
+function tooLargeMessage(): string {
+  return `File exceeds the ${useAppInfo().maxUploadSizeMb.value} MB limit`
+}
 
 function validateFile(file: File): string | null {
   const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
   if (!SUPPORTED_FORMATS.includes(ext)) {
     return `Unsupported type .${ext}. Allowed: ${SUPPORTED_FORMATS.join(', ')}`
   }
-  const { maxUploadSizeMb } = useAppInfo()
-  const limitBytes = maxUploadSizeMb.value * 1024 * 1024
-  if (file.size > limitBytes) {
-    return `File exceeds the ${maxUploadSizeMb.value} MB limit`
-  }
+  if (file.size > uploadLimitBytes()) return tooLargeMessage()
   return null
 }
 
-async function uploadSingle(item: BookFileUploadItem, bookId: number): Promise<void> {
+function failureMessage(failure: UploadFailure): string {
+  if (failure.kind === 'network') return 'Network error'
+  if (failure.kind === 'unreadable') return i18n.global.t('common.uploadErrors.unreadable')
+  return failure.message ?? `Upload failed (${failure.status})`
+}
+
+/** Why an EPUB folder could not be made into one file. */
+function packingMessage(error: unknown): string {
+  const problem = error instanceof PackagedEpubError ? error.problem : 'unreadable'
+  if (problem === 'tooLarge') return tooLargeMessage()
+  if (problem === 'incomplete') return i18n.global.t('common.uploadErrors.incompleteEpub')
+  return failureMessage({ kind: problem })
+}
+
+async function uploadInSession(item: BookFileUploadItem, file: File, bookId: number): Promise<void> {
   item.status = 'uploading'
   item.progress = 0
-  try {
-    await uploadViaSession({
-      file: item.file,
-      target: { kind: 'existing_book', bookId },
-      onProgress: (percent) => {
-        item.progress = percent
-      },
-    })
+  const outcome = await uploadWithSession({
+    file,
+    target: { kind: 'existing_book', bookId },
+    resumeKey: item.resumeKey,
+    onProgress: (fraction) => {
+      item.progress = Math.round(fraction * 100)
+    },
+  })
+  if (outcome.ok) {
     item.status = 'done'
     item.progress = 100
-  } catch (err) {
-    item.status = 'error'
-    item.error = err instanceof Error ? err.message : 'Upload failed'
+    item.uploadSessionId = undefined
+    return
   }
+  item.status = 'error'
+  item.error = failureMessage(outcome.failure)
+  item.uploadSessionId = outcome.sessionId ?? undefined
+}
+
+function releaseSessions(items: BookFileUploadItem[]) {
+  for (const item of items) {
+    if (item.status === 'error' && item.uploadSessionId) cancelUploadSession(item.uploadSessionId)
+  }
+}
+
+async function uploadSingle(item: BookFileUploadItem, bookId: number): Promise<void> {
+  let file = item.file
+  if (file instanceof PackagedEpub) {
+    item.status = 'uploading'
+    item.progress = 0
+    try {
+      file = await packForUpload(item, uploadLimitBytes())
+    } catch (error) {
+      item.status = 'error'
+      item.error = packingMessage(error)
+      item.validationError = error instanceof PackagedEpubError && (error.problem === 'tooLarge' || error.problem === 'incomplete')
+      return
+    }
+  }
+  if (needsUploadSession(file)) return uploadInSession(item, file, bookId)
+  const token = await getValidToken()
+  return new Promise((resolve) => {
+    const formData = new FormData()
+    formData.append('file', file)
+
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/v1/books/${bookId}/files`)
+
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        item.progress = Math.round((e.loaded / e.total) * 100)
+      }
+    }
+
+    xhr.onload = () => {
+      if (xhr.status === 201) {
+        item.status = 'done'
+        item.progress = 100
+        try {
+          item.result = JSON.parse(xhr.responseText) as AddBookFileResult
+        } catch {
+          // result is optional — upload still counts as done
+        }
+      } else {
+        item.status = 'error'
+        try {
+          const body = JSON.parse(xhr.responseText)
+          item.error = body.message ?? 'Upload failed'
+        } catch {
+          item.error = `Upload failed (${xhr.status})`
+        }
+      }
+      resolve()
+    }
+
+    xhr.onerror = () => {
+      void explainUploadFailure({ kind: 'network' }, file).then((failure) => {
+        item.status = 'error'
+        item.error = failureMessage(failure)
+        resolve()
+      })
+    }
+
+    item.status = 'uploading'
+    xhr.send(formData)
+  })
 }
 
 async function triggerRename(bookId: number): Promise<void> {
@@ -73,21 +175,23 @@ export function useAddBookFile() {
 
   function addFiles(incoming: File[]) {
     for (const file of incoming) {
-      if (files.value.some((f) => f.file.name === file.name && f.file.size === file.size)) continue
+      if (files.value.some((f) => isSamePick(f.file, file))) continue
 
       const error = validateFile(file)
       files.value.push({
-        id: `${file.name}-${file.size}-${file.lastModified}`,
+        id: createUuid(),
         file,
         status: error ? 'error' : 'pending',
         progress: 0,
         error: error ?? undefined,
         validationError: error !== null,
+        resumeKey: createUuid(),
       })
     }
   }
 
   function removeFile(id: string) {
+    releaseSessions(files.value.filter((f) => f.id === id))
     files.value = files.value.filter((f) => f.id !== id)
   }
 
@@ -100,6 +204,7 @@ export function useAddBookFile() {
   }
 
   function reset() {
+    releaseSessions(files.value)
     files.value = []
   }
 

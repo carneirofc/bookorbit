@@ -16,6 +16,7 @@ local util = require("util")
 
 local TransferPolicy = require("bookorbit_transfer_policy")
 local TransferProgress = require("bookorbit_transfer_progress")
+local WifiSession = require("bookorbit_wifi_session")
 local Proxy = require("bookorbit_proxy")
 
 local MAX_BODY_BYTES = 900 * 1024 -- stays under the server's 1 MiB body limit
@@ -351,6 +352,7 @@ function BookOrbitApi:runInSubprocess(fn, trap_widget)
     local Trapper = require("ui/trapper")
     -- An unmounted widget lets Trapper poll without intercepting reader input.
     local widget = trap_widget or {}
+    local release = WifiSession.hold()
     local completed, encoded = Trapper:dismissableRunInSubprocess(function()
         self.subprocess_depth = (self.subprocess_depth or 0) + 1
         local ok, body, err, errbody = pcall(fn)
@@ -360,6 +362,7 @@ function BookOrbitApi:runInSubprocess(fn, trap_widget)
         end
         return encodeSubprocessResult(body, err, errbody)
     end, widget, true)
+    release()
     if type(widget) == "table" then widget.dismiss_callback = nil end
     if not completed then return false end
     local result, decode_err = decodeSubprocessResult(encoded)
@@ -383,21 +386,31 @@ function BookOrbitApi:request(method, path, body, extra_headers)
     return result.body, result.err, result.errbody
 end
 
-function BookOrbitApi:query(path, params)
-    if not params then return path end
+-- Params the catalog keeps for itself and never sends.
+local LOCAL_PARAMS = { on_device_filter = true, not_on_device_filter = true }
 
-    local keys = {}
-    for key, value in pairs(params) do
-        if key ~= "on_device_filter" and value ~= nil and value ~= "" then
+-- The params a request carries, every value as the string a query string holds.
+local function wireParams(params)
+    local wire, keys = {}, {}
+    for key, value in pairs(params or {}) do
+        if not LOCAL_PARAMS[key] and value ~= nil and value ~= "" then
+            wire[key] = tostring(value)
             table.insert(keys, key)
         end
     end
     table.sort(keys)
+    return wire, keys
+end
+
+function BookOrbitApi:query(path, params)
+    if not params then return path end
+
+    local wire, keys = wireParams(params)
     if #keys == 0 then return path end
 
     local parts = {}
     for _, key in ipairs(keys) do
-        table.insert(parts, util.urlEncode(key) .. "=" .. util.urlEncode(tostring(params[key])))
+        table.insert(parts, util.urlEncode(key) .. "=" .. util.urlEncode(wire[key]))
     end
     return path .. "?" .. table.concat(parts, "&")
 end
@@ -635,10 +648,26 @@ end
 
 -- Deprecated one-way upload, kept as fallback for pre-0.4 servers.
 function BookOrbitApi:uploadAnnotations(books)
-    return self:request("POST", "/koreader/plugin/annotations", self:withDevice({ books = books }))
+    local Sidecar = require("bookorbit_sidecar")
+    local legacy_books = {}
+    for _, book in ipairs(books) do
+        local changes = {}
+        for _, annotation in ipairs(book.annotations) do
+            table.insert(changes, Sidecar.legacyAnnotation(annotation))
+        end
+        table.insert(legacy_books, { hash = book.hash, annotations = changes })
+    end
+    return self:request("POST", "/koreader/plugin/annotations", self:withDevice({ books = legacy_books }))
 end
 
 function BookOrbitApi:exchangeAnnotations(books)
+    local content_bytes = 0
+    for _, book in ipairs(books) do
+        for _, annotation in ipairs(book.changes) do
+            content_bytes = content_bytes + #(annotation.text or "") + #(annotation.note or "")
+            if content_bytes > MAX_BODY_BYTES then return nil, "body_too_large" end
+        end
+    end
     return self:request("POST", "/koreader/plugin/annotations/exchange", self:withDevice({ books = books }))
 end
 
@@ -711,7 +740,13 @@ function BookOrbitApi:catalogSetRating(book_id, rating)
     return self:request("PUT", "/koreader/plugin/catalog/books/" .. tostring(book_id) .. "/rating", { rating = rating })
 end
 
+-- A list that leaves out books (excludeIds, every book on this device) goes as a
+-- body: the set can be far longer than a URL. Only servers advertising
+-- catalogBooksQuery have the route, and the catalog sets excludeIds only for them.
 function BookOrbitApi:catalogBooks(params)
+    if params and params.excludeIds ~= nil and params.excludeIds ~= "" then
+        return self:request("POST", "/koreader/plugin/catalog/books/query", (wireParams(params)))
+    end
     return self:request("GET", self:query("/koreader/plugin/catalog/books", params))
 end
 

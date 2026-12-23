@@ -15,7 +15,6 @@ describe('NotificationService', () => {
     deleteAllForUser: ReturnType<typeof vi.fn>;
     deleteOlderThan: ReturnType<typeof vi.fn>;
     findUserIdsWithLibraryAccess: ReturnType<typeof vi.fn>;
-    findUserIdsWithLibraryPermission: ReturnType<typeof vi.fn>;
     findUserIdsWithPermission: ReturnType<typeof vi.fn>;
     findAllActiveUserIds: ReturnType<typeof vi.fn>;
     findUserSettings: ReturnType<typeof vi.fn>;
@@ -42,7 +41,6 @@ describe('NotificationService', () => {
       deleteAllForUser: vi.fn(),
       deleteOlderThan: vi.fn(),
       findUserIdsWithLibraryAccess: vi.fn(),
-      findUserIdsWithLibraryPermission: vi.fn(),
       findUserIdsWithPermission: vi.fn(),
       findAllActiveUserIds: vi.fn(),
       findUserSettings: vi.fn(),
@@ -103,17 +101,6 @@ describe('NotificationService', () => {
       expect(gateway.emitNew).toHaveBeenCalledTimes(1);
     });
 
-    it.each([NotificationType.PodcastEpisodePublished, NotificationType.PodcastFeedUnhealthy, NotificationType.PodcastDownloadFailed])(
-      'ignores disabled podcast notification type %s',
-      async (type) => {
-        await service.notify(makePayload({ kind: 'all' }, { type }));
-
-        expect(repo.findAllActiveUserIds).not.toHaveBeenCalled();
-        expect(repo.insertOrCollapse).not.toHaveBeenCalled();
-        expect(gateway.emitNew).not.toHaveBeenCalled();
-      },
-    );
-
     it('resolves user IDs for "user" scope', async () => {
       repo.findUserSettings.mockResolvedValue(new Map());
       repo.insertOrCollapse.mockResolvedValue([makeInserted(42)]);
@@ -154,16 +141,6 @@ describe('NotificationService', () => {
       await service.notify(makePayload({ kind: 'permission', permission: Permission.NotificationAccess }));
 
       expect(repo.findUserIdsWithPermission).toHaveBeenCalledWith(Permission.NotificationAccess);
-    });
-
-    it('resolves user IDs that have both library access and the required permission', async () => {
-      repo.findUserIdsWithLibraryPermission.mockResolvedValue([30]);
-      repo.findUserSettings.mockResolvedValue(new Map());
-      repo.insertOrCollapse.mockResolvedValue([makeInserted(30)]);
-
-      await service.notify(makePayload({ kind: 'library_permission', libraryId: 5, permission: Permission.PodcastManageFeeds }));
-
-      expect(repo.findUserIdsWithLibraryPermission).toHaveBeenCalledWith(5, Permission.PodcastManageFeeds);
     });
 
     it('resolves user IDs for "all" scope', async () => {
@@ -391,7 +368,7 @@ describe('NotificationService', () => {
 
       const result = await service.list(42, 20, 0);
 
-      expect(repo.findByUser).toHaveBeenCalledWith(42, 20, 0);
+      expect(repo.findByUser).toHaveBeenCalledWith(42, 20, 0, false);
       expect(result.total).toBe(1);
       expect(result.items[0]).toEqual({
         id: 1,
@@ -487,10 +464,25 @@ describe('NotificationService', () => {
 
       await service.clearAll(42);
 
-      expect(repo.deleteAllForUser).toHaveBeenCalledWith(42);
+      expect(repo.deleteAllForUser).toHaveBeenCalledWith(42, {});
       expect(gateway.emitCountUpdate).toHaveBeenCalledWith(42, 0);
       expect(gateway.emitCleared).toHaveBeenCalledWith(42);
     });
+
+    it.each([{ readOnly: true }, { updatedThrough: new Date('2026-01-01T00:00:00.000Z') }])(
+      'asks open tabs to reload instead of emptying after a partial clear %o',
+      async (filter) => {
+        repo.deleteAllForUser.mockResolvedValue(1);
+        repo.countUnread.mockResolvedValue(3);
+
+        await service.clearAll(42, filter);
+
+        expect(repo.deleteAllForUser).toHaveBeenCalledWith(42, filter);
+        expect(gateway.emitCountUpdate).toHaveBeenCalledWith(42, 3);
+        expect(gateway.emitRefresh).toHaveBeenCalledWith(42);
+        expect(gateway.emitCleared).not.toHaveBeenCalled();
+      },
+    );
   });
 
   // ---------- getUnreadCount() ----------

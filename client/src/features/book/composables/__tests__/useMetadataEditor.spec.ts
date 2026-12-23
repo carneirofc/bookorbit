@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MetadataProviderKey, type BookDetail } from '@bookorbit/types'
-import { useMetadataEditor } from '../useMetadataEditor'
+import { normalizeSeriesMemberships, useMetadataEditor } from '../useMetadataEditor'
 
 const apiMock = vi.hoisted(() => vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>>())
 
@@ -83,6 +83,35 @@ describe('useMetadataEditor', () => {
     apiMock.mockReset()
   })
 
+  it('previews a new automatic Sort Title without submitting an override on a normal save', async () => {
+    const book = makeBook({ title: 'The Hobbit', sortTitle: 'Hobbit, The', sortTitleSource: 'auto', sortTitleLanguage: 'en' })
+    apiMock.mockResolvedValue({ ok: true, json: async () => book })
+
+    const { load, form, sortTitle, save } = useMetadataEditor()
+    load(book)
+    form.title = 'The Return'
+    expect(sortTitle.value).toEqual({ text: 'Return, The', source: 'auto', language: 'en' })
+    await save(book.id, [])
+
+    expect(JSON.parse(String(apiMock.mock.calls[0]?.[1]?.body)).metadata).toEqual({ title: 'The Return' })
+  })
+
+  it('submits an explicit reset as null and previews the automatic name', async () => {
+    const book = makeBook({ title: 'The Hobbit', sortTitle: 'Middle-earth 1', sortTitleSource: 'manual' })
+    apiMock.mockResolvedValue({ ok: true, json: async () => ({ ...book, sortTitle: 'Hobbit, The', sortTitleSource: 'auto' }) })
+
+    const { load, resetSortTitle, sortTitle, save, isDirty } = useMetadataEditor()
+    load(book)
+    resetSortTitle()
+    expect(sortTitle.value).toEqual({ text: 'Hobbit, The', source: 'auto', language: 'en' })
+    expect(isDirty.value).toBe(true)
+    await save(book.id, [])
+
+    expect(apiMock.mock.calls[0]?.[0]).toBe('/api/v1/books/1/metadata-and-locks')
+    expect(JSON.parse(String(apiMock.mock.calls[0]?.[1]?.body)).metadata).toEqual({ sortTitle: null })
+    expect(isDirty.value).toBe(false)
+  })
+
   it('omits audioMetadata when book has no audio files', async () => {
     const book = makeBook()
     apiMock.mockResolvedValue({ ok: true, json: async () => book })
@@ -133,6 +162,73 @@ describe('useMetadataEditor', () => {
     })
   })
 
+  it('edits narrators but not duration or abridged on a read-along EPUB with no audio files', async () => {
+    const book = makeBook({
+      files: [
+        {
+          id: 11,
+          format: 'epub',
+          role: 'primary',
+          sizeBytes: 10,
+          absolutePath: '/books/test.epub',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          filename: 'test.epub',
+          durationSeconds: null,
+          mediaOverlay: { available: true, durationSeconds: 3600 },
+        },
+      ],
+    })
+    apiMock.mockResolvedValue({ ok: true, json: async () => book })
+
+    const { form, includeAudioMetadata, includeNarrators, load, save } = useMetadataEditor()
+    load(book)
+    expect(includeNarrators.value).toBe(true)
+    expect(includeAudioMetadata.value).toBe(false)
+
+    form.narrators = ['Narrator One']
+    form.durationSeconds = 3600
+    form.abridged = true
+    await save(book.id, [])
+
+    const [, req] = apiMock.mock.calls[0] as [string, RequestInit]
+    const payload = JSON.parse(String(req.body)) as { metadata: { audioMetadata?: Record<string, unknown> } }
+    expect(payload.metadata.audioMetadata).toEqual({ narrators: ['Narrator One'] })
+  })
+
+  it('keeps narrators editable on a plain EPUB that already has them', () => {
+    const book = makeBook({
+      audioMetadata: {
+        narrators: [{ id: 2, name: 'Narrator One', sortName: null, displayOrder: 0 }],
+        durationSeconds: null,
+        abridged: false,
+        chapters: null,
+      },
+    })
+
+    const { form, includeAudioMetadata, includeNarrators, load } = useMetadataEditor()
+    load(book)
+
+    expect(form.narrators).toEqual(['Narrator One'])
+    expect(includeNarrators.value).toBe(true)
+    expect(includeAudioMetadata.value).toBe(false)
+  })
+
+  it('leaves narrators out for a plain EPUB without any', async () => {
+    const book = makeBook()
+    apiMock.mockResolvedValue({ ok: true, json: async () => book })
+
+    const { form, includeNarrators, load, save } = useMetadataEditor()
+    load(book)
+    expect(includeNarrators.value).toBe(false)
+
+    form.narrators = ['Narrator One']
+    await save(book.id, [])
+
+    const [, req] = apiMock.mock.calls[0] as [string, RequestInit]
+    const { metadata } = JSON.parse(String(req.body)) as { metadata: Record<string, unknown> }
+    expect(metadata.audioMetadata).toBeUndefined()
+  })
+
   it('sends only changed fields in the metadata payload', async () => {
     const book = makeBook({ title: 'Original Title', publisher: 'Original Publisher' })
     apiMock.mockResolvedValue({ ok: true, json: async () => book })
@@ -149,6 +245,130 @@ describe('useMetadataEditor', () => {
       metadata: { publisher: 'Updated Publisher' },
       lockedFields: [],
     })
+  })
+
+  describe('series unit', () => {
+    const memberships = [
+      {
+        seriesId: 7,
+        seriesName: 'Harbor of Lanterns',
+        seriesIndex: '87',
+        unit: 'chapter' as const,
+        volumeIndex: '9',
+        displayOrder: 0,
+        expectedBookCount: null,
+      },
+      { seriesId: 8, seriesName: 'Lantern Tales', seriesIndex: '2', unit: null, volumeIndex: null, displayOrder: 1, expectedBookCount: 4 },
+    ]
+
+    async function savedMemberships(edit: (form: ReturnType<typeof useMetadataEditor>['form']) => void) {
+      const book = makeBook({ seriesName: 'Harbor of Lanterns', seriesIndex: '87', seriesMemberships: memberships })
+      apiMock.mockResolvedValue({ ok: true, json: async () => book })
+      const editor = useMetadataEditor()
+      editor.load(book)
+      edit(editor.form)
+      await editor.save(book.id, [])
+      const [, req] = apiMock.mock.calls[0] as [string, RequestInit]
+      return (JSON.parse(String(req.body)) as { metadata: Record<string, unknown> }).metadata.seriesMemberships
+    }
+
+    it('loads each membership with its unit', () => {
+      const editor = useMetadataEditor()
+      editor.load(makeBook({ seriesName: 'Harbor of Lanterns', seriesIndex: '87', seriesMemberships: memberships }))
+
+      expect(editor.form.seriesMemberships.map((membership) => membership.unit)).toEqual(['chapter', null])
+    })
+
+    it('sends a changed unit with every membership, keeping the unchanged ones', async () => {
+      const sent = await savedMemberships((form) => {
+        form.seriesMemberships = form.seriesMemberships.map((membership, index) => (index === 1 ? { ...membership, unit: 'volume' } : membership))
+      })
+
+      expect(sent).toEqual([
+        { seriesName: 'Harbor of Lanterns', seriesIndex: '87', expectedBookCount: null, unit: 'chapter', volumeIndex: '9' },
+        { seriesName: 'Lantern Tales', seriesIndex: '2', expectedBookCount: 4, unit: 'volume', volumeIndex: null },
+      ])
+    })
+
+    it('sends null to clear a unit', async () => {
+      const sent = await savedMemberships((form) => {
+        form.seriesMemberships = form.seriesMemberships.map((membership, index) => (index === 0 ? { ...membership, unit: null } : membership))
+      })
+
+      expect(sent).toEqual([
+        { seriesName: 'Harbor of Lanterns', seriesIndex: '87', expectedBookCount: null, unit: null, volumeIndex: null },
+        { seriesName: 'Lantern Tales', seriesIndex: '2', expectedBookCount: 4, unit: null, volumeIndex: null },
+      ])
+    })
+
+    it('carries the unit when only the position changes', async () => {
+      const sent = await savedMemberships((form) => {
+        form.seriesMemberships = form.seriesMemberships.map((membership, index) => (index === 0 ? { ...membership, seriesIndex: '88' } : membership))
+      })
+
+      expect(sent).toEqual([
+        { seriesName: 'Harbor of Lanterns', seriesIndex: '88', expectedBookCount: null, unit: 'chapter', volumeIndex: '9' },
+        { seriesName: 'Lantern Tales', seriesIndex: '2', expectedBookCount: 4, unit: null, volumeIndex: null },
+      ])
+    })
+
+    it('sends a changed volume number with the chapter it belongs to', async () => {
+      const sent = await savedMemberships((form) => {
+        form.seriesMemberships = form.seriesMemberships.map((membership, index) => (index === 0 ? { ...membership, volumeIndex: '10' } : membership))
+      })
+
+      expect(sent).toEqual([
+        { seriesName: 'Harbor of Lanterns', seriesIndex: '87', expectedBookCount: null, unit: 'chapter', volumeIndex: '10' },
+        { seriesName: 'Lantern Tales', seriesIndex: '2', expectedBookCount: 4, unit: null, volumeIndex: null },
+      ])
+    })
+
+    it('sends no memberships when nothing about them changed', async () => {
+      const sent = await savedMemberships((form) => {
+        form.title = 'Embers'
+      })
+
+      expect(sent).toBeUndefined()
+    })
+  })
+
+  describe('normalizeSeriesMemberships', () => {
+    it('leaves out a unit nothing set, so bulk edit keeps each saved unit', () => {
+      expect(normalizeSeriesMemberships([{ seriesName: ' Dune ', seriesIndex: '1', expectedBookCount: null }])).toEqual([
+        { seriesName: 'Dune', seriesIndex: '1', expectedBookCount: null },
+      ])
+      expect(normalizeSeriesMemberships([{ seriesName: 'Dune', seriesIndex: '1', expectedBookCount: null, unit: null }])).toEqual([
+        { seriesName: 'Dune', seriesIndex: '1', expectedBookCount: null, unit: null },
+      ])
+    })
+  })
+
+  it('loads and saves the edition name and first published year with their locks', async () => {
+    const book = makeBook({ editionName: 'Full Cast', originalPublishedYear: null, publishedYear: 2019, publishedDate: '2019-05-01' })
+    apiMock.mockResolvedValue({ ok: true, json: async () => book })
+
+    const { form, load, save } = useMetadataEditor()
+    load(book)
+    expect(form.editionName).toBe('Full Cast')
+    expect(form.originalPublishedYear).toBeNull()
+    form.editionName = '25th Anniversary'
+    form.originalPublishedYear = 1965
+    await save(book.id, ['editionName', 'originalPublishedYear'])
+
+    const [, req] = apiMock.mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(String(req.body))).toEqual({
+      metadata: { editionName: '25th Anniversary', originalPublishedYear: 1965 },
+      lockedFields: ['editionName', 'originalPublishedYear'],
+    })
+  })
+
+  it('reads a book from an older server without the edition fields as unset', () => {
+    const { form, load, isDirty } = useMetadataEditor()
+    load(makeBook())
+
+    expect(form.editionName).toBeNull()
+    expect(form.originalPublishedYear).toBeNull()
+    expect(isDirty.value).toBe(false)
   })
 
   it('sends only changed custom metadata values in the metadata payload', async () => {
@@ -499,5 +719,71 @@ describe('useMetadataEditor', () => {
     await save(book.id, [])
 
     expect(error.value).toBeNull()
+  })
+
+  describe('for an issue of a magazine', () => {
+    const issue = {
+      date: '1930-12-01',
+      precision: 'month',
+      endDate: null,
+      number: '57',
+      numberEnd: null,
+      volume: null,
+      label: null,
+      special: false,
+    } as const
+    const magazine = {
+      seriesId: 191,
+      seriesName: 'Amazing Stories',
+      seriesIndex: '57',
+      unit: 'issue',
+      volumeIndex: null,
+      displayOrder: 0,
+      expectedBookCount: null,
+      kind: 'periodical',
+    } as const
+
+    it('sends one issue date and never a day or a year of its own', async () => {
+      apiMock.mockResolvedValue({ ok: true, json: async () => ({ book: makeBook() }) })
+      const editor = useMetadataEditor()
+      editor.load(makeBook({ publishedDate: '1930-12-01', publishedYear: 1930, issue, seriesMemberships: [magazine] }))
+      expect(editor.isIssue.value).toBe(true)
+      expect(editor.isDirty.value).toBe(false)
+
+      editor.form.issueDate = { date: '1930-11-01', precision: 'month', endDate: null }
+      editor.form.publishedYear = 1999
+      await editor.save(1, [])
+
+      expect(JSON.parse(apiMock.mock.calls[0]![1]!.body as string).metadata).toEqual({
+        issueDate: { date: '1930-11-01', precision: 'month', endDate: null },
+      })
+    })
+
+    it('keeps it in its magazine, and takes it out when it is said to be a book of a series', async () => {
+      apiMock.mockResolvedValue({ ok: true, json: async () => ({ book: makeBook() }) })
+      const editor = useMetadataEditor()
+      editor.load(makeBook({ issue, seriesMemberships: [magazine] }))
+
+      editor.form.seriesMemberships = [{ ...editor.form.seriesMemberships[0]!, seriesIndex: '58' }]
+      await editor.save(1, [])
+
+      editor.form.seriesMemberships = [{ ...editor.form.seriesMemberships[0]!, kind: 'books', unit: 'volume' }]
+      await editor.save(1, [])
+
+      const sent = apiMock.mock.calls.map(([, init]) => JSON.parse(init!.body as string).metadata.seriesMemberships)
+      expect(sent[0]).toEqual([expect.objectContaining({ seriesName: 'Amazing Stories', seriesIndex: '58', kind: 'periodical' })])
+      expect(sent[1]).toEqual([expect.objectContaining({ seriesName: 'Amazing Stories', kind: 'books', unit: 'volume' })])
+    })
+
+    it('says nothing of the kind of a book series, so a magazine of that name can still be meant', async () => {
+      apiMock.mockResolvedValue({ ok: true, json: async () => ({ book: makeBook() }) })
+      const editor = useMetadataEditor()
+      editor.load(makeBook({ seriesMemberships: [{ ...magazine, unit: null, kind: 'books' }] }))
+
+      editor.form.seriesMemberships = [{ ...editor.form.seriesMemberships[0]!, seriesName: 'Wired' }]
+      await editor.save(1, [])
+
+      expect(JSON.parse(apiMock.mock.calls[0]![1]!.body as string).metadata.seriesMemberships[0]).not.toHaveProperty('kind')
+    })
   })
 })

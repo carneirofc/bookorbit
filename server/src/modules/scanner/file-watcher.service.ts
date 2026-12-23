@@ -60,6 +60,7 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
           await this.startWatcher(
             lib.id,
             folders.map((f) => f.path),
+            lib.readOnly,
           );
         } catch (err) {
           failedWatcherCount += 1;
@@ -167,7 +168,7 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     }
   }
 
-  async startWatcher(libraryId: number, paths: string[]): Promise<void> {
+  async startWatcher(libraryId: number, paths: string[], polling = false): Promise<void> {
     const event = 'scanner.watcher.start';
     const startedAt = Date.now();
     this.logger.log(`[${event}] [start] libraryId=${libraryId} pathCount=${paths.length} - watcher start requested`);
@@ -183,7 +184,17 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
 
       for (const path of paths) {
         currentPath = path;
-        const sub = watch(path, { ignoreInitial: true });
+        const sub = watch(path, {
+          ignoreInitial: true,
+          ...(polling && { backend: 'polling' as const, pollingInterval: 5000, pollingBinaryInterval: 5000 }),
+        });
+        if (polling && !sub.options.backendCapabilities.polling) {
+          await sub.close();
+          this.logger.warn(
+            `[${event}] [end] libraryId=${libraryId} durationMs=${Date.now() - startedAt} - polling disabled by the watcher environment; use scheduled scans`,
+          );
+          return;
+        }
         sub.on('all', (eventName, eventPath) => {
           const normalizedType = normalizeWatchEvent(eventName);
           if (!normalizedType) return;
@@ -478,6 +489,8 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
   }
 
   private async process(type: EventType, path: string, libraryId: number): Promise<void> {
+    // A folder of another library nested inside this one is that library's to handle.
+    if (!(await this.scannerService.ownsPath(libraryId, path))) return;
     let result: FileEventResult;
     if (type === 'create') {
       result = await this.processor.handleCreate(path, libraryId);
@@ -512,7 +525,7 @@ export class FileWatcherService implements OnApplicationBootstrap, OnModuleDestr
     } else if (result.type === 'book-moved') {
       this.gateway.emitBookMoved({ libraryId: result.libraryId, bookIds: result.bookIds });
       // The new path is already recorded, so the folder scan below cannot see the move regex rules read.
-      this.scannerService.refreshRegexMetadataAfterMoveAsync(result.bookIds);
+      this.scannerService.refreshRegexMetadataAfterMoveAsync(result.bookIds, result.previousRelPaths);
       // A move updates the file's path and may consolidate virtual-sibling books.
       // Schedule a folder scan so upsertBook can drain any remaining siblings.
       if (type === 'create') this.scheduleFolderScan(path, libraryId);

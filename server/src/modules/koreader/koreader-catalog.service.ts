@@ -14,7 +14,7 @@ import {
 } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 
-import { DEFAULT_KOREADER_DEVICE_PATTERN, resolveUploadPath } from '@bookorbit/types';
+import { appendToPathStem, DEFAULT_KOREADER_DEVICE_PATTERN, resolveUploadPath } from '@bookorbit/types';
 import { buildPatternTokens } from '../../common/utils/pattern-tokens.utils';
 import type {
   AchievementItem,
@@ -81,7 +81,7 @@ import type {
 } from '../opds/opds-book.service';
 import { RecommendationService } from '../recommendation/recommendation.service';
 import { UserBookStatusService } from '../user-book-status/user-book-status.service';
-import { KoreaderCatalogBooksQueryDto, KoreaderCatalogManifestQueryDto } from './dto/koreader-catalog-query.dto';
+import { KoreaderCatalogBooksQueryDto, KoreaderCatalogBooksSearchDto, KoreaderCatalogManifestQueryDto } from './dto/koreader-catalog-query.dto';
 import { AppSettingsService } from '../app-settings/app-settings.service';
 import { KoreaderPluginService } from './koreader-plugin.service';
 import { KoreaderService } from './koreader.service';
@@ -153,6 +153,7 @@ const MANIFEST_CURSOR_CONTRACT_CHANGED = Symbol('manifest-cursor-contract-change
 const NATURAL_SORT_ORDER: Record<KoreaderCatalogSort, KoreaderCatalogSortOrder> = {
   title: 'asc',
   author: 'asc',
+  published: 'asc',
   series: 'asc',
   recently_added: 'desc',
   recently_updated: 'desc',
@@ -448,13 +449,13 @@ export class KoreaderCatalogService {
     }
   }
 
-  async getBooksPage(user: RequestUser, query: KoreaderCatalogBooksQueryDto): Promise<KoreaderCatalogPage<KoreaderCatalogBookListItem>> {
+  async getBooksPage(user: RequestUser, query: KoreaderCatalogBooksSearchDto): Promise<KoreaderCatalogPage<KoreaderCatalogBookListItem>> {
     return this.loadBooksPage(user, query, await this.resolveVisibility(user));
   }
 
   private async loadBooksPage(
     user: RequestUser,
-    query: KoreaderCatalogBooksQueryDto,
+    query: KoreaderCatalogBooksSearchDto,
     visibility: CatalogVisibility,
   ): Promise<KoreaderCatalogPage<KoreaderCatalogBookListItem>> {
     const size = query.size ?? 20;
@@ -611,17 +612,7 @@ export class KoreaderCatalogService {
         resolveUploadPath(
           pattern,
           buildPatternTokens({
-            metadata: {
-              title: row.title,
-              subtitle: row.subtitle,
-              publisher: row.publisher,
-              language: row.language,
-              isbn13: row.isbn13,
-              isbn10: row.isbn10,
-              publishedYear: row.publishedYear,
-              seriesName: row.seriesName,
-              seriesIndex: row.seriesIndex,
-            },
+            metadata: row,
             authors: row.authors,
             originalStem: basename(file.filename ?? row.title, `.${extension}`),
             format: extension,
@@ -645,7 +636,15 @@ export class KoreaderCatalogService {
         selection:
           variant && userId ? this.deliverySelection?.descriptor(userId, 'koreader', file.id, variant, file.contentVersion.toISOString()) : undefined,
         downloadUrl: this.downloadUrl(file.id, variant, userId, file.contentVersion.toISOString()),
-        devicePath: this.variantDevicePath(devicePath, downloadVariant, hasSameFormatSibling, variant ? file.id : undefined),
+        devicePath: variant
+          ? this.deliveryDevicePath(
+              devicePath,
+              extension,
+              downloadVariant,
+              file.mediaOverlayAvailable,
+              this.laterSiblingId(row.files, file.id, extension),
+            )
+          : this.variantDevicePath(devicePath, downloadVariant, hasSameFormatSibling),
       };
     });
 
@@ -1206,9 +1205,10 @@ export class KoreaderCatalogService {
     userId?: number,
   ): KoreaderCatalogBookDetail {
     const title = detail.title ?? (basename(detail.folderPath) || `Book ${detail.id}`);
+    const metadata = { ...detail, title };
     const files = detail.files
       .filter((file) => file.role === 'primary' || file.role === 'content')
-      .map<KoreaderCatalogFile>((file) => {
+      .map<KoreaderCatalogFile>((file, _index, deliverable) => {
         const extension = this.normalizeFormat(file.format);
         const downloadVariant =
           extension === 'epub' && variant !== 'original' && (file.mediaOverlay?.available === true || variant === 'audioless_epub')
@@ -1221,17 +1221,7 @@ export class KoreaderCatalogService {
           resolveUploadPath(
             filePattern,
             buildPatternTokens({
-              metadata: {
-                title,
-                subtitle: detail.subtitle,
-                publisher: detail.publisher,
-                language: detail.language,
-                isbn13: detail.isbn13,
-                isbn10: detail.isbn10,
-                publishedYear: detail.publishedYear,
-                seriesName: detail.seriesName,
-                seriesIndex: detail.seriesIndex,
-              },
+              metadata,
               authors: detail.authors.map((author) => author.name),
               originalStem: basename(file.filename ?? title, `.${extension}`),
               format: extension,
@@ -1258,7 +1248,15 @@ export class KoreaderCatalogService {
           selection:
             variant && userId ? this.deliverySelection?.descriptor(userId, 'koreader', file.id, variant, file.contentVersion ?? '') : undefined,
           downloadUrl: this.downloadUrl(file.id, variant, userId, file.contentVersion ?? ''),
-          devicePath: this.variantDevicePath(devicePath, downloadVariant, hasSameFormatSibling, variant ? file.id : undefined),
+          devicePath: variant
+            ? this.deliveryDevicePath(
+                devicePath,
+                extension,
+                downloadVariant,
+                file.mediaOverlay?.available === true,
+                this.laterSiblingId(deliverable, file.id, extension),
+              )
+            : this.variantDevicePath(devicePath, downloadVariant, hasSameFormatSibling),
         };
       });
 
@@ -1323,10 +1321,29 @@ export class KoreaderCatalogService {
     return `${CATALOG_BASE}/files/${fileId}/download?variant=${variant}&selection=${encodeURIComponent(selection)}`;
   }
 
-  private variantDevicePath(path: string, variant: KoreaderCatalogFile['downloadVariant'], hasSameFormatSibling: boolean, fileId?: number): string {
-    if (fileId) return path.replace(/\.([^./]+)$/, ` - bo-${fileId}-${variant}.$1`);
+  // Naming for plugins that never request a variant. Their released builds keep these names.
+  private variantDevicePath(path: string, variant: KoreaderCatalogFile['downloadVariant'], hasSameFormatSibling: boolean): string {
     if (variant !== 'audioless_epub' || !hasSameFormatSibling) return path;
     return /\.epub$/i.test(path) ? path.replace(/\.epub$/i, ' - Read Along.epub') : `${path} - Read Along.epub`;
+  }
+
+  // A variant-aware plugin keeps the configured name and renames only copies that would
+  // otherwise share a path: the text-only form of a narrated EPUB, and every same-format file
+  // after a book's first. Those carry their file id, so adding a file never renames another.
+  private deliveryDevicePath(
+    path: string,
+    extension: string,
+    variant: KoreaderCatalogFile['downloadVariant'],
+    narrated: boolean,
+    laterSiblingId: number | null,
+  ): string {
+    let named = variant === 'audioless_epub' && narrated ? appendToPathStem(path, ' - Text Only', extension) : path;
+    if (laterSiblingId !== null) named = appendToPathStem(named, ` [${laterSiblingId}]`, extension);
+    return named;
+  }
+
+  private laterSiblingId(files: readonly { id: number; format: string | null }[], fileId: number, extension: string): number | null {
+    return files.some((candidate) => candidate.id < fileId && this.normalizeFormat(candidate.format) === extension) ? fileId : null;
   }
 
   private async buildRelatedSections(
@@ -1489,7 +1506,7 @@ export class KoreaderCatalogService {
   }
 
   private buildBookFilters(
-    query: KoreaderCatalogBooksQueryDto | KoreaderCatalogManifestQueryDto,
+    query: KoreaderCatalogBooksSearchDto | KoreaderCatalogManifestQueryDto,
     visibility: CatalogVisibility,
   ): {
     libraryId?: number;
@@ -1502,6 +1519,7 @@ export class KoreaderCatalogService {
     readStatus?: 'unread' | 'reading' | 'finished';
     format?: string;
     ids?: number[];
+    excludeIds?: number[];
     excludeAudioOnly?: boolean;
   } {
     return {
@@ -1516,6 +1534,7 @@ export class KoreaderCatalogService {
       ...(query.readStatus ? { readStatus: query.readStatus } : {}),
       ...(query.format?.trim() ? { format: query.format.trim().toLowerCase() } : {}),
       ...(query.ids ? { ids: query.ids } : {}),
+      ...('excludeIds' in query && query.excludeIds?.length ? { excludeIds: query.excludeIds } : {}),
     };
   }
 
@@ -1527,6 +1546,8 @@ export class KoreaderCatalogService {
         return descending ? 'title_desc' : 'title_asc';
       case 'author':
         return descending ? 'author_desc' : 'author_asc';
+      case 'published':
+        return descending ? 'published_desc' : 'published_asc';
       case 'recently_updated':
         return descending ? 'updated' : 'updated_asc';
       case 'recently_read':
@@ -1545,10 +1566,12 @@ export class KoreaderCatalogService {
     total: number,
     page: number,
     size: number,
-    query: KoreaderCatalogBooksQueryDto,
+    query: KoreaderCatalogBooksSearchDto,
     seriesSummary: KoreaderCatalogSeriesSummary | null = null,
     offset?: number,
   ): KoreaderCatalogPage<T> {
+    // A GET link cannot carry a body's exclusions, so following one would widen the list.
+    const linkable = !query.excludeIds?.length;
     if (offset !== undefined) {
       const hasNext = offset + size < total;
       const hasPrevious = offset > 0;
@@ -1560,8 +1583,8 @@ export class KoreaderCatalogService {
         offset,
         hasNext,
         hasPrevious,
-        nextUrl: hasNext ? this.booksHref({ ...query, page: undefined, offset: offset + size, size }) : null,
-        previousUrl: hasPrevious ? this.booksHref({ ...query, page: undefined, offset: Math.max(0, offset - size), size }) : null,
+        nextUrl: hasNext && linkable ? this.booksHref({ ...query, page: undefined, offset: offset + size, size }) : null,
+        previousUrl: hasPrevious && linkable ? this.booksHref({ ...query, page: undefined, offset: Math.max(0, offset - size), size }) : null,
         seriesSummary,
       };
     }
@@ -1574,8 +1597,8 @@ export class KoreaderCatalogService {
       size,
       hasNext,
       hasPrevious,
-      nextUrl: hasNext ? this.pageHref(query, page + 1, size) : null,
-      previousUrl: hasPrevious ? this.pageHref(query, page - 1, size) : null,
+      nextUrl: hasNext && linkable ? this.pageHref(query, page + 1, size) : null,
+      previousUrl: hasPrevious && linkable ? this.pageHref(query, page - 1, size) : null,
       seriesSummary,
     };
   }

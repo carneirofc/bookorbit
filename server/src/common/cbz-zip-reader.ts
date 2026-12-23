@@ -1,11 +1,7 @@
 import { createReadStream } from 'fs';
 import { open } from 'fs/promises';
-import { Readable } from 'stream';
+import { Readable, Transform, pipeline, type TransformCallback } from 'stream';
 import { createInflateRaw, inflateRawSync } from 'zlib';
-
-// Bounds a single decompressed entry so a zip bomb (tiny compressed, enormous inflated)
-// cannot exhaust memory. Comfortably above any real comic page or ComicInfo.xml.
-export const MAX_CBZ_ENTRY_BYTES = 64 * 1024 * 1024;
 
 const EOCD_SIG = 0x06054b50;
 const CDFH_SIG = 0x02014b50;
@@ -16,6 +12,31 @@ const ZIP64_EXTRA_FIELD_ID = 0x0001;
 const UINT32_MAX = 0xffffffff;
 const UINT16_MAX = 0xffff;
 const MAX_EOCD_SEARCH_BYTES = 65_535 + 22;
+
+/**
+ * The most one archive entry may expand to. The sizes in a ZIP header are the sender's word, so a
+ * few kilobytes can claim to hold gigabytes; a real comic page, even a lossless scan, stays well
+ * under this.
+ */
+export const MAX_CBZ_ENTRY_BYTES = 64 * 1024 * 1024;
+
+/** Passes bytes through until `limit`, then fails the stream rather than carry on decompressing. */
+class EntrySizeGuard extends Transform {
+  private seen = 0;
+
+  constructor(private readonly limit: number) {
+    super();
+  }
+
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
+    this.seen += chunk.length;
+    if (this.seen > this.limit) {
+      callback(new RangeError(`ZIP entry expands past ${this.limit} bytes`));
+      return;
+    }
+    callback(null, chunk);
+  }
+}
 
 type FileHandle = Awaited<ReturnType<typeof open>>;
 
@@ -258,16 +279,15 @@ export function isSupportedCbzZipCompression(entry: CbzZipEntry): boolean {
   return entry.compression === 0 || entry.compression === 8;
 }
 
-export function createCbzZipEntryReadStream(filePath: string, entry: CbzZipEntry): NodeJS.ReadableStream {
+export function createCbzZipEntryReadStream(filePath: string, entry: CbzZipEntry, maxBytes = MAX_CBZ_ENTRY_BYTES): NodeJS.ReadableStream {
   if (!isSupportedCbzZipCompression(entry)) {
     throw new Error(`Unsupported ZIP compression method: ${entry.compression}`);
   }
   if (entry.compressedSize === 0) {
     return Readable.from(Buffer.alloc(0));
   }
-
-  if (entry.uncompressedSize > MAX_CBZ_ENTRY_BYTES) {
-    throw new Error(`ZIP entry exceeds the ${MAX_CBZ_ENTRY_BYTES} byte limit`);
+  if (entry.uncompressedSize > maxBytes) {
+    throw new Error(`ZIP entry exceeds the ${maxBytes} byte limit`);
   }
 
   const raw = createReadStream(filePath, {
@@ -275,20 +295,35 @@ export function createCbzZipEntryReadStream(filePath: string, entry: CbzZipEntry
     end: entry.dataStart + entry.compressedSize - 1,
   });
 
-  // maxOutputLength also catches an entry that lies about its uncompressed size.
-  return entry.compression === 0 ? raw : raw.pipe(createInflateRaw({ maxOutputLength: MAX_CBZ_ENTRY_BYTES }));
+  if (entry.compression === 0) return raw;
+
+  // `pipeline`, unlike `pipe`, carries an error or an early close from any stage to all of them,
+  // so a rejected entry or a client that goes away does not leave the file open.
+  const guard = new EntrySizeGuard(maxBytes);
+  pipeline(raw, createInflateRaw(), guard, () => undefined);
+  return guard;
 }
 
-export async function extractCbzZipEntry(filePath: string, entry: CbzZipEntry): Promise<Buffer | null> {
+/**
+ * The whole entry in memory, or null when it is unreadable or would expand past `maxBytes`. The
+ * declared size alone is not trusted: inflation itself is capped, since a header can understate.
+ */
+export async function extractCbzZipEntry(filePath: string, entry: CbzZipEntry, maxBytes = MAX_CBZ_ENTRY_BYTES): Promise<Buffer | null> {
   if (!isSupportedCbzZipCompression(entry)) return null;
-  if (entry.uncompressedSize > MAX_CBZ_ENTRY_BYTES) return null;
+  if (entry.uncompressedSize > maxBytes || entry.compressedSize > maxBytes) return null;
 
   let fh: FileHandle | undefined;
   try {
     fh = await open(filePath, 'r');
     const payload = await readExactly(fh, entry.dataStart, entry.compressedSize);
     if (!payload) return null;
-    return entry.compression === 0 ? payload : inflateRawSync(payload, { maxOutputLength: MAX_CBZ_ENTRY_BYTES });
+    if (entry.compression === 0) return payload;
+    try {
+      return inflateRawSync(payload, { maxOutputLength: maxBytes });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') return null;
+      throw error;
+    }
   } finally {
     await fh?.close();
   }

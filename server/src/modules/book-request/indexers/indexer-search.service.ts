@@ -197,12 +197,14 @@ export class IndexerSearchService {
       item: toReleaseItem(entry.scored, entry.indexerName, scoringRequest),
       managerPriority: entry.managerPriority,
     }));
-    // An unreported seeder count sorts below a stated one rather than above every zero.
+    // An unreported seeder count sorts below a stated one rather than above every zero. Completed
+    // downloads come last: a copy many people finished is the safer of two otherwise equal ones.
     items.sort(
       (a, b) =>
         compareByTier(a.item.tier, b.item.tier) ||
         b.item.score - a.item.score ||
         (b.item.seeders ?? -1) - (a.item.seeders ?? -1) ||
+        (b.item.grabs ?? -1) - (a.item.grabs ?? -1) ||
         (a.managerPriority ?? Number.MAX_SAFE_INTEGER) - (b.managerPriority ?? Number.MAX_SAFE_INTEGER),
     );
     const releases = items.slice(0, MAX_MERGED_RELEASES).map(({ item }) => item);
@@ -502,10 +504,13 @@ function prepareScoringRequest(
   const requestIdentifiers = bookRequestSearchIsbns(request);
   const activeIsbn = overrides?.isbn !== undefined ? overrides.isbn : (requestIdentifiers[0] ?? null);
   const availableIsbns = activeIsbn && !requestIdentifiers.includes(activeIsbn) ? [activeIsbn, ...requestIdentifiers] : requestIdentifiers;
+  const usesRequestTitle = overrides?.title === undefined;
   return {
     scoringRequest: {
       title: overrides?.title ?? request.title,
       authors: overrides?.authors ?? request.authors ?? [],
+      seriesName: usesRequestTitle ? request.seriesName : null,
+      seriesIndex: usesRequestTitle ? request.seriesIndex : null,
       isbn13: activeIsbn,
       isbn10: null,
       isbns: activeIsbn ? [activeIsbn] : [],

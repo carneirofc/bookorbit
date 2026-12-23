@@ -2,8 +2,10 @@ export const DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE =
   "<{authors:first}|Unknown Author>/<{series}/><{seriesIndex}. ><{title}|{originalFilename}>< ({year})>";
 export const DEFAULT_UPLOAD_PATTERN_BOOK_PER_FOLDER =
   "<{authors:first}|Unknown Author>/<{series}/><{seriesIndex}. ><{title}|{originalFilename}>< ({year})>/<{seriesIndex}. ><{title}|{originalFilename}>< ({year})>";
+/** For a library of magazines: an issue keeps the name that says which one it is, in a folder per magazine. */
+export const DEFAULT_UPLOAD_PATTERN_MAGAZINES = "<{series}/>{originalFilename}";
 export const DEFAULT_DOWNLOAD_PATTERN = "{originalFilename}";
-export const DEFAULT_KOREADER_DEVICE_PATTERN = "<Series/{series}/|Standalone/{authors:first} - ><{seriesIndex:fixed2} - >{title}";
+export const DEFAULT_KOREADER_DEVICE_PATTERN = "<Series/{series}/|Standalone/{authors:first} - |Standalone/><{seriesIndex:fixed2} - >{title}";
 
 export const EXAMPLE_PATTERN_METADATA: Record<string, string> = {
   title: "Neuromancer",
@@ -11,6 +13,7 @@ export const EXAMPLE_PATTERN_METADATA: Record<string, string> = {
   authors: "William Gibson",
   narrators: "Robertson Dean",
   year: "1984",
+  firstPublishedYear: "1984",
   series: "Sprawl",
   seriesIndex: "01",
   language: "English",
@@ -28,8 +31,13 @@ export const PATTERN_TOKENS = [
   { token: "authors", description: "Author(s), comma-separated" },
   { token: "narrators", description: "Narrator(s), comma-separated" },
   { token: "year", description: "Publication year" },
+  { token: "firstPublishedYear", description: "Year the work was first published" },
   { token: "series", description: "Series name" },
   { token: "seriesIndex", description: "Series index (zero-padded)" },
+  { token: "volume", description: "Volume of a chapter or issue (zero-padded)" },
+  { token: "series[1]", description: "Second series name ([0] is the primary series)" },
+  { token: "seriesIndex[1]", description: "Book number in the second series ([2] selects the third)" },
+  { token: "volume[1]", description: "Volume of a chapter or issue in the second series" },
   { token: "publisher", description: "Publisher" },
   { token: "isbn", description: "ISBN-13" },
   { token: "language", description: "Language" },
@@ -115,9 +123,21 @@ export function applyModifier(value: string, modifier: string, fieldName: string
   }
 }
 
+function patternValue(values: Record<string, string>, field: string): string {
+  if (field === "series[0]") return values.series ?? "";
+  if (field === "seriesIndex[0]") return values.seriesIndex ?? "";
+  if (field === "volume[0]") return values.volume ?? "";
+  const value = Object.hasOwn(values, field) ? (values[field] ?? "") : "";
+  // Each additional membership supplies one name, even when portable filename sanitization is off.
+  if (field.startsWith("series[")) {
+    return value === "." || value === ".." ? "_" : value.replace(/[/\\]/g, "_");
+  }
+  return value;
+}
+
 function resolveModifierPlaceholders(block: string, values: Record<string, string>): string {
   return block.replace(MODIFIER_PLACEHOLDER_REGEX, (_, fieldName: string, modifier?: string) => {
-    const val = values[fieldName] ?? "";
+    const val = patternValue(values, fieldName);
     return modifier ? applyModifier(val, modifier, fieldName) : val;
   });
 }
@@ -125,7 +145,7 @@ function resolveModifierPlaceholders(block: string, values: Record<string, strin
 function checkAllPlaceholdersPresent(block: string, values: Record<string, string>): boolean {
   const matches = [...block.matchAll(MODIFIER_PLACEHOLDER_REGEX)];
   return matches.every(([, fieldName, modifier]) => {
-    const raw = values[fieldName] ?? "";
+    const raw = patternValue(values, fieldName);
     if (!raw.trim()) return false;
     return (modifier ? applyModifier(raw, modifier, fieldName) : raw).trim().length > 0;
   });
@@ -143,18 +163,17 @@ export interface PlaceholderResolution {
 export function resolvePlaceholders(pattern: string, values: Record<string, string>): PlaceholderResolution {
   let usedFallback = false;
   let droppedOptional = false;
-  // Handle optional blocks with else clause: <primary|fallback>
+  // Optional blocks: <primary|fallback|...|default>. The first branch whose placeholders all
+  // fill wins; the last branch of a block with a fallback is used as-is, as a lone fallback is.
   const resolved = pattern.replace(/<([^<>]+)>/g, (_, blockContent: string) => {
-    const pipeIndex = blockContent.indexOf("|");
-    const primary = pipeIndex >= 0 ? blockContent.substring(0, pipeIndex) : blockContent;
-    const fallback = pipeIndex >= 0 ? blockContent.substring(pipeIndex + 1) : null;
+    const branches = blockContent.split("|");
+    const conditional = branches.length > 1 ? branches.slice(0, -1) : branches;
+    const filled = conditional.findIndex((branch) => checkAllPlaceholdersPresent(branch, values));
 
-    if (checkAllPlaceholdersPresent(primary, values)) {
-      return resolveModifierPlaceholders(primary, values);
-    }
-    if (fallback != null) {
+    if (filled === 0) return resolveModifierPlaceholders(branches[0], values);
+    if (branches.length > 1) {
       usedFallback = true;
-      return resolveModifierPlaceholders(fallback, values);
+      return resolveModifierPlaceholders(filled > 0 ? branches[filled] : branches[branches.length - 1], values);
     }
     droppedOptional = true;
     return "";
@@ -326,6 +345,17 @@ export function resolveUploadPath(pattern: string, values: Record<string, string
   }
 
   return limitPathSegmentBytes(ensurePathLastSegmentExtension(resolved, dotExt), dotExt);
+}
+
+/**
+ * Appends text to the file stem of a resolved path, before its extension, keeping the last
+ * segment within the byte limit. A segment that has to be shortened ends in a hash of the full
+ * name, so two suffixed names stay distinct even when the suffix itself is cut.
+ */
+export function appendToPathStem(path: string, suffix: string, ext: string): string {
+  const dotExt = normalizeDotExt(ext);
+  const extension = dotExt && path.toLowerCase().endsWith(dotExt.toLowerCase()) ? path.slice(-dotExt.length) : "";
+  return limitPathSegmentBytes(`${path.slice(0, path.length - extension.length)}${suffix}${extension}`, dotExt);
 }
 
 /**

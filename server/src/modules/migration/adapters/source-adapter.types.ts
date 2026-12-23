@@ -1,3 +1,5 @@
+import type { AudiobookChapter } from '@bookorbit/types';
+
 export interface SourceValidationResult {
   ok: boolean;
   sourceType: string;
@@ -44,6 +46,8 @@ export interface SourceBookFile {
 export interface SourceBook {
   sourceBookId: string;
   title: string | null;
+  sortTitle?: string | null;
+  seriesSortName?: string | null;
   /**
    * Legacy display value retained for existing matching/report code. New code
    * should prefer the structured authors array.
@@ -70,6 +74,8 @@ export interface SourceBook {
   comicvineId?: string | null;
   durationSeconds?: number | null;
   abridged?: boolean | null;
+  /** Book-timeline chapters, whole milliseconds. */
+  chapters?: AudiobookChapter[] | null;
   authors?: SourceContributor[];
   narrators?: SourceContributor[];
   filePath: string | null;

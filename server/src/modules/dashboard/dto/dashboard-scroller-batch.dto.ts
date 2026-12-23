@@ -3,6 +3,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsOptional,
@@ -14,7 +15,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 
-import { BOOK_SCROLLER_TYPES, DASHBOARD_SCROLLER_BATCH_MAX, DASHBOARD_SCROLLER_MAX_LIMIT, type BookScrollerType } from '@bookorbit/types';
+import { DASHBOARD_SCROLLER_BATCH_MAX, DASHBOARD_SCROLLER_MAX_LIMIT, SCROLLER_TYPES, type ScrollerType } from '@bookorbit/types';
 
 export { DASHBOARD_SCROLLER_MAX_LIMIT };
 
@@ -24,8 +25,8 @@ export class DashboardScrollerBatchItemDto {
   @MaxLength(64)
   id!: string;
 
-  @IsIn(BOOK_SCROLLER_TYPES)
-  type!: BookScrollerType;
+  @IsIn(SCROLLER_TYPES)
+  type!: ScrollerType;
 
   @IsInt()
   @Min(1)
@@ -36,6 +37,10 @@ export class DashboardScrollerBatchItemDto {
   @IsInt()
   @Min(1)
   smartScopeId?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  stackIssues?: boolean;
 }
 
 export class DashboardScrollerBatchDto {

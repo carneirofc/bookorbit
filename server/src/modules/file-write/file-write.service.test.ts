@@ -1,3 +1,5 @@
+vi.mock('../metadata/extractors/audio.extractor', () => ({ probeAudioChapters: vi.fn() }));
+import { probeAudioChapters } from '../metadata/extractors/audio.extractor';
 import { ConfigService } from '@nestjs/config';
 import type { MockedFunction } from 'vitest';
 import { readFile, stat } from 'fs/promises';
@@ -10,9 +12,10 @@ import {
 } from '@bookorbit/types';
 import { SelfWriteRegistry } from '../../common/services/self-write-registry.service';
 
-const { computeFileHashMock, inspectCoverImageMock } = vi.hoisted(() => ({
+const { computeFileHashMock, inspectCoverImageMock, probeAudioDurationMsMock } = vi.hoisted(() => ({
   computeFileHashMock: vi.fn(),
   inspectCoverImageMock: vi.fn(),
+  probeAudioDurationMsMock: vi.fn(),
 }));
 
 vi.mock('../scanner/lib/hash', () => ({
@@ -23,7 +26,12 @@ vi.mock('./formats/shared/cover-image', () => ({
   inspectCoverImage: inspectCoverImageMock,
 }));
 
-import { FileWriteService } from './file-write.service';
+vi.mock('./formats/audio/audio-metadata-embedder', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./formats/audio/audio-metadata-embedder')>()),
+  probeAudioDurationMs: probeAudioDurationMsMock,
+}));
+
+import { ChapterWriteUnavailableError, FileWriteService } from './file-write.service';
 import { bookOperationLockKey } from './file-lock.service';
 
 vi.mock('fs/promises', async () => {
@@ -73,17 +81,28 @@ describe('FileWriteService', () => {
       findWriteLog: vi.fn(),
       findNonMissingPrimaryFilesByLibrary: vi.fn(),
       findLibraryWriteSettingsForBook: vi.fn(),
+      recordChapterWriteProvenance: vi.fn(),
       insertLog: vi.fn().mockResolvedValue(undefined),
       setLastWrittenAt: vi.fn().mockResolvedValue(undefined),
       updateFileStateAfterMetadataWrite: vi.fn().mockResolvedValue(undefined),
       recordHashHistory: vi.fn().mockResolvedValue(undefined),
+      findFieldsEverWritten: vi.fn().mockResolvedValue(new Set()),
     };
     const writer = {
       write: vi.fn(),
+      embedAudioCover: vi.fn(),
     };
     const registry = {
       supports: vi.fn().mockReturnValue(true),
-      get: vi.fn().mockReturnValue(writer),
+      get: vi.fn().mockImplementation(() => {
+        vi.mocked(probeAudioChapters).mockImplementation(() =>
+          Promise.resolve({
+            durationMs: 60_000,
+            chapters: (writer.write.mock.calls.at(-1)?.[2]?.chapters ?? []).map(({ title, startMs }) => ({ title, startMs })),
+          }),
+        );
+        return writer;
+      }),
     };
     const lockService = {
       withLock: vi.fn().mockImplementation(async (_path: string, fn: () => Promise<unknown>) => fn()),
@@ -97,6 +116,7 @@ describe('FileWriteService', () => {
     };
     const selfWriteRegistry = new SelfWriteRegistry();
     const service = new FileWriteService(
+      { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
       fileWriteRepo as never,
       registry as never,
       lockService as never,
@@ -104,6 +124,10 @@ describe('FileWriteService', () => {
       notificationService as never,
       selfWriteRegistry,
       coverStore as never,
+      {
+        recordCurrentRevision: vi.fn(),
+        withWriteSnapshot: vi.fn((_id, work) => work(() => fileWriteRepo.setLastWrittenAt(_id, new Date()))),
+      } as never,
     );
 
     return { service, fileWriteRepo, registry, writer, lockService, notificationService, selfWriteRegistry, coverStore };
@@ -119,6 +143,7 @@ describe('FileWriteService', () => {
     computeFileHashMock.mockRejectedValue(new Error('missing file'));
     inspectCoverImageMock.mockReset();
     inspectCoverImageMock.mockResolvedValue({ mediaType: 'image/jpeg', extension: 'jpg' });
+    probeAudioDurationMsMock.mockReset();
   });
 
   describe('resolveBookFileWriteStatus', () => {
@@ -442,6 +467,43 @@ describe('FileWriteService', () => {
     expect(fileWriteRepo.insertLog).toHaveBeenCalledTimes(1);
     expect(fileWriteRepo.setLastWrittenAt).toHaveBeenCalledWith(5, expect.any(Date));
     expect(fileWriteRepo.recordHashHistory).toHaveBeenCalledWith(1, 'oldhash', 'file_write');
+  });
+
+  describe('comic fields BookOrbit may never have stored', () => {
+    async function maskFor(format: string, payload: Record<string, unknown>, everWritten: string[] = [], dryRun = false) {
+      const { service, fileWriteRepo, writer } = makeService();
+      fileWriteRepo.findPrimaryFileForBook.mockResolvedValue({ id: 9, absolutePath: `/books/a.${format}`, format, sizeBytes: 40, libraryId: 2 });
+      fileWriteRepo.loadPayload.mockResolvedValue({ title: 'Nemo', ...payload });
+      fileWriteRepo.findFieldsEverWritten.mockResolvedValue(new Set(everWritten));
+      writer.write.mockResolvedValue({ status: 'success', fieldsWritten: ['title'], durationMs: 1 });
+
+      await service.writeToFile(5, 'auto', undefined, dryRun);
+      return { mask: writer.write.mock.calls[0][2].fieldMask as Set<string>, fileWriteRepo };
+    }
+
+    it.each(['cbz', 'cb7'])('leaves an empty one out of a %s write until BookOrbit has written it there', async (format) => {
+      const { mask, fileWriteRepo } = await maskFor(format, { pageCount: null, rating: null, isbn13: null, tags: [], comicvineId: '' }, ['rating']);
+
+      expect(fileWriteRepo.findFieldsEverWritten).toHaveBeenCalledWith(9, ['pageCount', 'rating', 'isbn13', 'tags', 'comicvineId']);
+      expect([mask.has('pageCount'), mask.has('rating'), mask.has('isbn13'), mask.has('tags')]).toEqual([false, true, false, false]);
+      expect(mask.has('publisher')).toBe(true);
+    });
+
+    it('writes a value BookOrbit holds without asking what was written before', async () => {
+      const { mask, fileWriteRepo } = await maskFor('cbz', { pageCount: 24, rating: 4, isbn13: '9781888963144', tags: ['dream'], comicvineId: '7' });
+
+      expect(fileWriteRepo.findFieldsEverWritten).not.toHaveBeenCalled();
+      expect(mask.has('pageCount')).toBe(true);
+    });
+
+    it('applies to comics only, and not to a dry run', async () => {
+      const epub = await maskFor('epub', { pageCount: null });
+      const dryRun = await maskFor('cbz', { pageCount: null }, [], true);
+
+      expect(epub.mask.has('pageCount')).toBe(true);
+      expect(epub.fileWriteRepo.findFieldsEverWritten).not.toHaveBeenCalled();
+      expect(dryRun.fileWriteRepo.findFieldsEverWritten).not.toHaveBeenCalled();
+    });
   });
 
   it('updates file hash and scanner identity fields after successful write', async () => {
@@ -1192,6 +1254,17 @@ describe('FileWriteService', () => {
   });
 
   describe('force parameter', () => {
+    it.each([false, true])('keeps a read-only library out of the writer with force=%s', async (force) => {
+      const { service, fileWriteRepo, writer } = makeService();
+      fileWriteRepo.findPrimaryFileForBook.mockResolvedValue({ id: 1, absolutePath: 'book.epub', format: 'epub', sizeBytes: 40, libraryId: 2 });
+      fileWriteRepo.findLibraryFileWriteConfig.mockResolvedValue({ ...DEFAULT_LIB_CONFIG, readOnly: true, fileWriteEnabled: true });
+      await expect(service.writeToFile(5, 'sync', 1, false, force)).resolves.toMatchObject({
+        status: 'skipped',
+        reason: 'This library is read-only.',
+      });
+      expect(writer.write).not.toHaveBeenCalled();
+    });
+
     it('bypasses fileWriteEnabled=false when force=true', async () => {
       const { service, fileWriteRepo, writer } = makeService();
       fileWriteRepo.findPrimaryFileForBook.mockResolvedValue({
@@ -1270,6 +1343,7 @@ describe('FileWriteService', () => {
       const { fileWriteRepo, writer } = makeService();
       const notificationService = { notify: vi.fn().mockResolvedValue(undefined) };
       const serviceWithNotif = new (FileWriteService as never)(
+        { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
         fileWriteRepo as never,
         { supports: vi.fn().mockReturnValue(true), get: vi.fn().mockReturnValue(writer) } as never,
         { withLock: vi.fn().mockImplementation(async (_: string, fn: () => Promise<unknown>) => fn()) } as never,
@@ -1277,6 +1351,7 @@ describe('FileWriteService', () => {
         notificationService as never,
         new SelfWriteRegistry(),
         { resolve: vi.fn().mockResolvedValue(null) } as never,
+        { recordCurrentRevision: vi.fn() } as never,
       );
 
       fileWriteRepo.findPrimaryFileForBook.mockResolvedValue({
@@ -1299,6 +1374,7 @@ describe('FileWriteService', () => {
       const { fileWriteRepo, writer } = makeService();
       const notificationService = { notify: vi.fn().mockResolvedValue(undefined) };
       const serviceWithNotif = new (FileWriteService as never)(
+        { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
         fileWriteRepo as never,
         { supports: vi.fn().mockReturnValue(true), get: vi.fn().mockReturnValue(writer) } as never,
         { withLock: vi.fn().mockImplementation(async (_: string, fn: () => Promise<unknown>) => fn()) } as never,
@@ -1306,6 +1382,7 @@ describe('FileWriteService', () => {
         notificationService as never,
         new SelfWriteRegistry(),
         { resolve: vi.fn().mockResolvedValue(null) } as never,
+        { recordCurrentRevision: vi.fn() } as never,
       );
 
       fileWriteRepo.findPrimaryFileForBook.mockResolvedValue({
@@ -1322,6 +1399,239 @@ describe('FileWriteService', () => {
       await serviceWithNotif.writeToFile(5, 'sync', 1, false, false, true);
 
       expect(notificationService.notify).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('chapter write-back', () => {
+    const PART_1 = { id: 1, absolutePath: '/library/book/Part 1.m4b', format: 'm4b', sizeBytes: 100, fileHash: 'hash-1', libraryId: 2 };
+    const PART_2 = { id: 2, absolutePath: '/library/book/Part 2.mp3', format: 'mp3', sizeBytes: 100, fileHash: 'hash-2', libraryId: 2 };
+    const PART_3 = { id: 3, absolutePath: '/library/book/Part 3.m4a', format: 'm4a', sizeBytes: 100, fileHash: null, libraryId: 2 };
+    const EBOOK = { id: 9, absolutePath: '/library/book/book.epub', format: 'epub', sizeBytes: 100, fileHash: 'hash-9', libraryId: 2 };
+    const CHAPTERS = [
+      { title: 'One', startMs: 0 },
+      { title: 'Two', startMs: 45_000 },
+      { title: 'Three', startMs: 80_000 },
+    ];
+    const ORDERED = [
+      { id: 1, timelineStartMs: 0 },
+      { id: 2, timelineStartMs: 60_000 },
+    ];
+    const SUCCESS = { status: 'success', fieldsWritten: ['chapters'], durationMs: 5 };
+
+    function probeLengths(lengths: Record<string, number | null>) {
+      probeAudioDurationMsMock.mockImplementation((path: string) => Promise.resolve(lengths[path] ?? null));
+    }
+
+    describe('resolveChapterWriteStatus', () => {
+      it('is available for every listed file of a writable format', async () => {
+        const { service, fileWriteRepo } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([EBOOK, PART_2, PART_1]);
+
+        await expect(service.resolveChapterWriteStatus(5, [1, 2])).resolves.toEqual({ available: true, reason: null, fileCount: 2 });
+        expect(fileWriteRepo.findFilesForBook).toHaveBeenCalledWith(5);
+        expect(fileWriteRepo.findLibraryFileWriteConfig).toHaveBeenCalledWith(2);
+      });
+
+      it('has nothing to write without files', async () => {
+        const { service, fileWriteRepo } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([EBOOK]);
+
+        await expect(service.resolveChapterWriteStatus(5, [1, 2])).resolves.toEqual({ available: false, reason: 'no_primary_file', fileCount: 0 });
+        expect(fileWriteRepo.findLibraryFileWriteConfig).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        { name: 'the library has write-back off', config: { fileWriteEnabled: false }, files: [PART_1, PART_2], reason: 'library_disabled' },
+        { name: 'one file is FLAC', config: {}, files: [PART_1, { ...PART_2, format: 'flac' }], reason: 'format_not_supported' },
+        {
+          name: 'one file is over the audio size cap',
+          config: { fileWriteAudioMaxFileSizeMb: 1 },
+          files: [PART_1, { ...PART_2, sizeBytes: 2 * 1024 * 1024 }],
+          reason: 'file_exceeds_size_limit',
+        },
+        { name: 'audio write-back is off', config: { fileWriteAudioEnabled: false }, files: [PART_1, PART_2], reason: 'format_disabled' },
+      ])('is unavailable when $name', async ({ config, files, reason }) => {
+        const { service, fileWriteRepo } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue(files);
+        fileWriteRepo.findLibraryFileWriteConfig.mockResolvedValue({ ...DEFAULT_LIB_CONFIG, ...config });
+
+        await expect(service.resolveChapterWriteStatus(5, [1, 2])).resolves.toEqual({ available: false, reason, fileCount: 2 });
+      });
+
+      it('treats a missing library as write-back off', async () => {
+        const { service, fileWriteRepo } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1]);
+        fileWriteRepo.findLibraryFileWriteConfig.mockResolvedValue(null);
+
+        await expect(service.resolveChapterWriteStatus(5, [1])).resolves.toEqual({ available: false, reason: 'library_disabled', fileCount: 1 });
+      });
+    });
+
+    describe('writeChapters', () => {
+      it('writes each file its own slice, in the given order, with nothing but the chapters', async () => {
+        const { service, fileWriteRepo, writer, lockService, selfWriteRegistry } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_2, EBOOK, PART_1]);
+        probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: 40_000 });
+        const suppressedDuringWrite: boolean[] = [];
+        writer.write.mockImplementation((path: string) => {
+          suppressedDuringWrite.push(selfWriteRegistry.isSuppressed(path));
+          return Promise.resolve(SUCCESS);
+        });
+
+        const result = await service.writeChapters(5, ORDERED, CHAPTERS, 7);
+
+        expect(result).toEqual({ status: 'success', filesWritten: 2, filesTotal: 2 });
+        expect(lockService.withLock).toHaveBeenNthCalledWith(1, bookOperationLockKey(5), expect.any(Function));
+        expect(lockService.withLock).toHaveBeenCalledWith(PART_1.absolutePath, expect.any(Function));
+        expect(lockService.withLock).toHaveBeenCalledWith(PART_2.absolutePath, expect.any(Function));
+        expect(probeAudioDurationMsMock).toHaveBeenCalledWith(PART_1.absolutePath, undefined);
+        expect(probeAudioDurationMsMock).toHaveBeenCalledWith(PART_2.absolutePath, undefined);
+        expect(writer.write).toHaveBeenCalledTimes(2);
+        expect(writer.write).toHaveBeenNthCalledWith(
+          1,
+          PART_1.absolutePath,
+          {},
+          {
+            fieldMask: new Set(),
+            dryRun: false,
+            chapters: [
+              { title: 'One', startMs: 0, endMs: 45_000 },
+              { title: 'Two', startMs: 45_000, endMs: 60_000 },
+            ],
+          },
+        );
+        expect(writer.write).toHaveBeenNthCalledWith(
+          2,
+          PART_2.absolutePath,
+          {},
+          {
+            fieldMask: new Set(),
+            dryRun: false,
+            chapters: [
+              { title: 'Two', startMs: 0, endMs: 20_000, continuation: true },
+              { title: 'Three', startMs: 20_000, endMs: 40_000 },
+            ],
+          },
+        );
+        expect(suppressedDuringWrite).toEqual([true, true]);
+        expect(selfWriteRegistry.isSuppressed(PART_1.absolutePath)).toBe(false);
+        expect(fileWriteRepo.recordHashHistory).toHaveBeenNthCalledWith(1, 1, 'hash-1', 'file_write');
+        expect(fileWriteRepo.recordHashHistory).toHaveBeenNthCalledWith(2, 2, 'hash-2', 'file_write');
+        expect(fileWriteRepo.updateFileStateAfterMetadataWrite).toHaveBeenCalledTimes(2);
+        expect(fileWriteRepo.insertLog).toHaveBeenNthCalledWith(1, {
+          bookId: 5,
+          bookFileId: 1,
+          userId: 7,
+          format: 'm4b',
+          result: SUCCESS,
+          triggeredBy: 'sync',
+        });
+        expect(fileWriteRepo.insertLog).toHaveBeenNthCalledWith(2, {
+          bookId: 5,
+          bookFileId: 2,
+          userId: 7,
+          format: 'mp3',
+          result: SUCCESS,
+          triggeredBy: 'sync',
+        });
+        expect(fileWriteRepo.setLastWrittenAt).toHaveBeenCalledWith(5, expect.any(Date));
+        expect(fileWriteRepo.loadPayload).not.toHaveBeenCalled();
+      });
+
+      it('stops at the first file that fails, reporting how far it got', async () => {
+        const { service, fileWriteRepo, writer } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1, PART_2, PART_3]);
+        probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: 60_000, [PART_3.absolutePath]: 60_000 });
+        writer.write.mockResolvedValueOnce(SUCCESS).mockRejectedValueOnce(new Error('disk full'));
+
+        const result = await service.writeChapters(5, [...ORDERED, { id: 3, timelineStartMs: 120_000 }], CHAPTERS, 7);
+
+        expect(result).toEqual({ status: 'failed', filesWritten: 1, filesTotal: 3 });
+        expect(writer.write).toHaveBeenCalledTimes(2);
+        expect(writer.write).not.toHaveBeenCalledWith(PART_3.absolutePath, expect.anything(), expect.anything());
+        expect(fileWriteRepo.insertLog).toHaveBeenCalledTimes(2);
+        expect(fileWriteRepo.insertLog).toHaveBeenLastCalledWith(
+          expect.objectContaining({ bookFileId: 2, result: expect.objectContaining({ status: 'failed', reason: 'disk full' }) }),
+        );
+        expect(fileWriteRepo.setLastWrittenAt).toHaveBeenCalledWith(5, expect.any(Date));
+      });
+
+      it.each(['updateFileStateAfterMetadataWrite', 'recordChapterWriteProvenance', 'insertLog'] as const)(
+        'counts a remux that succeeded even when %s fails afterward',
+        async (method) => {
+          const { service, fileWriteRepo, writer } = makeService();
+          fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1, PART_2]);
+          probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: 40_000 });
+          writer.write.mockResolvedValue(SUCCESS);
+          fileWriteRepo[method].mockRejectedValue(new Error('connection terminated'));
+          await expect(service.writeChapters(5, ORDERED, CHAPTERS, 7)).resolves.toEqual({ status: 'failed', filesWritten: 1, filesTotal: 2 });
+          expect(writer.write).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it('stops further writes if persisting progress fails and retains the disk count', async () => {
+        const { service, fileWriteRepo, writer } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1, PART_2]);
+        probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: 40_000 });
+        writer.write.mockResolvedValue(SUCCESS);
+        const progress = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('connection terminated'));
+        await expect(service.writeChapters(5, ORDERED, CHAPTERS, 7, undefined, progress)).resolves.toEqual({
+          status: 'failed',
+          filesWritten: 1,
+          filesTotal: 2,
+        });
+        expect(writer.write).toHaveBeenCalledTimes(1);
+      });
+
+      it('marks nothing written when the first file fails', async () => {
+        const { service, fileWriteRepo, writer } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1, PART_2]);
+        probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: 40_000 });
+        writer.write.mockResolvedValueOnce({ status: 'failed', fieldsWritten: [], durationMs: 1, reason: 'ffmpeg failed' });
+
+        await expect(service.writeChapters(5, ORDERED, CHAPTERS, 7)).resolves.toEqual({ status: 'failed', filesWritten: 0, filesTotal: 2 });
+        expect(writer.write).toHaveBeenCalledTimes(1);
+        expect(fileWriteRepo.setLastWrittenAt).not.toHaveBeenCalled();
+      });
+
+      it('writes nothing when a file length cannot be read', async () => {
+        const { service, fileWriteRepo, writer } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1, PART_2]);
+        probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: null });
+
+        await expect(service.writeChapters(5, ORDERED, CHAPTERS, 7)).resolves.toEqual({ status: 'failed', filesWritten: 0, filesTotal: 2 });
+        expect(writer.write).not.toHaveBeenCalled();
+        expect(fileWriteRepo.recordHashHistory).not.toHaveBeenCalled();
+        expect(fileWriteRepo.insertLog).not.toHaveBeenCalled();
+        expect(fileWriteRepo.setLastWrittenAt).not.toHaveBeenCalled();
+      });
+
+      it('refuses before reading or writing any file when a write is unavailable, and frees its write slot', async () => {
+        const { service, fileWriteRepo, writer } = makeService({ 'fileWrite.maxConcurrentWrites': 1 });
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1, PART_2]);
+        fileWriteRepo.findLibraryFileWriteConfig.mockResolvedValueOnce({ ...DEFAULT_LIB_CONFIG, fileWriteEnabled: false });
+        probeLengths({ [PART_1.absolutePath]: 60_000, [PART_2.absolutePath]: 40_000 });
+        writer.write.mockResolvedValue(SUCCESS);
+
+        const refused = await service.writeChapters(5, ORDERED, CHAPTERS, 7).catch((error: unknown) => error);
+
+        expect(refused).toBeInstanceOf(ChapterWriteUnavailableError);
+        expect((refused as ChapterWriteUnavailableError).reason).toBe('library_disabled');
+        expect(probeAudioDurationMsMock).not.toHaveBeenCalled();
+        expect(writer.write).not.toHaveBeenCalled();
+        expect(fileWriteRepo.insertLog).not.toHaveBeenCalled();
+        await expect(service.writeChapters(5, ORDERED, CHAPTERS, 7)).resolves.toMatchObject({ status: 'success' });
+      });
+
+      it('refuses when a listed file no longer belongs to the book', async () => {
+        const { service, fileWriteRepo, writer } = makeService();
+        fileWriteRepo.findFilesForBook.mockResolvedValue([PART_1]);
+
+        await expect(service.writeChapters(5, ORDERED, CHAPTERS, 7)).rejects.toMatchObject({
+          response: expect.objectContaining({ errorCode: 'CHAPTERS_STALE' }),
+        });
+        expect(writer.write).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -1649,7 +1959,10 @@ describe('FileWriteService', () => {
       registry.supports.mockReturnValue(false);
       fileWriteRepo.insertLog.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('connection reset')).mockResolvedValueOnce(undefined);
 
-      await expect(service.writeToFile(20, 'sync', 7)).resolves.toMatchObject({ status: 'skipped', reason: 'format not supported' });
+      await expect(service.writeToFile(20, 'sync', 7)).resolves.toMatchObject({
+        status: 'skipped',
+        reason: 'format not supported',
+      });
       expect(fileWriteRepo.insertLog).toHaveBeenCalledTimes(3);
     });
   });
@@ -1716,6 +2029,285 @@ describe('FileWriteService', () => {
         { fileId: 1, format: 'epub', writable: true, reason: null, writableFields: [...EPUB_BOOK_FILE_WRITE_FIELDS] },
         { fileId: 2, format: 'epub', writable: false, reason: 'format_disabled', writableFields: [] },
       ]);
+    });
+  });
+
+  describe('audio cover embed', () => {
+    const readAlong = {
+      id: 2,
+      absolutePath: '/books/lib/book.readaloud.epub',
+      format: 'epub',
+      sizeBytes: 40,
+      fileHash: 'old-hash',
+      libraryId: 2,
+      role: 'content',
+      sortOrder: 1,
+      mediaOverlayAvailable: true,
+    };
+    const plain = { ...readAlong, id: 1, absolutePath: '/books/lib/book.epub', fileHash: 'plain-hash', sortOrder: 0, mediaOverlayAvailable: false };
+
+    function arrange(config: Record<string, unknown> = {}, files: unknown[] = [plain, readAlong]) {
+      const coverStore = { resolve: vi.fn().mockResolvedValue('/covers/5/audio/cover_extracted.jpg') };
+      const context = makeService({}, coverStore);
+      context.fileWriteRepo.findFilesForBook.mockResolvedValue(files);
+      context.fileWriteRepo.findLibraryFileWriteConfig.mockResolvedValue({ ...DEFAULT_LIB_CONFIG, fileWriteReadAlongEnabled: true, ...config });
+      mockReadFile.mockResolvedValue(Buffer.from('square') as never);
+      context.writer.embedAudioCover.mockImplementation(async (_path: string, _bytes: Buffer, options: { beforeWrite?: () => Promise<void> }) => {
+        await options.beforeWrite?.();
+        return { status: 'success', fieldsWritten: ['audioCoverBytes'], durationMs: 5 };
+      });
+      return context;
+    }
+
+    it("writes the audio slot into the read-along EPUB only, never the plain one, and never the book's metadata", async () => {
+      const { service, writer, coverStore, fileWriteRepo, lockService } = arrange();
+
+      const result = await service.embedAudioCover(5, 7);
+
+      expect(coverStore.resolve).toHaveBeenCalledWith(5, { medium: 'audio', variant: 'cover', strict: true });
+      expect(writer.embedAudioCover).toHaveBeenCalledTimes(1);
+      expect(writer.embedAudioCover).toHaveBeenCalledWith(
+        '/books/lib/book.readaloud.epub',
+        Buffer.from('square'),
+        expect.objectContaining({ dryRun: false }),
+      );
+      expect(writer.write).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ status: 'success', code: 'embedded', fieldsWritten: ['audioCoverBytes'] });
+      expect(lockService.withLock).toHaveBeenCalledWith(bookOperationLockKey(5), expect.any(Function));
+      expect(lockService.withLock).toHaveBeenCalledWith('/books/lib/book.readaloud.epub', expect.any(Function));
+      expect(fileWriteRepo.setLastWrittenAt).toHaveBeenCalledWith(5, expect.any(Date));
+      expect(fileWriteRepo.insertLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bookId: 5,
+          bookFileId: 2,
+          userId: 7,
+          format: 'epub',
+          triggeredBy: 'sync',
+          result: expect.objectContaining({ status: 'success' }),
+        }),
+      );
+    });
+
+    it('records the old hash before the file changes and refreshes its state after', async () => {
+      computeFileHashMock.mockReset();
+      computeFileHashMock.mockResolvedValue('new-hash');
+      const { service, fileWriteRepo, writer } = arrange();
+      const order: string[] = [];
+      fileWriteRepo.recordHashHistory.mockImplementation(() => Promise.resolve(void order.push('history')));
+      writer.embedAudioCover.mockImplementation(async (_path: string, _bytes: Buffer, options: { beforeWrite?: () => Promise<void> }) => {
+        await options.beforeWrite?.();
+        order.push('write');
+        return { status: 'success', fieldsWritten: ['audioCoverBytes'], durationMs: 5 };
+      });
+      fileWriteRepo.updateFileStateAfterMetadataWrite.mockImplementation(() => Promise.resolve(void order.push('state')));
+
+      await service.embedAudioCover(5, 7);
+
+      expect(order).toEqual(['history', 'write', 'state']);
+      expect(fileWriteRepo.recordHashHistory).toHaveBeenCalledWith(2, 'old-hash', 'file_write');
+      expect(fileWriteRepo.updateFileStateAfterMetadataWrite).toHaveBeenCalledWith(
+        5,
+        2,
+        'old-hash',
+        expect.objectContaining({ fileHash: 'new-hash' }),
+      );
+    });
+
+    it('does not touch the hash history or the file state when the cover is already embedded', async () => {
+      const { service, fileWriteRepo, writer } = arrange();
+      writer.embedAudioCover.mockResolvedValue({ status: 'skipped', reason: 'audio cover unchanged', fieldsWritten: [], durationMs: 1 });
+
+      const result = await service.embedAudioCover(5, 7);
+
+      expect(result).toMatchObject({ status: 'skipped', code: 'unchanged', reason: 'audio cover unchanged' });
+      expect(fileWriteRepo.recordHashHistory).not.toHaveBeenCalled();
+      expect(fileWriteRepo.updateFileStateAfterMetadataWrite).not.toHaveBeenCalled();
+      expect(fileWriteRepo.setLastWrittenAt).not.toHaveBeenCalled();
+    });
+
+    it('writes while the library switch for automatic write-back is off', async () => {
+      const { service, writer } = arrange({ fileWriteEnabled: false });
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({ status: 'success' });
+      expect(writer.embedAudioCover).toHaveBeenCalled();
+    });
+
+    it('stays out of a read-along EPUB while the library does not write to them, and says why', async () => {
+      const { service, writer, coverStore, fileWriteRepo } = arrange({ fileWriteReadAlongEnabled: false });
+
+      const result = await service.embedAudioCover(5, 7);
+
+      expect(result).toMatchObject({ status: 'skipped', code: 'write_disabled', reason: 'format disabled' });
+      expect(writer.embedAudioCover).not.toHaveBeenCalled();
+      expect(coverStore.resolve).not.toHaveBeenCalled();
+      expect(fileWriteRepo.insertLog).toHaveBeenCalledWith(
+        expect.objectContaining({ bookFileId: 2, result: expect.objectContaining({ reason: 'format disabled' }) }),
+      );
+    });
+
+    it('applies the read-along size limit to the size on disk', async () => {
+      const { service, writer } = arrange({ fileWriteReadAlongMaxFileSizeMb: 100 });
+      diskSizes.set(readAlong.absolutePath, 400 * 1024 * 1024);
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({
+        status: 'skipped',
+        code: 'over_size_limit',
+        reason: 'file exceeds size limit',
+      });
+      expect(writer.embedAudioCover).not.toHaveBeenCalled();
+    });
+
+    it('skips a book with no read-along EPUB', async () => {
+      const { service, writer } = arrange({}, [plain]);
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({
+        status: 'skipped',
+        code: 'no_read_along_file',
+        reason: 'no read-along EPUB',
+      });
+      expect(writer.embedAudioCover).not.toHaveBeenCalled();
+    });
+
+    it('ignores a read-along EPUB that is only a supplement', async () => {
+      const { service } = arrange({}, [{ ...readAlong, role: 'supplement' }]);
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({ status: 'skipped', reason: 'no read-along EPUB' });
+    });
+
+    it('skips a book with no audiobook cover, never falling back to the book cover', async () => {
+      const { service, writer, coverStore } = arrange();
+      coverStore.resolve.mockResolvedValue(null);
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({ status: 'skipped', code: 'no_audio_cover', reason: 'no audiobook cover' });
+      expect(coverStore.resolve).toHaveBeenCalledTimes(1);
+      expect(writer.embedAudioCover).not.toHaveBeenCalled();
+    });
+
+    it('reports a dry run without recording anything or suppressing the watcher', async () => {
+      const { service, writer, selfWriteRegistry } = arrange();
+      const begin = vi.spyOn(selfWriteRegistry, 'begin');
+      writer.embedAudioCover.mockResolvedValue({ status: 'skipped', reason: 'dry-run', fieldsWritten: ['audioCoverBytes'], durationMs: 1 });
+
+      await expect(service.embedAudioCover(5, 7, true)).resolves.toMatchObject({ status: 'skipped', reason: 'dry-run' });
+
+      expect(writer.embedAudioCover).toHaveBeenCalledWith(expect.any(String), expect.any(Buffer), expect.objectContaining({ dryRun: true }));
+      expect(begin).toHaveBeenCalledWith([]);
+    });
+
+    it('keeps the watcher quiet about the file while it is written', async () => {
+      const { service, writer, selfWriteRegistry } = arrange();
+      let suppressed = false;
+      writer.embedAudioCover.mockImplementation(() => {
+        suppressed = selfWriteRegistry.isSuppressed('/books/lib/book.readaloud.epub');
+        return Promise.resolve({ status: 'success', fieldsWritten: ['audioCoverBytes'], durationMs: 1 });
+      });
+
+      await service.embedAudioCover(5, 7);
+
+      expect(suppressed).toBe(true);
+      expect(selfWriteRegistry.isSuppressed('/books/lib/book.readaloud.epub')).toBe(false);
+    });
+
+    it('returns a short, path-free reason when the writer throws, and logs the failure', async () => {
+      const { service, writer, fileWriteRepo } = arrange();
+      writer.embedAudioCover.mockRejectedValue(new Error('ENOSPC: no space left on device, write'));
+
+      const result = await service.embedAudioCover(5, 7);
+
+      expect(result).toMatchObject({ status: 'failed', code: 'failed' });
+      expect(result.reason).not.toContain('/books');
+      expect(fileWriteRepo.insertLog).toHaveBeenCalledWith(
+        expect.objectContaining({ bookFileId: 2, result: expect.objectContaining({ status: 'failed' }) }),
+      );
+      expect(fileWriteRepo.setLastWrittenAt).not.toHaveBeenCalled();
+    });
+
+    it('fails the file when its state cannot be refreshed after the write', async () => {
+      const { service, fileWriteRepo } = arrange();
+      fileWriteRepo.updateFileStateAfterMetadataWrite.mockRejectedValue(new Error('db down'));
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({ status: 'failed', reason: 'post-write file state refresh failed' });
+    });
+
+    it('gives a book whose read-along EPUBs all skipped for different reasons the first code a client has copy for', async () => {
+      const second = { ...readAlong, id: 3, absolutePath: '/books/lib/book.two.readaloud.epub', fileHash: 'h3', sortOrder: 2 };
+      const { service, writer } = arrange({ fileWriteReadAlongMaxFileSizeMb: 100 }, [plain, readAlong, second]);
+      diskSizes.set(readAlong.absolutePath, 400 * 1024 * 1024);
+      writer.embedAudioCover.mockResolvedValue({ status: 'skipped', reason: 'audio cover unchanged', fieldsWritten: [], durationMs: 1 });
+
+      const result = await service.embedAudioCover(5, 7);
+
+      expect(result).toMatchObject({ status: 'skipped', code: 'over_size_limit', reason: 'file exceeds size limit; audio cover unchanged' });
+    });
+
+    it('writes every read-along EPUB of the book and combines the outcomes', async () => {
+      const second = { ...readAlong, id: 3, absolutePath: '/books/lib/book.two.readaloud.epub', fileHash: 'h3', sortOrder: 2 };
+      const { service, writer } = arrange({}, [plain, readAlong, second]);
+      writer.embedAudioCover
+        .mockResolvedValueOnce({ status: 'success', fieldsWritten: ['audioCoverBytes'], durationMs: 5 })
+        .mockResolvedValueOnce({ status: 'failed', fieldsWritten: [], durationMs: 5, reason: 'disk full' });
+
+      const result = await service.embedAudioCover(5, 7);
+
+      expect(result).toMatchObject({ status: 'failed', fileCounts: { processed: 2, succeeded: 1, failed: 1, skipped: 0 } });
+    });
+
+    it('skips a writer that cannot hold an audiobook cover', async () => {
+      const { service, writer } = arrange();
+      Reflect.deleteProperty(writer, 'embedAudioCover');
+
+      await expect(service.embedAudioCover(5, 7)).resolves.toMatchObject({ status: 'skipped', code: 'unsupported', reason: 'format not supported' });
+    });
+
+    describe('in a generated file', () => {
+      it('writes the audio slot into the file at that path, outside the library locks, switches and hash history', async () => {
+        const { service, writer, coverStore, fileWriteRepo, lockService } = arrange({ fileWriteReadAlongEnabled: false });
+
+        const result = await service.embedAudioCoverInDraft(5, '/work/job/output.epub');
+
+        expect(coverStore.resolve).toHaveBeenCalledWith(5, { medium: 'audio', variant: 'cover', strict: true });
+        expect(writer.embedAudioCover).toHaveBeenCalledWith('/work/job/output.epub', Buffer.from('square'), { dryRun: false });
+        expect(result).toMatchObject({ status: 'success', code: 'embedded' });
+        expect(lockService.withLock).not.toHaveBeenCalled();
+        expect(fileWriteRepo.recordHashHistory).not.toHaveBeenCalled();
+        expect(fileWriteRepo.insertLog).not.toHaveBeenCalled();
+        expect(fileWriteRepo.findFilesForBook).not.toHaveBeenCalled();
+      });
+
+      it('skips a book with no audiobook cover without touching the file', async () => {
+        const { service, writer, coverStore } = arrange();
+        coverStore.resolve.mockResolvedValue(null);
+
+        await expect(service.embedAudioCoverInDraft(5, '/work/job/output.epub')).resolves.toMatchObject({
+          status: 'skipped',
+          code: 'no_audio_cover',
+        });
+        expect(writer.embedAudioCover).not.toHaveBeenCalled();
+      });
+
+      it('reports a write that throws instead of throwing, with a path-free reason', async () => {
+        const { service, writer } = arrange();
+        writer.embedAudioCover.mockRejectedValue(new Error('ENOSPC: no space left on device, write /work/job/output.epub.tmp'));
+
+        const result = await service.embedAudioCoverInDraft(5, '/work/job/output.epub');
+
+        expect(result).toMatchObject({ status: 'failed', code: 'failed' });
+        expect(result.reason).not.toContain('/work');
+      });
+
+      it('reports a file already holding the cover as unchanged', async () => {
+        const { service, writer } = arrange();
+        writer.embedAudioCover.mockResolvedValue({ status: 'skipped', reason: 'audio cover unchanged', fieldsWritten: [], durationMs: 1 });
+
+        await expect(service.embedAudioCoverInDraft(5, '/work/job/output.epub')).resolves.toMatchObject({ status: 'skipped', code: 'unchanged' });
+      });
+
+      it('skips when the EPUB writer cannot hold an audiobook cover', async () => {
+        const { service, writer } = arrange();
+        Reflect.deleteProperty(writer, 'embedAudioCover');
+
+        await expect(service.embedAudioCoverInDraft(5, '/work/job/output.epub')).resolves.toMatchObject({ status: 'skipped', code: 'unsupported' });
+      });
     });
   });
 

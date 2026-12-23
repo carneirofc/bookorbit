@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { BookOpen, ExternalLink, Eye, Folder, FolderPlus, Headphones, Pencil, Star, Trash2, X } from '@lucide/vue'
-import { usePermissions } from '@/features/auth/composables/usePermissions'
+import { BookOpen, ExternalLink, Folder, FolderPlus, Headphones, Pencil, Trash2, X } from '@lucide/vue'
 import { useLibraryPermissions } from '@/features/library/composables/useLibraryPermissions'
 import { Sheet, SheetContent, SheetTitle, SheetDescription } from '@/components/ui/sheet'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -14,6 +13,8 @@ import { useBookDetail } from '../composables/useBookDetail'
 import { useCoverVersions } from '../composables/useCoverVersions'
 import BookFormatChip from './BookFormatChip.vue'
 import { bookFormatEntries, fileFormatKey } from '../lib/book-formats'
+import { peekableFiles } from '../lib/peek-files'
+import BookPeekButton from './BookPeekButton.vue'
 import { displayPublishedDate } from '../lib/published-date'
 import { FORMAT_TO_GROUP, getPrimaryBookFile, isComicFormat } from '@bookorbit/types'
 import { useBookCoverAspectRatio } from '../composables/useBookCoverAspectRatio'
@@ -22,14 +23,20 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useSafeHtml } from '@/features/book/composables/useSafeHtml'
 import BookCoverArtwork from './BookCoverArtwork.vue'
 import BookCoverSurface from './BookCoverSurface.vue'
+import PersonalRatingStars from './PersonalRatingStars.vue'
+import { formatNumber } from '@/i18n/formatters'
 import { useI18n } from 'vue-i18n'
+import { issueDateText } from '@/features/series/lib/issue-label'
+import { primarySeriesMembership } from '@/features/series/lib/series-membership'
+import { seriesPlaceLabel } from '@/features/series/lib/series-place-label'
+import { primarySeriesUnit, primarySeriesVolumeIndex } from '@/features/series/lib/series-unit-label'
 
 const { t } = useI18n()
 
 const props = defineProps<{ bookId: number | null; open: boolean }>()
-const { hasPermission } = usePermissions()
 const { hasLibraryPermission } = useLibraryPermissions()
 const canEditMetadata = computed(() => hasLibraryPermission('library_edit_metadata', detail.value?.libraryId, 'editor'))
+const canDeleteBook = computed(() => hasLibraryPermission('library_delete_books', detail.value?.libraryId, 'editor'))
 const emit = defineEmits<{
   'update:open': [value: boolean]
   action: [type: 'add-to-collection' | 'delete']
@@ -69,14 +76,20 @@ const coverSeed = computed(() => (detail.value ? (detail.value.title ?? detail.v
 const coverPlaceholderTitle = computed(() => (detail.value ? (detail.value.title ?? detail.value.folderPath.split('/').pop() ?? null) : null))
 
 const seriesLine = computed(() => {
-  if (!detail.value?.seriesName) return null
-  const idx = detail.value.seriesIndex
-  return idx != null ? `${detail.value.seriesName} #${idx}` : detail.value.seriesName
+  const book = detail.value
+  if (!book?.seriesName) return null
+  return seriesPlaceLabel(t, {
+    seriesName: book.seriesName,
+    seriesIndex: book.seriesIndex,
+    unit: primarySeriesUnit(book),
+    volumeIndex: primarySeriesVolumeIndex(book),
+    kind: primarySeriesMembership(book)?.kind,
+    issue: book.issue,
+  })
 })
 
 const authorLine = computed(() => detail.value?.authors.map((a) => a.name).join(', ') ?? null)
 const coverAuthors = computed(() => detail.value?.authors.map((a) => a.name) ?? null)
-const ratingStars = [1, 2, 3, 4, 5]
 const providerLinks = computed(() => (detail.value ? createBookProviderLinks(detail.value.providerIds) : []))
 
 const safeDescription = useSafeHtml(() => detail.value?.description)
@@ -101,13 +114,18 @@ const primaryFile = computed(() => (detail.value ? getPrimaryBookFile(detail.val
 const isPrimaryAudio = computed(() => primaryFile.value?.format != null && FORMAT_TO_GROUP[primaryFile.value.format] === 'audio')
 const isPrimaryComic = computed(() => primaryFile.value?.format != null && isComicFormat(primaryFile.value.format))
 const formatEntries = computed(() => (detail.value ? bookFormatEntries(detail.value.files, detail.value.formatPriority) : []))
-const publishedDisplay = computed(() => (detail.value ? displayPublishedDate(detail.value.publishedDate, detail.value.publishedYear) : null))
+const peekFiles = computed(() => peekableFiles(formatEntries.value.flatMap((entry) => entry.files)))
+const publishedDisplay = computed(() => {
+  const book = detail.value
+  if (!book) return null
+  return book.issue ? issueDateText(book.issue) : displayPublishedDate(book.publishedDate, book.publishedYear)
+})
 
 function providerLinkStyle(provider: string) {
   const color = getProviderColor(provider)
   return {
-    borderColor: `${color}66`,
-    backgroundColor: `${color}12`,
+    borderColor: `color-mix(in srgb, ${color} 40%, transparent)`,
+    backgroundColor: `color-mix(in srgb, ${color} 7%, transparent)`,
   }
 }
 
@@ -127,22 +145,18 @@ function handleCoverClick() {
   if (coverLoaded.value && !coverFailed.value) coverLightboxOpen.value = true
 }
 
-function openBookWithMode(mode?: 'peek') {
+function openBook() {
   if (!primaryFile.value || !detail.value) return
   router.push({
     name: 'reader',
     params: { bookId: detail.value.id, fileId: primaryFile.value.id },
-    query: mode === 'peek' ? { format: primaryFile.value.format ?? 'epub', mode } : { format: primaryFile.value.format ?? 'epub' },
+    query: { format: primaryFile.value.format ?? 'epub' },
   })
   emit('update:open', false)
 }
 
-function openBook() {
-  openBookWithMode()
-}
-
-function peekBook() {
-  openBookWithMode('peek')
+function closeQuickView() {
+  emit('update:open', false)
 }
 
 function editMetadata() {
@@ -258,13 +272,8 @@ function handleDelete() {
                 <p v-if="authorLine" class="text-xs text-foreground mt-2">{{ authorLine }}</p>
                 <p v-if="seriesLine" class="text-xs text-muted-foreground mt-0.5 italic">{{ seriesLine }}</p>
                 <div v-if="detail.rating != null" class="mt-2 flex items-center gap-1">
-                  <Star
-                    v-for="star in ratingStars"
-                    :key="star"
-                    class="size-3"
-                    :class="detail.rating >= star ? 'fill-amber-400 text-amber-400' : 'text-muted-foreground'"
-                  />
-                  <span class="text-[10px] text-muted-foreground ml-1">{{ detail.rating }}/5</span>
+                  <PersonalRatingStars :rating="detail.ratingExact ?? detail.rating" :size="12" />
+                  <span class="text-[10px] text-muted-foreground ml-1">{{ formatNumber(detail.ratingExact ?? detail.rating) }}/5</span>
                 </div>
               </div>
             </div>
@@ -372,7 +381,7 @@ function handleDelete() {
               <div class="border-t pt-4">
                 <div v-if="detail.description">
                   <div
-                    class="text-sm leading-relaxed text-foreground transition-all"
+                    class="description-content text-sm leading-relaxed text-foreground transition-all"
                     :class="descriptionExpanded ? '' : 'line-clamp-4'"
                     v-html="safeDescription"
                   />
@@ -408,19 +417,7 @@ function handleDelete() {
               <ExternalLink class="size-4" />
               <span class="hidden sm:inline">{{ t('book.actions.details') }}</span>
             </button>
-            <Tooltip>
-              <TooltipTrigger as-child>
-                <button
-                  class="flex items-center justify-center gap-1.5 h-9 px-3 rounded-md border border-input bg-background text-sm hover:bg-muted transition-colors disabled:opacity-50"
-                  :disabled="!primaryFile"
-                  :aria-label="t('book.actions.peek')"
-                  @click="peekBook"
-                >
-                  <Eye class="size-3.5" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>{{ t('book.actions.peek') }}</TooltipContent>
-            </Tooltip>
+            <BookPeekButton v-if="detail" :book-id="detail.id" :files="peekFiles" @opened="closeQuickView" />
             <Tooltip v-if="canEditMetadata">
               <TooltipTrigger as-child>
                 <button
@@ -444,7 +441,7 @@ function handleDelete() {
               </TooltipTrigger>
               <TooltipContent>{{ t('book.actions.addToCollection') }}</TooltipContent>
             </Tooltip>
-            <Tooltip v-if="hasPermission('library_delete_books')">
+            <Tooltip v-if="canDeleteBook">
               <TooltipTrigger as-child>
                 <button
                   data-testid="quick-view-action-delete"

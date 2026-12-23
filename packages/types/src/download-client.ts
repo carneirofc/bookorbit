@@ -6,7 +6,7 @@ import type { IndexerColor, ReleaseUnitChoice } from "./indexer";
  * deliberately absent: it has no address, no credentials and nothing to choose, so making it a
  * configurable client type would only ask an operator to create a record of nothing.
  */
-export const DOWNLOAD_CLIENT_TYPES = ["qbittorrent", "transmission", "deluge", "nzbget", "sabnzbd"] as const;
+export const DOWNLOAD_CLIENT_TYPES = ["qbittorrent", "transmission", "deluge", "rtorrent", "nzbget", "sabnzbd", "torbox"] as const;
 export type DownloadClientType = (typeof DOWNLOAD_CLIENT_TYPES)[number];
 
 /**
@@ -20,8 +20,10 @@ export const DOWNLOAD_CLIENT_DELIVERY: Record<DownloadClientType, DownloadDelive
   qbittorrent: "torrent",
   transmission: "torrent",
   deluge: "torrent",
+  rtorrent: "torrent",
   nzbget: "usenet",
   sabnzbd: "usenet",
+  torbox: "torrent",
 };
 
 export type DownloadClientCredentialKind = "usernamePassword" | "apiKey";
@@ -31,8 +33,53 @@ export const DOWNLOAD_CLIENT_CREDENTIAL_KIND: Record<DownloadClientType, Downloa
   qbittorrent: "usernamePassword",
   transmission: "usernamePassword",
   deluge: "usernamePassword",
+  rtorrent: "usernamePassword",
   nzbget: "usernamePassword",
   sabnzbd: "apiKey",
+  torbox: "apiKey",
+};
+
+/**
+ * A cloud client fetches finished files into BookOrbit's own staging root instead of exposing a
+ * filesystem the import could map, so it needs no path mappings and the form hides them.
+ */
+export const DOWNLOAD_CLIENT_STAGES_LOCALLY: Record<DownloadClientType, boolean> = {
+  qbittorrent: false,
+  transmission: false,
+  deluge: false,
+  rtorrent: false,
+  nzbget: false,
+  sabnzbd: false,
+  torbox: true,
+};
+
+/**
+ * A cloud client offers no way to hand a download back: removing it from BookOrbit deletes the
+ * item and its files on the client's side whatever the operator chose, so the UI must say that
+ * rather than promise a copy nothing can keep.
+ */
+export const DOWNLOAD_CLIENT_ALWAYS_DELETES_REMOTE: Record<DownloadClientType, boolean> = {
+  qbittorrent: false,
+  transmission: false,
+  deluge: false,
+  rtorrent: false,
+  nzbget: false,
+  sabnzbd: false,
+  torbox: true,
+};
+
+/**
+ * Whether a client may drop a download and its files once it is imported. A Usenet job has
+ * nothing left to do after that; a torrent is still seeding, and removing it is the operator's call.
+ */
+export const DOWNLOAD_CLIENT_REMOVES_COMPLETED: Record<DownloadClientType, boolean> = {
+  qbittorrent: false,
+  transmission: false,
+  deluge: false,
+  rtorrent: false,
+  nzbget: true,
+  sabnzbd: true,
+  torbox: false,
 };
 
 export interface DownloadClientPathMapping {
@@ -59,6 +106,7 @@ export const DOWNLOAD_CLIENT_ERROR_CODES = [
   "DOWNLOAD_CLIENT_PATH_NOT_ABSOLUTE",
   "DOWNLOAD_CLIENT_MAPPING_REQUIRED",
   "DOWNLOAD_CLIENT_CREDENTIAL_REQUIRED",
+  "DOWNLOAD_CLIENT_REMOVE_COMPLETED_UNSUPPORTED",
   /** The test ran and the client refused or could not be reached. Carries the adapter's reason. */
   "DOWNLOAD_CLIENT_TEST_FAILED",
   "DOWNLOAD_CLIENT_RECONCILIATION_UNSUPPORTED",
@@ -80,7 +128,13 @@ export interface DownloadClientItem {
   /** The password itself never leaves the server; this only says whether one is stored. */
   hasPassword: boolean;
   category: string;
+  /** Audiobook grabs go here instead of `category`. Null keeps them under `category`. */
+  audiobookCategory: string | null;
+  /** Releases in a comic archive format (CBZ, CBR, CB7) go here instead of `category`. Null keeps them under `category`. */
+  comicCategory: string | null;
   useHardlinks: boolean;
+  /** Only ever true for a client `DOWNLOAD_CLIENT_REMOVES_COMPLETED` allows. */
+  removeCompletedDownloads: boolean;
   /** Download clients usually sit on the LAN, so reaching a private address is opt-in per row. */
   allowPrivateAddress: boolean;
   lastTestedAt: string | null;
@@ -131,7 +185,9 @@ export interface DownloadClientReconciliationItem {
 export interface DownloadClientReconciliationResult {
   clientId: number;
   supported: boolean;
+  /** The client's default category. `ownershipMarkers` holds every category the inventory covers. */
   ownershipMarker: string;
+  ownershipMarkers: string[];
   truncated: boolean;
   items: DownloadClientReconciliationItem[];
   missingAttempts: DownloadClientReconciliationAttempt[];
@@ -155,12 +211,31 @@ export interface CreateDownloadClientPayload {
   enabled?: boolean;
   priority?: number;
   category?: string;
+  /** Null or blank clears the override, filing audiobooks under `category` as before. */
+  audiobookCategory?: string | null;
+  /** Null or blank clears the override, filing comic archives under `category` as before. */
+  comicCategory?: string | null;
   useHardlinks?: boolean;
+  /** Defaults to false, which keeps every download in the client as before. */
+  removeCompletedDownloads?: boolean;
   allowPrivateAddress?: boolean;
   pathMappings?: DownloadClientPathMappingInput[];
 }
 
 export type UpdateDownloadClientPayload = Partial<Omit<CreateDownloadClientPayload, "adapterType">>;
+
+/**
+ * What the settings form sends to check a credential before anything is saved: enough to reach a
+ * client and nothing persisted, so an operator finds out their API key is wrong while they are
+ * still looking at the field they typed it into.
+ */
+export interface ValidateDownloadClientPayload {
+  adapterType: DownloadClientType;
+  baseUrl: string;
+  username?: string | null;
+  password?: string | null;
+  allowPrivateAddress?: boolean;
+}
 
 export interface DownloadClientTestResult {
   success: boolean;
@@ -223,7 +298,11 @@ export const UNSETTLED_BOOK_REQUEST_DOWNLOAD_STATUSES: readonly BookRequestDownl
   "needs_review",
 ];
 
-export const BOOK_REQUEST_DOWNLOAD_SOURCES = ["magnet", "torrent_file", "direct_url", "nzb_file"] as const;
+/**
+ * `upload` is a person sending the book's files from their own device. It is an attempt with no
+ * client and nothing to poll; released clients read a source they do not know as "other".
+ */
+export const BOOK_REQUEST_DOWNLOAD_SOURCES = ["magnet", "torrent_file", "direct_url", "nzb_file", "upload"] as const;
 export type BookRequestDownloadSource = (typeof BOOK_REQUEST_DOWNLOAD_SOURCES)[number];
 
 /** Which kind of client can carry out a grab of each source. */
@@ -232,6 +311,7 @@ export const DELIVERY_BY_DOWNLOAD_SOURCE: Record<BookRequestDownloadSource, Down
   torrent_file: "torrent",
   direct_url: "file",
   nzb_file: "usenet",
+  upload: "file",
 };
 
 export interface BookRequestDownloadItem {
@@ -240,6 +320,11 @@ export interface BookRequestDownloadItem {
   downloadClientId: number | null;
   downloadClientName: string | null;
   downloadClientColor: IndexerColor | null;
+  /**
+   * True when this attempt is held by a client that deletes it, files included, when removed:
+   * the operator is not offered a copy that client cannot keep.
+   */
+  alwaysDeletesRemote: boolean;
   source: BookRequestDownloadSource;
   /** Where the release came from, and null once that indexer row has been deleted. */
   indexerId: number | null;
@@ -265,6 +350,14 @@ export interface BookRequestDownloadItem {
    * Null everywhere else, including once one of them has been chosen.
    */
   releaseUnits: ReleaseUnitChoice[] | null;
+  /**
+   * Set only on an `upload` attempt: who sent the files, and how many of them the attempt expects
+   * and already holds. Absent on servers older than `book-request-upload`.
+   */
+  uploadedByUserId?: number | null;
+  uploadedByName?: string | null;
+  uploadFileCount?: number | null;
+  uploadFilesReceived?: number | null;
 }
 
 export interface SelectReleaseUnitPayload {
@@ -281,6 +374,8 @@ export interface BookRequestSeedStatus {
   downloadClientId: number;
   downloadClientName: string | null;
   clientKey: string;
+  /** True when removing this torrent deletes it and its files on the client's side for good. */
+  alwaysDeletesRemote: boolean;
   /** False once the client has stopped the torrent, whether by goal, by pause or by error. */
   seeding: boolean;
   ratio: number | null;

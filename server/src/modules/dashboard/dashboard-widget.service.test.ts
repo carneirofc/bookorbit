@@ -1,6 +1,7 @@
 import type { CurrentlyReadingWidgetData, LibraryOverviewWidgetData, NeglectedGemsWidgetData, ReadingStreakWidgetData } from '@bookorbit/types';
 
 import type { RequestUser } from '../../common/types/request-user';
+import { primeServerTextCatalog, resetServerTextCache } from '../../common/i18n/server-text';
 import { pickAnnotationIndex } from './dashboard-widget.calculations';
 import { DashboardWidgetService } from './dashboard-widget.service';
 import { EMPTY_CONTENT_FILTER_RULES } from '@bookorbit/types';
@@ -51,8 +52,9 @@ function makeService() {
   };
 
   const events = new ReadingAttemptEventsService();
-  const service = new DashboardWidgetService(widgetRepo as never, libraryService as never, events);
-  return { service, widgetRepo, libraryService, events };
+  const coverStore = { versionsFor: vi.fn().mockResolvedValue(new Map()) };
+  const service = new DashboardWidgetService(widgetRepo as never, libraryService as never, events, coverStore as never);
+  return { service, widgetRepo, libraryService, events, coverStore };
 }
 
 describe('DashboardWidgetService', () => {
@@ -183,6 +185,111 @@ describe('DashboardWidgetService', () => {
     });
   });
 
+  describe('cover versions', () => {
+    const highlight = (bookId: number, text: string) => ({
+      text,
+      note: null,
+      bookTitle: `Book ${bookId}`,
+      bookId,
+      hasCover: true,
+      chapterTitle: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    it('names the cover version of each book currently being read', async () => {
+      const { service, widgetRepo, libraryService, coverStore } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      widgetRepo.getCurrentlyReadingBooks.mockResolvedValue({
+        books: [
+          { bookId: 10, title: 'A', authors: [], progress: 10, hasCover: true },
+          { bookId: 11, title: 'B', authors: [], progress: 20, hasCover: true },
+        ],
+      });
+      coverStore.versionsFor.mockResolvedValue(new Map([[10, 'ebook:v10:-']]));
+
+      const result = await service.getCurrentlyReading(makeUser());
+
+      expect(coverStore.versionsFor).toHaveBeenCalledWith([10, 11]);
+      expect(result.books.map((book) => book.coverVersion)).toEqual(['ebook:v10:-', undefined]);
+    });
+
+    it('names the version of the highlight book and of every shelf highlight', async () => {
+      const { service, widgetRepo, libraryService, coverStore } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      widgetRepo.getAnnotationCount.mockResolvedValue(10);
+      widgetRepo.getAnnotationByOffset.mockResolvedValue(highlight(5, 'first'));
+      widgetRepo.getHighlightsFromOtherBooks.mockResolvedValue([highlight(6, 'second'), highlight(7, 'third')]);
+      coverStore.versionsFor.mockResolvedValue(
+        new Map([
+          [5, 'ebook:v5:-'],
+          [6, 'ebook:v6:-'],
+          [7, 'ebook:v7:-'],
+        ]),
+      );
+
+      const single = await service.getHighlightOfTheDay(makeUser());
+      const shelf = await service.getHighlights(makeUser());
+
+      expect(single!.coverVersion).toBe('ebook:v5:-');
+      expect(shelf.map((item) => item.coverVersion)).toEqual(['ebook:v5:-', 'ebook:v6:-', 'ebook:v7:-']);
+    });
+
+    it('names the version of each neglected gem and of the long-wait book', async () => {
+      const { service, widgetRepo, libraryService, coverStore } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      widgetRepo.getNeglectedGems.mockResolvedValue({
+        gems: [{ bookId: 1, title: 'Gem', hasCover: true, rating: 5, waitingDays: 100, genre: null }],
+      });
+      widgetRepo.getLongWait.mockResolvedValue({
+        bookId: 7,
+        title: 'Old',
+        hasCover: true,
+        addedAt: '2024-01-01T00:00:00.000Z',
+        waitingDays: 847,
+        pageCount: null,
+        genre: null,
+        fileId: null,
+        fileFormat: null,
+      });
+      coverStore.versionsFor.mockResolvedValue(
+        new Map([
+          [1, 'ebook:v1:-'],
+          [7, 'ebook:v7:-'],
+        ]),
+      );
+
+      const gems = await service.getNeglectedGems(makeUser());
+      const longWait = await service.getLongWait(makeUser());
+
+      expect(gems.gems[0]!.coverVersion).toBe('ebook:v1:-');
+      expect(longWait!.coverVersion).toBe('ebook:v7:-');
+    });
+
+    it('answers no long-wait book without asking the cover store', async () => {
+      const { service, widgetRepo, libraryService, coverStore } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      widgetRepo.getLongWait.mockResolvedValue(null);
+
+      await expect(service.getLongWait(makeUser())).resolves.toBeNull();
+      expect(coverStore.versionsFor).not.toHaveBeenCalled();
+    });
+
+    it('reads the version on every request, so a changed cover reaches a cached payload at once', async () => {
+      const { service, widgetRepo, libraryService, coverStore } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      const fromRepo = { gems: [{ bookId: 1, title: 'Gem', hasCover: true, rating: 5, waitingDays: 100, genre: null }] };
+      widgetRepo.getNeglectedGems.mockResolvedValue(fromRepo);
+      coverStore.versionsFor.mockResolvedValueOnce(new Map([[1, 'ebook:v1:-']])).mockResolvedValueOnce(new Map([[1, 'ebook:v2:-']]));
+
+      const first = await service.getNeglectedGems(makeUser());
+      const second = await service.getNeglectedGems(makeUser());
+
+      expect(widgetRepo.getNeglectedGems).toHaveBeenCalledTimes(1);
+      expect([first.gems[0]!.coverVersion, second.gems[0]!.coverVersion]).toEqual(['ebook:v1:-', 'ebook:v2:-']);
+      expect(fromRepo.gems[0]).not.toHaveProperty('coverVersion');
+    });
+  });
+
   describe('getReadingStreak', () => {
     it('delegates to widgetRepo with user id and accessible library ids', async () => {
       const { service, widgetRepo, libraryService } = makeService();
@@ -254,6 +361,45 @@ describe('DashboardWidgetService', () => {
       expect(result).not.toBeNull();
       expect(result!.text).toBe('A great quote');
       expect(widgetRepo.getAnnotationByOffset).toHaveBeenCalled();
+    });
+  });
+
+  describe('getHighlightWithOthers', () => {
+    function withHighlights(total: number) {
+      const made = makeService();
+      made.libraryService.findAccessibleLibraryIds.mockResolvedValue([7]);
+      made.widgetRepo.getAnnotationCount.mockResolvedValue(total);
+      made.widgetRepo.getAnnotationByOffset.mockImplementation((_userId: number, _libraries: number[], offset: number) =>
+        Promise.resolve({
+          annotationId: offset,
+          text: `Highlight ${offset}`,
+          note: null,
+          bookTitle: 'Book',
+          bookId: 1,
+          hasCover: false,
+          chapterTitle: null,
+          createdAt: '',
+        }),
+      );
+      return made;
+    }
+
+    it('spreads a bounded number of highlights over the whole collection, today first', async () => {
+      const { service } = withHighlights(500);
+
+      const today = await service.getHighlightOfTheDay(makeUser());
+      const highlight = await service.getHighlightWithOthers(makeUser());
+
+      expect(highlight?.annotationId).toBe(today?.annotationId);
+      const offsets = [highlight!, ...highlight!.others!].map((item) => item.annotationId);
+      expect(new Set(offsets).size).toBe(10);
+    });
+
+    it('never repeats one for a reader with few, and answers null for a reader with none', async () => {
+      const few = await withHighlights(3).service.getHighlightWithOthers(makeUser());
+      expect(new Set([few!, ...few!.others!].map((item) => item.annotationId)).size).toBe(3);
+
+      await expect(withHighlights(0).service.getHighlightWithOthers(makeUser())).resolves.toBeNull();
     });
   });
 
@@ -333,6 +479,41 @@ describe('DashboardWidgetService', () => {
       expect(result.title).toBeTruthy();
       expect(result.target).toBeGreaterThan(0);
       expect(typeof result.completed).toBe('boolean');
+    });
+
+    it('translates the title and description on the way out and leaves the cached English alone', async () => {
+      const { service, widgetRepo, libraryService } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      widgetRepo.getChallengePatternData.mockResolvedValue({
+        avgPageCount: 100,
+        uniqueGenresLast6Months: 10,
+        staleInProgressCount: 0,
+        currentStreak: 10,
+        maxStreakThisMonth: 10,
+        topAuthorBookCount: 1,
+        totalBooksRead: 20,
+        pagesThisMonth: 200,
+        shortBooksCompleted: 0,
+        newGenresRead: 0,
+        oldestInProgressFinished: false,
+        newAuthorsRead: 0,
+        pagesReadThisMonth: 200,
+      });
+      primeServerTextCatalog('de', {
+        monthlyChallenge: { 'page-milestone': { title: 'Seitenwender', description: 'Lies diesen Monat 500 Seiten' } },
+      });
+
+      try {
+        const german = await service.getMonthlyChallenge(makeUser(), 'de');
+        const english = await service.getMonthlyChallenge(makeUser());
+
+        expect(german.challengeType).toBe('page-milestone');
+        expect([german.title, german.description]).toEqual(['Seitenwender', 'Lies diesen Monat 500 Seiten']);
+        expect([english.title, english.description]).toEqual(['Page Turner', 'Read 500 pages this month']);
+        expect(widgetRepo.getChallengePatternData).toHaveBeenCalledTimes(1);
+      } finally {
+        resetServerTextCache();
+      }
     });
 
     it('marks finish-oldest challenge complete when oldestInProgressFinished is true', async () => {
@@ -689,6 +870,23 @@ describe('DashboardWidgetService', () => {
       expect(result).toEqual(candidates);
     });
 
+    it('starts the year-ago window at the first instant of a local day whose midnight a clock change skips', async () => {
+      // Santiago went from 00:00 straight to 01:00 on 2025-09-07, the first day of this window.
+      vi.setSystemTime(new Date('2026-09-21T15:00:00Z'));
+      const { service, widgetRepo, libraryService } = makeService();
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+
+      await service.getYearAgoCandidates(makeUser({ id: 42, settings: { timezone: 'America/Santiago' } }), 5);
+
+      expect(widgetRepo.getTopBooksReadBetween).toHaveBeenCalledWith(
+        42,
+        new Date('2025-09-07T04:00:00.000Z'),
+        new Date('2025-10-06T03:00:00.000Z'),
+        'America/Santiago',
+        5,
+      );
+    });
+
     it('does not serve the previous local day from the live cache after local midnight', async () => {
       const { service, widgetRepo, libraryService } = makeService();
       libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
@@ -842,37 +1040,6 @@ describe('DashboardWidgetService', () => {
       await service.getReadingDna(denver());
 
       expect(widgetRepo.getReadingDnaData).toHaveBeenCalledWith(42, [1], expect.any(Date), 'America/Denver', EMPTY_CONTENT_FILTER_RULES);
-    });
-  });
-
-  describe('getWidgets', () => {
-    it('resolves several widgets in one call', async () => {
-      const { service, widgetRepo, libraryService } = makeService();
-      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
-      widgetRepo.countCompletedBooks.mockResolvedValue(4);
-      widgetRepo.getLibraryOverview.mockResolvedValue({ totalBooks: 100, formats: [] });
-
-      const response = await service.getWidgets(['reading-goal', 'library-overview'], makeUser());
-
-      expect(response.items).toHaveLength(2);
-      expect(response.items.map((item) => item.type)).toEqual(['reading-goal', 'library-overview']);
-      expect(response.items.every((item) => item.failed)).toBe(false);
-      expect(response.items[0]?.data).toMatchObject({ completedBooks: 4 });
-    });
-
-    it('isolates a failing widget so the rest of the dashboard still loads', async () => {
-      const { service, widgetRepo, libraryService } = makeService();
-      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
-      widgetRepo.countCompletedBooks.mockRejectedValue(new Error('statement timeout'));
-      widgetRepo.getLibraryOverview.mockResolvedValue({ totalBooks: 100, formats: [] });
-
-      const response = await service.getWidgets(['reading-goal', 'library-overview'], makeUser());
-
-      const readingGoal = response.items.find((item) => item.type === 'reading-goal');
-      const libraryOverview = response.items.find((item) => item.type === 'library-overview');
-      expect(readingGoal).toMatchObject({ failed: true, data: null });
-      expect(libraryOverview?.failed).toBe(false);
-      expect(libraryOverview?.data).toBeTruthy();
     });
   });
 });

@@ -1,3 +1,4 @@
+import { PathService } from '../path/path.service';
 import { BadRequestException, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { basename, dirname, extname, join, relative, sep } from 'path';
@@ -5,14 +6,17 @@ import { mkdir, realpath, stat } from 'fs/promises';
 import { Readable } from 'stream';
 
 import { isAudioFormat, MetadataProviderKey, resolveBookDockSearchTitle, type BookDockMetadata } from '@bookorbit/types';
-import type { BookDockFileRow } from '../../db/schema';
+import type { BookDockFileRow, NewBookDockFileRow } from '../../db/schema';
+import { resolveSearchMediaKind } from '../../common/utils/book-media.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { canonicalIsbn13, normalizeMetadataIsbn } from '../../common/text-match/isbn-normalize';
+import { foldTextForComparison, normalizeTitleText } from '../../common/text-match/title-match';
 import { waitForDirectoryStability } from '../../common/utils/fs-stability.utils';
 import { SUPPORTED_BOOK_FORMATS, UploadValidatorService } from '../upload/upload-validator.service';
 import { UploadStorageService } from '../upload/upload-storage.service';
 import { AppSettingsService } from '../app-settings/app-settings.service';
 import { MetadataFetchPipeline } from '../metadata-fetch/metadata-fetch-pipeline';
+import { isExternalProviderIdKey } from '../metadata-fetch/provider-ids/provider-id.store';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
 import { interpretRelease } from '../scanner/lib/release-plan';
 import { buildSingleBookCandidate } from '../scanner/lib/walk';
@@ -20,9 +24,14 @@ import { BookDockRepository } from './book-dock.repository';
 import { BookDockMetadataService } from './book-dock-metadata.service';
 import { BookDockEventsService, BOOK_DOCK_FILE_INGESTED } from './book-dock-events.service';
 import { BookDockGateway } from './book-dock.gateway';
+import { isIgnoredDockPath } from './book-dock-ignored-entries';
 import { normalizeBookDockMetadata, normalizeBookDockMetadataSources } from './book-dock-metadata.utils';
 import { BookDockProcessingStateService } from './book-dock-processing-state.service';
 import { BookDockWorkQueue, type BookDockWorkPriority } from './book-dock-work-queue';
+import { LibraryDockRegistry } from './library-dock-registry.service';
+import { BookDockKeptFilesService } from './book-dock-kept-files.service';
+import { findLibrariesDir } from './library-dock-fs';
+import { LIBRARIES_DIR } from './library-dock-paths';
 
 const METADATA_QUEUE_CONCURRENCY = 1;
 const METADATA_QUEUE_DRAIN_DELAY_MS = 250;
@@ -31,14 +40,37 @@ const METADATA_QUEUE_INTER_BOOK_DELAY_MAX_MS = 1_000;
 const REQUEUE_BATCH_SIZE = 500;
 const PROCESSABLE_METADATA_STATUSES = new Set(['pending', 'extracting', 'fetching']);
 
+/** A file found in a library's dock: it starts out headed for that library and folder. */
+export interface BookDockArrival {
+  dockId: number;
+  libraryId: number;
+  /** Null when the dock's folder was removed from the library; the file then waits for one. */
+  folderId: number | null;
+}
+
+/** A library dock an upload goes into, already checked against the uploader and the file (D26). */
+export interface BookDockUploadDock extends BookDockArrival {
+  folderName: string;
+}
+
+type ArrivalColumns = (fileName: string) => Pick<NewBookDockFileRow, 'dockId' | 'targetLibraryId' | 'targetFolderId' | 'holdReason' | 'holdDetail'>;
+
 @Injectable()
 export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(BookDockIngestService.name);
   private bookDockPath: string;
+  /** Outside the dock, so the folder people drop books into only ever holds their own files. */
+  private readonly coversPath: string;
   private readonly metadataQueue: BookDockWorkQueue;
   private readonly forcedAutoFetchFileIds = new Set<number>();
+  /**
+   * Claimed rows already reported as still being copied in. The watcher treats every write as a
+   * fresh sighting, so a slow copy reaches the metadata job again and again; it is logged once.
+   */
+  private readonly reportedUnplacedFileIds = new Set<number>();
 
   constructor(
+    private readonly paths: PathService,
     private readonly config: ConfigService,
     private readonly repo: BookDockRepository,
     private readonly validator: UploadValidatorService,
@@ -49,9 +81,12 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     private readonly metadataFetchPipeline: MetadataFetchPipeline,
     private readonly processingState: BookDockProcessingStateService,
     private readonly gateway: BookDockGateway,
+    private readonly dockRegistry: LibraryDockRegistry,
+    private readonly keptFiles: BookDockKeptFilesService,
   ) {
     const appDataPath = this.config.get<string>('storage.appDataPath') ?? '/data';
     this.bookDockPath = this.config.get<string>('storage.bookDockPath') ?? join(appDataPath, 'book-dock');
+    this.coversPath = join(appDataPath, 'book-dock-covers');
     this.metadataQueue = new BookDockWorkQueue(
       METADATA_QUEUE_CONCURRENCY,
       (fileId) => this.processMetadataJob(fileId),
@@ -76,7 +111,8 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     this.metadataQueue.stop();
   }
 
-  async ingestUpload(rawFilename: string, fileStream: Readable, uploadedBy?: number): Promise<number> {
+  /** Without `dock` the upload lands in Unsorted, the Book Dock root. */
+  async ingestUpload(rawFilename: string, fileStream: Readable, uploadedBy?: number, dock?: BookDockUploadDock): Promise<number> {
     const filename = this.validator.sanitizeFilename(rawFilename);
     const ext = extname(filename).toLowerCase().slice(1);
 
@@ -85,13 +121,18 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     }
 
     const { tempPath, sizeBytes } = await this.storage.streamToTemp(fileStream);
+    using writes = new DisposableStack();
     let destPath: string | null = null;
 
     try {
-      destPath = await this.resolveUniquePath(join(this.bookDockPath, filename));
+      const directory = dock ? await this.uploadDockDirectory(dock.folderName) : this.bookDockPath;
+      const target = await this.resolveUniquePath(join(directory, filename));
+      writes.use(await this.paths.beginFileWrites([target]));
+      destPath = target;
 
       await this.storage.moveToPath(tempPath, destPath);
 
+      const arrival = await this.arrivalColumns(dock);
       const row = await this.repo.create({
         fileName: basename(destPath),
         absolutePath: destPath,
@@ -99,6 +140,7 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
         format: ext,
         status: 'pending',
         uploadedBy: uploadedBy ?? null,
+        ...arrival(filename),
       });
 
       this.extractMetadataAsync(row.id, ext, metadataQueuePriority(row));
@@ -139,7 +181,8 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     return queued;
   }
 
-  async ingestFromWatchedFolder(absolutePath: string): Promise<number | null> {
+  async ingestFromWatchedFolder(absolutePath: string, arrival?: BookDockArrival): Promise<number | null> {
+    if (isIgnoredDockPath(this.bookDockPath, absolutePath)) return null;
     const existing = await this.repo.findByAbsolutePath(absolutePath);
     if (existing) {
       this.requeueExistingIfProcessable(existing);
@@ -156,13 +199,17 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     } catch {
       return null;
     }
+    // Filed or discarded from a keep-original dock and still seeding: not a new arrival (D36).
+    if ((await this.keptFiles.unchangedKept([absolutePath])).has(absolutePath)) return null;
 
+    const arrivalColumns = await this.arrivalColumns(arrival);
     const row = await this.repo.create({
       fileName: basename(absolutePath),
       absolutePath,
       fileSize,
       format: ext,
       status: 'pending',
+      ...arrivalColumns(basename(absolutePath)),
     });
 
     this.extractMetadataAsync(row.id, ext, metadataQueuePriority(row));
@@ -170,10 +217,31 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     return row.id;
   }
 
-  /** Group a settled book folder, retaining the child directories absorbed by disc/stem folding. */
-  async ingestUnitDirectory(unitDirectory: string): Promise<{ created: number; consumedDirectories: Set<string> }> {
+  /**
+   * The owner of a claimed row saying its files are now in place. Unlike a watcher sighting, this
+   * is never dropped because the row is already being processed: that run may have found the copy
+   * unfinished and left the row for exactly this call.
+   */
+  async queuePlacedFile(absolutePath: string): Promise<void> {
+    const row = await this.repo.findByAbsolutePath(absolutePath);
+    if (!row) {
+      await this.ingestFromWatchedFolder(absolutePath);
+      return;
+    }
+    this.requeueExistingIfProcessable(row, true);
+  }
+
+  /**
+   * Group a settled book folder, retaining the child directories absorbed by disc/stem folding.
+   * `settled` is false when the folder was still being written after a minute; nothing is created
+   * then, because grouping it would make a book of the tracks that happen to have arrived so far.
+   */
+  async ingestUnitDirectory(
+    unitDirectory: string,
+    arrival?: BookDockArrival,
+  ): Promise<{ created: number; consumedDirectories: Set<string>; settled: boolean }> {
     const startedAt = Date.now();
-    const result = { created: 0, consumedDirectories: new Set<string>() };
+    const result = { created: 0, consumedDirectories: new Set<string>(), settled: true };
     if (await this.processingState.isPaused()) return result;
     if ((await this.repo.findByUnitDirectory(unitDirectory))?.autoFinalizeSuppressed) return result;
     let candidate = await buildSingleBookCandidate(unitDirectory, unitDirectory, [], (message) =>
@@ -181,7 +249,7 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     );
     if (!candidate) return result;
 
-    await waitForDirectoryStability(unitDirectory);
+    if (!(await waitForDirectoryStability(unitDirectory))) return { ...result, settled: false };
     if (await this.processingState.isPaused()) return result;
     const directoryOwner = await this.repo.findByUnitDirectory(unitDirectory);
     if (directoryOwner?.autoFinalizeSuppressed) return result;
@@ -205,6 +273,10 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
       return result;
     }
     const claimedPaths = await this.repo.findClaimedPaths([...byPath.keys()]);
+    // Files left behind by a keep-original dock count as claimed, so the book they made is not
+    // found again; one that changed since is forgotten and arrives again.
+    for (const path of await this.keptFiles.unchangedKept([...byPath.keys()])) claimedPaths.add(path);
+    const arrivalColumns = await this.arrivalColumns(arrival);
     for (const unit of plan.units) {
       if (await this.processingState.isPaused()) break;
       // A parent candidate may already include these tracks via disc or stem folding. Do not
@@ -227,6 +299,7 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
           format: primary.format,
           unitDirectory: owned ? unitDirectory : null,
           status: 'pending',
+          ...arrivalColumns(basename(primaryPath)),
         },
         unit.files
           .filter((file) => !claimedPaths.has(join(unitDirectory, file.path)))
@@ -254,6 +327,26 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
       );
     }
     return result;
+  }
+
+  /**
+   * The columns a file arriving in a library's dock starts with: that library and folder as its
+   * destination, and the reason it waits when it cannot be filed there as it stands. A library
+   * deleted since the dock was read leaves the file in Unsorted.
+   */
+  private async arrivalColumns(arrival: BookDockArrival | undefined): Promise<ArrivalColumns> {
+    if (!arrival) return () => ({});
+    const library = await this.repo.findLibraryFormats(arrival.libraryId);
+    if (!library) return () => ({});
+    const destination = { dockId: arrival.dockId, targetLibraryId: arrival.libraryId, targetFolderId: arrival.folderId };
+    const detail = { libraryId: arrival.libraryId, libraryName: library.name };
+    return (fileName) => {
+      if (!this.validator.isAllowedByLibrary(fileName, library.allowedFormats)) {
+        return { ...destination, holdReason: 'not_allowed_in_library', holdDetail: detail };
+      }
+      if (arrival.folderId === null) return { ...destination, holdReason: 'no_folder', holdDetail: detail };
+      return destination;
+    };
   }
 
   private extractMetadataAsync(fileId: number, format: string, priority?: BookDockWorkPriority): boolean {
@@ -295,12 +388,32 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     return queued;
   }
 
-  private requeueExistingIfProcessable(row: BookDockFileRow): boolean {
+  private requeueExistingIfProcessable(row: BookDockFileRow, rerunIfRunning = false): boolean {
     if (!PROCESSABLE_METADATA_STATUSES.has(row.status)) return false;
     const format = resolveSupportedFormat(row);
     if (!format) return false;
     if (this.processingState.getCachedPaused()) this.metadataQueue.pause();
-    return this.metadataQueue.enqueue(row.id, metadataQueuePriority(row));
+    return this.metadataQueue.enqueue(row.id, metadataQueuePriority(row), { rerunIfRunning });
+  }
+
+  /**
+   * Whether every file of a claimed row has all of its bytes on disk. The import that claims a row
+   * records each file's size from its source before it starts copying, so a shorter or missing file
+   * is one still being copied in: by a slow mount, a source that stalled, or an import a restart
+   * cut off. Reading it then would verify and file part of a book (#2391).
+   */
+  private async findUnplacedFile(row: BookDockFileRow): Promise<{ path: string; expectedBytes: number; placedBytes: number | null } | null> {
+    const unitFiles = await this.repo.findUnitFiles(row.id);
+    const files = unitFiles.length > 0 ? unitFiles : [row];
+    for (const file of files) {
+      if (!file.fileSize) continue;
+      const placedBytes = await stat(file.absolutePath).then(
+        (info) => info.size,
+        () => null,
+      );
+      if (placedBytes === null || placedBytes < file.fileSize) return { path: file.absolutePath, expectedBytes: file.fileSize, placedBytes };
+    }
+    return null;
   }
 
   private async processMetadataJob(fileId: number): Promise<void> {
@@ -317,10 +430,27 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
       const format = resolveSupportedFormat(row);
       if (!format) return;
 
-      const coversDir = join(this.bookDockPath, 'covers');
-      await this.repo.update(fileId, { status: 'extracting' });
+      // A row another module claimed before placing its files is left for that module to queue
+      // once they are complete. The watcher sees the first bytes land and gives up waiting after a
+      // minute, or after ten quiet seconds of a stalled source, long before a slow copy finishes.
+      if (row.autoFinalizeSuppressed) {
+        const unplaced = await this.findUnplacedFile(row);
+        if (unplaced) {
+          if (!this.reportedUnplacedFileIds.has(fileId)) {
+            this.reportedUnplacedFileIds.add(fileId);
+            this.logger.log(
+              `[book_dock.metadata_queue] [end] fileId=${fileId} path="${sanitizeLogValue(unplaced.path)}" placedBytes=${unplaced.placedBytes ?? 'missing'} expectedBytes=${unplaced.expectedBytes} - still being copied in, left for its import to queue`,
+            );
+          }
+          return;
+        }
+        this.reportedUnplacedFileIds.delete(fileId);
+      }
+
+      // What it waited on is worked out again once its metadata is in.
+      await this.repo.update(fileId, { status: 'extracting', holdReason: null });
       this.emitChange();
-      await this.metadataService.extractAndSave(fileId, row.absolutePath, format, coversDir);
+      await this.metadataService.extractAndSave(fileId, row.absolutePath, format, this.coversPath);
       await this.autoFetchMetadataAsync(fileId, forceAutoFetch);
       this.emitChange();
       this.events.emit(BOOK_DOCK_FILE_INGESTED, fileId);
@@ -348,6 +478,12 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
     return (await this.repo.bookLibraryExists(libraryId)) ? libraryId : null;
   }
 
+  /** A library dock's own auto-fetch choice, or the global one when it inherits. */
+  private async isAutoFetchEnabledFor(row: Pick<BookDockFileRow, 'dockId'>): Promise<boolean> {
+    const dock = row.dockId == null ? undefined : await this.dockRegistry.findById(row.dockId);
+    return dock?.autoFetchMetadata ?? (await this.appSettings.isBookDockAutoFetchEnabled());
+  }
+
   private async isReadAlong(absolutePath: string, format: string | null): Promise<boolean> {
     const startedAt = Date.now();
     const fields = await inspectEpubMediaOverlayFields(absolutePath, format, (err) => {
@@ -359,13 +495,9 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
   }
 
   private async autoFetchMetadataAsync(fileId: number, force = false): Promise<void> {
-    if (!force) {
-      const enabled = await this.appSettings.isBookDockAutoFetchEnabled();
-      if (!enabled) return;
-    }
-
     const row = await this.repo.findById(fileId);
     if (!row || row.status === 'error') return;
+    if (!force && !(await this.isAutoFetchEnabledFor(row))) return;
 
     const meta = row.embeddedMetadata;
     const params = {
@@ -373,6 +505,7 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
       author: meta?.authors?.[0] ?? undefined,
       isbn: meta?.isbn13?.trim() || meta?.isbn10?.trim() || undefined,
       isAudiobook: row.format != null && isAudioFormat(row.format),
+      mediaKind: resolveSearchMediaKind([{ format: row.format, role: 'content' }], row.format != null && isAudioFormat(row.format)),
     };
     if (!params.title && !params.isbn) return;
     // The same field rules the book will be refreshed by once it is on a shelf: the library it is
@@ -401,6 +534,8 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
         {
           coverMedia,
           lockedCoverSlots: [params.isAudiobook ? 'ebook' : 'audio'],
+          // Fetched values win over the file's own once filed, so the file's say what it already has.
+          statedFields: { genres: meta?.genres, seriesName: meta?.seriesName, seriesIndex: meta?.seriesIndex },
           cacheDirective: force ? { policy: 'refresh', allowFallback: false } : { policy: 'default', allowFallback: true },
         },
       );
@@ -413,10 +548,15 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
       delete sources.audioCoverUrl;
       const fetched = normalizeBookDockMetadata(resolved) ?? {};
       for (const [provider, providerId] of Object.entries(providerIds)) {
+        if (!providerId) continue;
         const field = BOOK_DOCK_PROVIDER_ID_FIELDS[provider as MetadataProviderKey];
-        if (!field || !providerId) continue;
-        (fetched as Record<string, unknown>)[field] = providerId;
-        sources[field] = provider;
+        if (field) {
+          (fetched as Record<string, unknown>)[field] = providerId;
+          sources[field] = provider;
+        } else if (isExternalProviderIdKey(provider)) {
+          // No column to name: an external provider's id rides along until the book is filed.
+          fetched.externalProviderIds = { ...fetched.externalProviderIds, [provider]: providerId };
+        }
       }
       const fetchedMetadataSources = normalizeBookDockMetadataSources(sources);
       const updates =
@@ -440,6 +580,15 @@ export class BookDockIngestService implements OnApplicationBootstrap, OnModuleDe
       this.logger.warn(`Auto-fetch metadata failed for Book Dock file ${fileId}: ${err instanceof Error ? err.message : String(err)}`);
       await this.repo.update(fileId, { status: 'ready' });
     }
+  }
+
+  /** The dock's folder under `_libraries`, made again if someone removed it. */
+  private async uploadDockDirectory(folderName: string): Promise<string> {
+    const librariesPath = (await findLibrariesDir(this.bookDockPath)) ?? join(this.bookDockPath, LIBRARIES_DIR);
+    const directory = join(librariesPath, folderName);
+    using _paths = await this.paths.beginFileWrites([directory]);
+    await mkdir(directory, { recursive: true });
+    return directory;
   }
 
   private async resolveUniquePath(desiredPath: string): Promise<string> {
@@ -495,18 +644,20 @@ function metadataQueuePriority(row: Pick<BookDockFileRow, 'id'> & Partial<Pick<B
 
 const STOP_WORDS = new Set(['a', 'an', 'the', 'and', 'or', 'of', 'in', 'to', 'for', 'by', 'at', 'on', 'is', 'it']);
 
+const NO_STOP_WORDS: ReadonlySet<string> = new Set();
+
+/** Falls back to every token when filtering leaves none, so a title such as "It" or "V." can still match itself. */
+function significantTokens(tokens: string[], stopWords: ReadonlySet<string>): Set<string> {
+  const significant = tokens.filter((t) => t.length > 1 && !stopWords.has(t));
+  return new Set(significant.length > 0 ? significant : tokens);
+}
+
 function tokenize(s: string): Set<string> {
-  return new Set(
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .filter((t) => t.length > 1 && !STOP_WORDS.has(t)),
-  );
+  return significantTokens(normalizeTitleText(s).split(' ').filter(Boolean), STOP_WORDS);
 }
 
 function jaccard(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 && b.size === 0) return 1;
+  // An empty side has nothing comparable, which is no evidence that the two values agree.
   if (a.size === 0 || b.size === 0) return 0;
   const intersection = [...a].filter((t) => b.has(t)).length;
   return intersection / (a.size + b.size - intersection);
@@ -529,22 +680,20 @@ function normalizeAuthorName(name: string): string {
   return name.toLowerCase();
 }
 
+function authorTokens(name: string): Set<string> {
+  const tokens = foldTextForComparison(normalizeAuthorName(name))
+    .replace(/[^\p{L}\p{M}\s]/gu, '')
+    .split(/\s+/)
+    .filter(Boolean);
+  return significantTokens(tokens, NO_STOP_WORDS);
+}
+
 function authorSimilarity(embAuthors: string[], fetchAuthors: string[]): number {
+  const fetchedTokens = fetchAuthors.map(authorTokens);
   let best = 0;
   for (const ea of embAuthors) {
-    const tokA = new Set(
-      normalizeAuthorName(ea)
-        .replace(/[^a-z\s]/g, '')
-        .split(/\s+/)
-        .filter((t) => t.length > 1),
-    );
-    for (const fa of fetchAuthors) {
-      const tokB = new Set(
-        normalizeAuthorName(fa)
-          .replace(/[^a-z\s]/g, '')
-          .split(/\s+/)
-          .filter((t) => t.length > 1),
-      );
+    const tokA = authorTokens(ea);
+    for (const tokB of fetchedTokens) {
       best = Math.max(best, jaccard(tokA, tokB));
     }
   }

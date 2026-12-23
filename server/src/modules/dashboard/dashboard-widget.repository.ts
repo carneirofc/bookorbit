@@ -1,5 +1,6 @@
+import { finishedReadScope } from '../user-book-status/finished-read-scope';
 import { Inject, Injectable } from '@nestjs/common';
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notInArray, sql, type SQL } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import type {
@@ -14,6 +15,8 @@ import type {
 } from '@bookorbit/types';
 
 import { DB } from '../../db';
+import { workKeySql } from '../../db/book-work-key';
+import { postgresTimeZone } from '../../db/postgres-timezone';
 import * as schema from '../../db/schema';
 import {
   audiobookProgress,
@@ -24,6 +27,7 @@ import {
   bookGenres,
   bookMetadata,
   books,
+  bookSeries,
   genres,
   libraries,
   readingProgress,
@@ -34,6 +38,7 @@ import {
   userReadingDailyStats,
 } from '../../db/schema';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
+import { magazineIssue, magazineIssueColumns } from '../../common/utils/published-date-precision.utils';
 import { toDateKeyInTimeZone } from '../../common/utils/timezone.utils';
 import { computeLongestStreak, computeStreakData, resolveResumeModes } from './dashboard-widget.calculations';
 import type { ResumeModeFile } from './dashboard-widget.calculations';
@@ -62,6 +67,11 @@ export interface YearProjectionWindow {
 
 const CURRENTLY_READING_LIMIT = 10;
 const DEFAULT_VIRTUAL_PAGE_COUNT = 300;
+
+// Highlights in PDFs that deny text extraction are stored without text; there is nothing to quote.
+function hasHighlightText(): SQL {
+  return sql`${annotations.text} <> ''`;
+}
 
 @Injectable()
 export class DashboardWidgetRepository {
@@ -93,7 +103,7 @@ export class DashboardWidgetRepository {
     const [row] = await this.db
       .select({ count: sql<number>`count(*)::int` })
       .from(readingAttempts)
-      .innerJoin(books, eq(books.id, readingAttempts.bookId))
+      .leftJoin(books, eq(books.id, readingAttempts.bookId))
       .where(
         and(
           eq(readingAttempts.userId, userId),
@@ -102,8 +112,7 @@ export class DashboardWidgetRepository {
           isNotNull(readingAttempts.endedOn),
           gte(readingAttempts.endedOn, fromDay),
           lt(readingAttempts.endedOn, untilDay),
-          inArray(books.libraryId, accessibleLibraryIds),
-          ...cfClauses,
+          finishedReadScope(accessibleLibraryIds, cfClauses),
         ),
       );
     return row?.count ?? 0;
@@ -153,7 +162,7 @@ export class DashboardWidgetRepository {
       .groupBy(readingAttempts.bookId)
       .orderBy(desc(sql`max(${readingAttempts.endedOn})`), desc(sql`max(${readingAttempts.id})`))
       .limit(limit);
-    return rows.map((row) => ({ bookId: row.bookId, finishedOn: String(row.finishedOn) }));
+    return rows.flatMap((row) => (row.bookId === null ? [] : [{ bookId: row.bookId, finishedOn: String(row.finishedOn) }]));
   }
 
   async getCurrentlyReadingBooks(
@@ -192,11 +201,13 @@ export class DashboardWidgetRepository {
         fileFormat: bookFiles.format,
         primaryFileId: books.primaryFileId,
         formatPriority: libraries.formatPriority,
+        ...magazineIssueColumns,
       })
       .from(userBookStatus)
       .innerJoin(books, eq(books.id, userBookStatus.bookId))
       .innerJoin(libraries, eq(libraries.id, books.libraryId))
       .innerJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
+      .leftJoin(bookSeries, eq(bookSeries.id, bookMetadata.seriesId))
       .leftJoin(bookFiles, eq(bookFiles.id, books.primaryFileId))
       .leftJoin(readingProgress, and(isNotNull(bookFiles.id), eq(readingProgress.bookFileId, bookFiles.id), eq(readingProgress.userId, userId)))
       .leftJoin(audiobookProgress, and(eq(audiobookProgress.bookId, books.id), eq(audiobookProgress.userId, userId)))
@@ -261,6 +272,7 @@ export class DashboardWidgetRepository {
       fileId: row.fileId ?? null,
       fileFormat: row.fileFormat ?? null,
       ...resolveResumeModes(filesByBookId.get(row.bookId) ?? [], row.primaryFileId, row.formatPriority as string[] | null),
+      ...magazineIssue(row),
     }));
 
     return { books: result };
@@ -327,7 +339,7 @@ export class DashboardWidgetRepository {
     timeZone: string,
     limit: number,
   ): Promise<Array<{ bookId: number; seconds: number; days: number; endProgress: number | null; firstDay: string; lastDay: string }>> {
-    const localDay = sql`(${readingSessions.startedAt} at time zone ${timeZone})::date`;
+    const localDay = sql`(${readingSessions.startedAt} at time zone ${postgresTimeZone(timeZone)})::date`;
     return this.db
       .select({
         bookId: readingSessions.bookId,
@@ -367,7 +379,9 @@ export class DashboardWidgetRepository {
         .select({ count: sql<number>`count(distinct ${bookMetadata.seriesId})::int` })
         .from(bookMetadata)
         .innerJoin(books, eq(books.id, bookMetadata.bookId))
-        .where(and(isNotNull(bookMetadata.seriesId), libraryFilter, ...cfClauses)),
+        // Magazines have a page of their own, and the Series page this number leads to leaves them out.
+        .innerJoin(bookSeries, and(eq(bookSeries.id, bookMetadata.seriesId), eq(bookSeries.kind, 'books')))
+        .where(and(libraryFilter, ...cfClauses)),
       this.db
         .select({ total: sql<number>`coalesce(sum(${bookFiles.sizeBytes}), 0)::bigint` })
         .from(bookFiles)
@@ -399,7 +413,15 @@ export class DashboardWidgetRepository {
       .from(annotations)
       .innerJoin(books, eq(books.id, annotations.bookId))
       .innerJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
-      .where(and(eq(annotations.userId, userId), isNull(annotations.deletedAt), inArray(books.libraryId, accessibleLibraryIds), ...cfClauses));
+      .where(
+        and(
+          eq(annotations.userId, userId),
+          isNull(annotations.deletedAt),
+          hasHighlightText(),
+          inArray(books.libraryId, accessibleLibraryIds),
+          ...cfClauses,
+        ),
+      );
 
     return row?.count ?? 0;
   }
@@ -415,6 +437,7 @@ export class DashboardWidgetRepository {
     const cfClauses = this.getContentFilterClauses(contentFilters);
     const rows = await this.db
       .select({
+        annotationId: annotations.id,
         text: annotations.text,
         note: annotations.note,
         bookTitle: bookMetadata.title,
@@ -426,7 +449,15 @@ export class DashboardWidgetRepository {
       .from(annotations)
       .innerJoin(books, eq(books.id, annotations.bookId))
       .innerJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
-      .where(and(eq(annotations.userId, userId), isNull(annotations.deletedAt), inArray(books.libraryId, accessibleLibraryIds), ...cfClauses))
+      .where(
+        and(
+          eq(annotations.userId, userId),
+          isNull(annotations.deletedAt),
+          hasHighlightText(),
+          inArray(books.libraryId, accessibleLibraryIds),
+          ...cfClauses,
+        ),
+      )
       .orderBy(annotations.id)
       .limit(1)
       .offset(offset);
@@ -435,6 +466,7 @@ export class DashboardWidgetRepository {
     if (!row) return null;
 
     return {
+      annotationId: row.annotationId,
       text: row.text,
       note: row.note,
       bookTitle: row.bookTitle,
@@ -457,6 +489,7 @@ export class DashboardWidgetRepository {
     const cfClauses = this.getContentFilterClauses(contentFilters);
     const rows = await this.db
       .selectDistinctOn([annotations.bookId], {
+        annotationId: annotations.id,
         text: annotations.text,
         note: annotations.note,
         bookTitle: bookMetadata.title,
@@ -472,6 +505,7 @@ export class DashboardWidgetRepository {
         and(
           eq(annotations.userId, userId),
           isNull(annotations.deletedAt),
+          hasHighlightText(),
           inArray(books.libraryId, accessibleLibraryIds),
           notInArray(annotations.bookId, [excludedBookId]),
           ...cfClauses,
@@ -481,6 +515,7 @@ export class DashboardWidgetRepository {
       .limit(limit);
 
     return rows.map((row) => ({
+      annotationId: row.annotationId,
       text: row.text,
       note: row.note,
       bookTitle: row.bookTitle,
@@ -536,8 +571,9 @@ export class DashboardWidgetRepository {
     const libFilter = inArray(books.libraryId, accessibleLibraryIds);
     const presentFilter = eq(books.status, 'present');
 
+    const readWorks = sql<number>`count(distinct ${workKeySql(userBookStatus.bookId)})::int`;
     const authorCountsSubq = this.db
-      .select({ c: sql<number>`count(${userBookStatus.bookId})::int`.as('c') })
+      .select({ c: readWorks.as('c') })
       .from(userBookStatus)
       .innerJoin(books, eq(books.id, userBookStatus.bookId))
       .innerJoin(bookAuthors, eq(bookAuthors.bookId, books.id))
@@ -589,12 +625,12 @@ export class DashboardWidgetRepository {
         ),
       this.db.select({ count: sql<number>`coalesce(max(${authorCountsSubq.c}), 0)::int` }).from(authorCountsSubq),
       this.db
-        .select({ count: sql<number>`count(*)::int` })
+        .select({ count: readWorks })
         .from(userBookStatus)
         .innerJoin(books, eq(books.id, userBookStatus.bookId))
         .where(and(eq(userBookStatus.userId, userId), eq(userBookStatus.status, 'read'), libFilter, presentFilter, ...cfClauses)),
       this.db
-        .select({ count: sql<number>`count(*)::int` })
+        .select({ count: readWorks })
         .from(userBookStatus)
         .innerJoin(books, eq(books.id, userBookStatus.bookId))
         .innerJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
@@ -915,13 +951,13 @@ export class DashboardWidgetRepository {
     const cfClauses = this.getContentFilterClauses(contentFilters);
     const libFilter = inArray(books.libraryId, accessibleLibraryIds);
     const presentFilter = eq(books.status, 'present');
-    const localStartHour = sql<number>`extract(hour from (${readingSessions.startedAt} at time zone ${timeZone}))::int`;
+    const localStartHour = sql<number>`extract(hour from (${readingSessions.startedAt} at time zone ${postgresTimeZone(timeZone)}))::int`;
 
     const [[statsRow], [genreRow], dailyRows, [peakRow], [knownSpeedRow], [unknownSpeedRow]] = await Promise.all([
       this.db
         .select({
           avg: sql<number>`coalesce(avg(${bookMetadata.pageCount}), 0)::int`,
-          total: sql<number>`count(*)::int`,
+          total: sql<number>`count(distinct ${workKeySql(userBookStatus.bookId)})::int`,
         })
         .from(userBookStatus)
         .innerJoin(books, eq(books.id, userBookStatus.bookId))
@@ -1137,7 +1173,7 @@ export class DashboardWidgetRepository {
         .innerJoin(bookAuthors, eq(bookAuthors.bookId, books.id))
         .where(and(readFilter, libFilter, presentFilter, ...cfClauses)),
       this.db
-        .select({ count: sql<number>`count(*)::int` })
+        .select({ count: sql<number>`count(distinct ${workKeySql(userBookStatus.bookId)})::int` })
         .from(userBookStatus)
         .innerJoin(books, eq(books.id, userBookStatus.bookId))
         .where(and(readFilter, libFilter, presentFilter, ...cfClauses)),

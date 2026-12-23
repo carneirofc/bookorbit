@@ -24,15 +24,20 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { imageContentTypeFromPath } from '../../common/image-content-type';
 import type { RequestUser } from '../../common/types/request-user';
 import { BookRequestService } from './book-request.service';
+import { ReleaseCoverService } from './indexers/release-cover.service';
+import { sendReleaseCover } from './indexers/release-cover.reply';
 import { DownloadClientConfigService } from './download-clients/download-client-config.service';
 import { RequestFulfillmentService } from './fulfillment/request-fulfillment.service';
 import { RequestImportService } from './fulfillment/request-import.service';
 import { RequestSeedService } from './fulfillment/request-seed.service';
 import { RequestVerificationService } from './fulfillment/request-verification.service';
+import { RequestUploadService } from './fulfillment/request-upload.service';
+import { PlanBookRequestUploadDto, StartBookRequestUploadDto, UPLOAD_PLAN_BODY_LIMIT_BYTES } from './dto/book-request-upload.dto';
 import { BulkBookRequestsDto, BulkRejectBookRequestsDto } from './dto/bulk-book-requests.dto';
 import { DecideBookRequestDto } from './dto/decide-book-request.dto';
 import { GRAB_BODY_LIMIT_BYTES, GrabBookRequestDto } from './dto/grab-book-request.dto';
 import { InspectBookRequestReleaseDto } from './dto/inspect-book-request-release.dto';
+import { ReleaseCoverQueryDto } from './dto/release-cover-query.dto';
 import { FulfillBookRequestDto } from './dto/fulfill-book-request.dto';
 import { ListAllBookRequestsDto } from './dto/list-book-requests.dto';
 import { ListRequesterOptionsDto } from './dto/list-requester-options.dto';
@@ -54,11 +59,25 @@ export class BookRequestAdminController {
     private readonly seed: RequestSeedService,
     private readonly imports: RequestImportService,
     private readonly verification: RequestVerificationService,
+    private readonly uploads: RequestUploadService,
+    private readonly covers: ReleaseCoverService,
   ) {}
 
   @Get()
   listAll(@Query() query: ListAllBookRequestsDto, @CurrentUser() user: RequestUser) {
     return this.service.listAll(query, user);
+  }
+
+  /** The approver queue's per-view row counts, under the same filters `listAll` takes. */
+  @Get('view-counts')
+  getViewCounts(@Query() query: ListAllBookRequestsDto, @CurrentUser() user: RequestUser) {
+    return this.service.getAllViewCounts(query, user);
+  }
+
+  /** Every request the approver queue's filters match, in list order and bounded. */
+  @Get('selection')
+  getSelection(@Query() query: ListAllBookRequestsDto, @CurrentUser() user: RequestUser) {
+    return this.service.selectAll(query, user);
   }
 
   @Get('requesters')
@@ -97,6 +116,15 @@ export class BookRequestAdminController {
   @HttpCode(HttpStatus.OK)
   inspectRelease(@Param('id', ParseIntPipe) id: number, @Body() dto: InspectBookRequestReleaseDto) {
     return this.fulfillment.inspectRelease(id, dto);
+  }
+
+  /**
+   * One release's cover, fetched from its source through the server. Named by the release rather
+   * than by an address, because the address can need the source's credential.
+   */
+  @Get(':id/releases/cover')
+  async releaseCover(@Param('id', ParseIntPipe) id: number, @Query() dto: ReleaseCoverQueryDto, @Res() reply: FastifyReply) {
+    return sendReleaseCover(reply, await this.covers.cover(id, dto.indexerId, dto.releaseGuid.trim(), dto.size));
   }
 
   /**
@@ -162,6 +190,25 @@ export class BookRequestAdminController {
   }
 
   /**
+   * Bulk deletion under the same rules as deleting one row, including which files go with it.
+   * POST rather than DELETE because the selection is a body, and `DELETE :id` never collides.
+   */
+  @Post('delete')
+  @HttpCode(HttpStatus.OK)
+  @Auditable({
+    action: AuditAction.BookRequestDelete,
+    resource: AuditResource.BookRequest,
+    getMeta: (_req, body) => {
+      const result = body as { removed?: unknown[]; failed?: unknown[] } | null;
+      return { deleted: result?.removed?.length ?? 0, failed: result?.failed?.length ?? 0 };
+    },
+    description: 'Deleted a selection of book requests',
+  })
+  removeMany(@Body() dto: BulkBookRequestsDto, @CurrentUser() user: RequestUser) {
+    return this.service.removeMany(dto, user);
+  }
+
+  /**
    * The escape hatch for a settled row nobody wants in the history any more. Everyone else gets
    * dismissal, which hides a request without taking the record of it away from the other people
    * who asked for the same book.
@@ -174,8 +221,12 @@ export class BookRequestAdminController {
     getResourceId: (req) => Number(req.params.id),
     description: 'Deleted a book request',
   })
-  remove(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: RequestUser) {
-    return this.service.remove(id, user);
+  remove(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('deleteFiles', new DefaultValuePipe(false), ParseBoolPipe) deleteFiles: boolean,
+    @CurrentUser() user: RequestUser,
+  ) {
+    return this.service.remove(id, user, deleteFiles);
   }
 
   @Post(':id/fulfill')
@@ -255,6 +306,38 @@ export class BookRequestAdminController {
   })
   grab(@Param('id', ParseIntPipe) id: number, @Body() dto: GrabBookRequestDto, @CurrentUser() user: RequestUser) {
     return this.fulfillment.grab(id, dto, user);
+  }
+
+  /**
+   * What picked files become, read from their names and sizes before any of them is sent, so the
+   * drawer can say so and refuse a set that could never close this request.
+   */
+  @Post(':id/upload/plan')
+  @RouteConfig({ bodyLimit: UPLOAD_PLAN_BODY_LIMIT_BYTES })
+  @HttpCode(HttpStatus.OK)
+  planUpload(@Param('id', ParseIntPipe) id: number, @Body() dto: PlanBookRequestUploadDto) {
+    return this.uploads.plan(id, dto.files);
+  }
+
+  /** Starts an `upload` attempt. The files then arrive as upload sessions, one per manifest entry. */
+  @Post(':id/upload')
+  @RouteConfig({ bodyLimit: UPLOAD_PLAN_BODY_LIMIT_BYTES })
+  @HttpCode(HttpStatus.OK)
+  @Auditable({
+    action: AuditAction.BookRequestGrab,
+    resource: AuditResource.BookRequest,
+    getResourceId: (req) => Number(req.params.id),
+    description: 'Started uploading the files of a book request',
+  })
+  async startUpload(@Param('id', ParseIntPipe) id: number, @Body() dto: StartBookRequestUploadDto, @CurrentUser() user: RequestUser) {
+    const upload = await this.uploads.start(id, dto.files, dto.holdForReview === true, user);
+    return { request: await this.service.getOne(id, user), upload };
+  }
+
+  /** The files a running upload still waits for, so a reloaded page or another device can finish it. */
+  @Get(':id/upload')
+  async uploadManifest(@Param('id', ParseIntPipe) id: number) {
+    return { upload: await this.uploads.manifest(id) };
   }
 
   /**

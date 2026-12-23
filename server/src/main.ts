@@ -12,8 +12,8 @@ import fastifyMultipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyCompress from '@fastify/compress';
-import type { FastifyInstance } from 'fastify';
-import { appConfig } from './config/config';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { appConfig, authConfig } from './config/config';
 import { DEV_CLIENT_ORIGIN } from './config/dev-client-origin';
 import { setupSwaggerDocs } from './swagger';
 import {
@@ -21,6 +21,7 @@ import {
   parseTrustProxy,
   buildHelmetOptions,
   buildEmptyJsonBodyStream,
+  markEmptyBodyInjected,
   registerConditionalHsts,
   registerDeclaredBodyLimits,
   registerDeclaredCompressionOptOuts,
@@ -28,6 +29,8 @@ import {
   shouldInjectEmptyJsonBody,
   shouldServeSpaFallback,
 } from './common/utils/bootstrap.utils';
+import { applyStaticCacheHeaders } from './common/utils/static-cache.utils';
+import { demoCacheControl } from './common/utils/public-demo';
 
 const MAX_COVER_BYTES = 20 * 1024 * 1024;
 
@@ -35,9 +38,11 @@ async function bootstrap() {
   const allowCloudflareInsights = parseBooleanEnv(process.env.CSP_ALLOW_CLOUDFLARE_INSIGHTS, false);
 
   const adapter = new FastifyAdapter({ logger: false, trustProxy: parseTrustProxy(process.env.TRUST_PROXY), maxParamLength: 1000 });
-  const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, { bufferLogs: true });
+  // Raw JSON bytes are what App Attest assertions hash for routes that take a body.
+  const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, { bufferLogs: true, rawBody: true });
   app.useLogger(app.get(Logger));
 
+  const auth = app.get<ConfigType<typeof authConfig>>(authConfig.KEY);
   const fastify = adapter.getInstance();
   // Nest adds originalUrl to the raw request, but these helpers only use standard Fastify APIs.
   const standardFastify = fastify as unknown as FastifyInstance;
@@ -48,6 +53,7 @@ async function bootstrap() {
   // Fastify's default JSON parser rejects empty bodies, so we inject '{}' before parsing.
   fastify.addHook('preParsing', (request, _reply, payload, done) => {
     if (shouldInjectEmptyJsonBody(request.method, request.headers)) {
+      markEmptyBodyInjected(request);
       done(null, buildEmptyJsonBodyStream(request.headers));
       return;
     }
@@ -55,6 +61,14 @@ async function bootstrap() {
   });
   // Reverse proxies can forward empty mutating requests with chunked transfer or an unsupported content type.
   registerEmptyBodyContentTypeParser(standardFastify);
+
+  if (auth.publicDemo) {
+    fastify.addHook('onSend', (request, reply, _payload, done) => {
+      const cacheControl = demoCacheControl(request.routeOptions.url);
+      if (cacheControl) reply.header('Cache-Control', cacheControl);
+      done();
+    });
+  }
 
   // Echo pino-http's request ID so clients can correlate errors with server logs.
   fastify.addHook('onSend', (_request, reply, _payload, done) => {
@@ -82,11 +96,12 @@ async function bootstrap() {
   app.useGlobalFilters(new GlobalExceptionFilter());
 
   const appConfiguration = app.get<ConfigType<typeof appConfig>>(appConfig.KEY);
-  if (appConfiguration.swaggerEnabled) {
+  if (appConfiguration.swaggerEnabled && !auth.publicDemo) {
     await setupSwaggerDocs(app, appConfiguration);
   }
 
-  await app.register(fastifyHelmet as never, buildHelmetOptions({ allowCloudflareInsights }));
+  const allowTurnstile = Boolean(auth.magicLinkTurnstileSiteKey);
+  await app.register(fastifyHelmet as never, buildHelmetOptions({ allowCloudflareInsights, allowTurnstile }));
   registerConditionalHsts(standardFastify);
 
   await app.register(fastifyCompress as never, { encodings: ['gzip', 'br'] });
@@ -120,9 +135,11 @@ async function bootstrap() {
       });
     };
 
+    const publicRoot = join(__dirname, '..', 'public');
     await app.register(fastifyStatic as never, {
-      root: join(__dirname, '..', 'public'),
+      root: publicRoot,
       prefix: '/',
+      setHeaders: (reply: FastifyReply, filePath: string) => applyStaticCacheHeaders(reply, publicRoot, filePath),
     });
   }
 

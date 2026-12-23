@@ -2,8 +2,16 @@ import { randomUUID } from 'node:crypto';
 
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 
-import type { BookReadingSession, BookReadingSessionListResponse, ReadingSessionSource, UserSettings } from '@bookorbit/types';
+import type {
+  BookReadingSession,
+  BookReadingSessionDevice,
+  BookReadingSessionListResponse,
+  ReadingSessionSource,
+  UserSettings,
+} from '@bookorbit/types';
+import { KoreaderDeviceDirectoryService } from '../../common/koreader-devices/koreader-device-directory.service';
 import type { RequestUser } from '../../common/types/request-user';
+import { isMeaningfulReadingSession, MIN_MEANINGFUL_READING_SECONDS, OPENING_PROGRESS_PERCENT } from '../../common/utils/progress-threshold.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { resolveTimeZone } from '../../common/utils/timezone.utils';
 import { BookService } from '../book/book.service';
@@ -28,6 +36,7 @@ export class ReadingSessionService {
     private readonly bookService: BookService,
     private readonly achievementEvents: AchievementEventsService,
     private readonly userStatistics: UserStatisticsService,
+    private readonly koreaderDevices: KoreaderDeviceDirectoryService,
   ) {}
 
   private resolveUserTimeZone(user: RequestUser): string {
@@ -85,13 +94,19 @@ export class ReadingSessionService {
 
       if (result.kind === 'saved') {
         this.userStatistics.invalidateUser(user.id);
-        const meaningfulActivity = durationSeconds >= 300 || (dto.progressDelta ?? 0) >= 1;
-        if (meaningfulActivity && file && dto.endProgress != null) {
+        if (file && dto.endProgress != null && isMeaningfulReadingSession(durationSeconds, dto.progressDelta)) {
+          const startProgress = dto.endProgress - (dto.progressDelta ?? 0);
+          // A short session can report a large gain when the reader restores a saved position.
+          const openingSession =
+            durationSeconds >= MIN_MEANINGFUL_READING_SECONDS &&
+            startProgress >= 0 &&
+            startProgress <= OPENING_PROGRESS_PERCENT &&
+            startProgress < dto.endProgress;
           await this.bookService.autoUpdateReadStatusForProgress(user.id, file, dto.endProgress, {
             origin: source === 'koreader' ? 'koreader' : 'bookorbit',
             occurredAt: endedAt,
             timeZone: this.resolveUserTimeZone(user),
-            meaningfulActivity: true,
+            openingSession,
           });
         }
         this.achievementEvents.emit(ACHIEVEMENT_EVENT_READING_SESSION_SAVED, {
@@ -236,7 +251,7 @@ export class ReadingSessionService {
     this.logger.log(`[${event}] [start] bookId=${bookId} userId=${user.id} - list reading sessions started`);
     try {
       await this.bookService.verifyBookAccess(bookId, user);
-      const result = await this.repo.listByBook(
+      const { koreaderSessionIds, ...page } = await this.repo.listByBook(
         user.id,
         bookId,
         query.page ?? 1,
@@ -248,6 +263,11 @@ export class ReadingSessionService {
         query.format,
         this.resolveUserTimeZone(user),
       );
+      const devices = await this.describeSessionDevices(user.id, bookId, koreaderSessionIds);
+      const result: BookReadingSessionListResponse = {
+        ...page,
+        items: page.items.map((item) => ({ ...item, device: devices.get(koreaderSessionIds.get(item.id) ?? '') ?? null })),
+      };
       this.logger.log(
         `[${event}] [end] bookId=${bookId} userId=${user.id} durationMs=${Date.now() - startedAtMs} total=${result.total} - list reading sessions completed`,
       );
@@ -258,6 +278,20 @@ export class ReadingSessionService {
         `[${event}] [fail] bookId=${bookId} userId=${user.id} durationMs=${Date.now() - startedAtMs} errorClass=${errorClass} error="${sanitizeLogValue(error instanceof Error ? error.message : 'unknown error')}" - list reading sessions failed`,
       );
       throw error;
+    }
+  }
+
+  // The device is a label on the row, so a failed lookup leaves sessions unlabelled rather than
+  // failing the whole reading log.
+  private async describeSessionDevices(userId: number, bookId: number, koreaderSessionIds: ReadonlyMap<number, string>) {
+    try {
+      return await this.koreaderDevices.describeSessionDevices(userId, [...koreaderSessionIds.values()]);
+    } catch (error) {
+      const errorClass = error instanceof Error ? error.constructor.name : 'UnknownError';
+      this.logger.warn(
+        `[book.reading_sessions.devices] [fail] bookId=${bookId} userId=${userId} errorClass=${errorClass} error="${sanitizeLogValue(error instanceof Error ? error.message : 'unknown error')}" - session devices unresolved`,
+      );
+      return new Map<string, BookReadingSessionDevice>();
     }
   }
 

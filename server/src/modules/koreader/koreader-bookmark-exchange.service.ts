@@ -1,3 +1,4 @@
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'crypto';
 
@@ -9,7 +10,7 @@ import { PositionConverterService } from '../position-converter/position-convert
 import type { BookmarkAckBookDto, BookmarkExchangeAckDto, BookmarkExchangeBookDto, BookmarkExchangeDto, KoreaderBookmarkDto } from './dto';
 import { KoreaderBookmarkRepository } from './koreader-bookmark.repository';
 import { KoreaderRepository } from './koreader.repository';
-import { exchangeDeviceId } from './koreader-exchange-device';
+import { exchangeDeviceId } from '../../common/utils/koreader-exchange-device.utils';
 
 const EXCHANGE_EVENT = 'koreader.bookmark_exchange';
 const ACK_EVENT = 'koreader.bookmark_exchange_ack';
@@ -22,7 +23,7 @@ const PUSH_DOWN_PAGE = 100;
 const CONVERSION_BUDGET_PER_REQUEST = 20;
 const TOMBSTONE_RETENTION_DAYS = 90;
 const PURGE_CANDIDATES_PER_REQUEST = 50;
-const TITLE_MAX_LENGTH = 500;
+const BOOKMARK_TITLE_PREFIX = /^.{0,500}/su;
 /** Fewer applied dogears than this are never read as a lost copy, so deleting a book's only one still works. */
 const LOST_COPY_MIN_LINKED = 2;
 
@@ -55,11 +56,14 @@ export interface BookmarkExchangeBookResult {
 export interface BookmarkExchangeResponse {
   results: BookmarkExchangeBookResult[];
   unmatched: string[];
+  /** Matched books whose device copy differs from the library file; see the annotation exchange. */
+  positionIncompatible: string[];
 }
 
 export interface BookmarkExchangeAckResponse {
   results: { hash: string; acked: number }[];
   unmatched: string[];
+  positionIncompatible: string[];
 }
 
 /** The device identity of a bookmark: md5 of `${datetime}|${pos}`, matching the plugin. */
@@ -76,6 +80,7 @@ export class KoreaderBookmarkExchangeService {
     private readonly bookmarkRepo: KoreaderBookmarkRepository,
     private readonly bookmarkSync: BookmarkSyncService,
     private readonly positionConverter: PositionConverterService,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   async exchange(user: RequestUser, dto: BookmarkExchangeDto): Promise<BookmarkExchangeResponse> {
@@ -89,13 +94,18 @@ export class KoreaderBookmarkExchangeService {
       const matches = await this.resolveBooks(user.id, dto.books);
       const results: BookmarkExchangeBookResult[] = [];
       const unmatched: string[] = [];
+      const positionIncompatible: string[] = [];
       let pushedTotal = 0;
 
       for (const book of dto.books) {
         const hash = book.hash.toLowerCase();
         const match = matches.get(hash);
-        if (!match || match.progressCompatible === false) {
+        if (!match) {
           unmatched.push(hash);
+          continue;
+        }
+        if (match.progressCompatible === false) {
+          positionIncompatible.push(hash);
           continue;
         }
         const result = await this.exchangeBook(user.id, exchangeDeviceId(dto.deviceId, hash), hash, match.bookId, match.bookFileId, book);
@@ -106,9 +116,9 @@ export class KoreaderBookmarkExchangeService {
       await this.purgeExpiredTombstones(user.id);
 
       this.logger.log(
-        `[${EXCHANGE_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} pushed=${pushedTotal} unmatched=${unmatched.length} - bookmark exchange completed`,
+        `[${EXCHANGE_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} pushed=${pushedTotal} unmatched=${unmatched.length} positionIncompatible=${positionIncompatible.length} - bookmark exchange completed`,
       );
-      return { results, unmatched };
+      return { results, unmatched, positionIncompatible };
     } catch (error) {
       this.logFailure(EXCHANGE_EVENT, user.id, dto.deviceId, startedAtMs, error);
       throw error;
@@ -121,12 +131,17 @@ export class KoreaderBookmarkExchangeService {
       const matches = await this.resolveBooks(user.id, dto.books);
       const results: { hash: string; acked: number }[] = [];
       const unmatched: string[] = [];
+      const positionIncompatible: string[] = [];
 
       for (const book of dto.books) {
         const hash = book.hash.toLowerCase();
         const match = matches.get(hash);
-        if (!match || match.progressCompatible === false) {
+        if (!match) {
           unmatched.push(hash);
+          continue;
+        }
+        if (match.progressCompatible === false) {
+          positionIncompatible.push(hash);
           continue;
         }
         const acked = await this.ackBook(user.id, exchangeDeviceId(dto.deviceId, hash), match.bookId, book);
@@ -134,9 +149,9 @@ export class KoreaderBookmarkExchangeService {
       }
 
       this.logger.log(
-        `[${ACK_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} unmatched=${unmatched.length} - bookmark exchange ack applied`,
+        `[${ACK_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} unmatched=${unmatched.length} positionIncompatible=${positionIncompatible.length} - bookmark exchange ack applied`,
       );
-      return { results, unmatched };
+      return { results, unmatched, positionIncompatible };
     } catch (error) {
       this.logFailure(ACK_EVENT, user.id, dto.deviceId, startedAtMs, error);
       throw error;
@@ -144,7 +159,7 @@ export class KoreaderBookmarkExchangeService {
   }
 
   private async resolveBooks(userId: number, books: { hash: string }[]) {
-    const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(userId);
+    const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAllForUserId(userId);
     const hashes = [...new Set(books.map((book) => book.hash.toLowerCase()))];
     return this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, userId);
   }
@@ -430,9 +445,9 @@ export class KoreaderBookmarkExchangeService {
    */
   private titleFor(change: KoreaderBookmarkDto): string {
     const note = change.note?.trim();
-    if (note) return note.slice(0, TITLE_MAX_LENGTH);
+    if (note) return note.match(BOOKMARK_TITLE_PREFIX)![0];
     const chapter = change.chapter?.trim();
-    if (chapter) return chapter.slice(0, TITLE_MAX_LENGTH);
+    if (chapter) return chapter;
     if (change.pageno != null) return `p. ${change.pageno}`;
     return 'Bookmark';
   }

@@ -10,6 +10,8 @@ import { PathModule } from '../path/path.module';
 import { ScannerModule } from '../scanner/scanner.module';
 import { BookFileReplaceService } from './book-file-replace.service';
 import { BookFileUploadController } from './book-file-upload.controller';
+import { GeneratedBookFileRepository } from './generated-book-file.repository';
+import { GeneratedBookFileService } from './generated-book-file.service';
 import { UploadController } from './upload.controller';
 import { UploadProcessorService } from './upload-processor.service';
 import { UploadService } from './upload.service';
@@ -34,12 +36,14 @@ import { UploadSessionService } from './upload-session.service';
   providers: [
     UploadService,
     BookFileReplaceService,
+    GeneratedBookFileService,
+    GeneratedBookFileRepository,
     UploadValidatorService,
     UploadStorageService,
     UploadProcessorService,
     UploadSessionRepository,
     UploadSessionService,
   ],
-  exports: [UploadValidatorService, UploadStorageService, UploadProcessorService, UploadService],
+  exports: [UploadValidatorService, UploadStorageService, UploadProcessorService, UploadService, UploadSessionService, GeneratedBookFileService],
 })
 export class UploadModule {}

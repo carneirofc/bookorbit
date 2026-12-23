@@ -11,6 +11,7 @@ import { BadRequestException } from '@nestjs/common';
 import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
 
+import { INTERACTIVE_ONLY_KEY } from '../../common/decorators/api-key-policy.decorator';
 import { AUDITABLE_KEY } from '../../common/decorators/auditable.decorator';
 import { FORBIDDEN_PERMISSION_KEY } from '../../common/decorators/forbid-permission.decorator';
 import { UserController } from './user.controller';
@@ -34,6 +35,7 @@ describe('UserController', () => {
     setPermissions: vi.fn(),
     setSuperuser: vi.fn(),
     getLibraryIds: vi.fn(),
+    getLibraryGrants: vi.fn(),
     setLibraries: vi.fn(),
     adminResetPassword: vi.fn(),
     unlockUser: vi.fn(),
@@ -174,6 +176,7 @@ describe('UserController', () => {
     await controller.setPermissions(8, dto as any, requester);
     await controller.setSuperuser(8, { isSuperuser: true }, requester);
     await controller.getLibraries(8);
+    await controller.getLibraryGrants(8);
     await controller.setLibraries(8, setLibrariesDto as any, requester);
     await controller.adminResetPassword(8, requester);
     await controller.unlockUser(8, requester);
@@ -185,6 +188,7 @@ describe('UserController', () => {
     expect(userService.setPermissions).toHaveBeenCalledWith(8, dto, requester);
     expect(userService.setSuperuser).toHaveBeenCalledWith(8, true, requester);
     expect(userService.getLibraryIds).toHaveBeenCalledWith(8);
+    expect(userService.getLibraryGrants).toHaveBeenCalledWith(8);
     expect(userService.setLibraries).toHaveBeenCalledWith(8, [1, 2], requester);
     expect(userService.adminResetPassword).toHaveBeenCalledWith(8, requester);
     expect(userService.unlockUser).toHaveBeenCalledWith(8, requester);
@@ -214,6 +218,13 @@ describe('UserController', () => {
       expect(userService.setContentFilters).toHaveBeenCalledWith(9, dto, requester);
     });
   });
+
+  it.each(['createUser', 'setPermissions', 'setSuperuser', 'adminResetPassword'] as const)(
+    'keeps %s out of reach of API keys, which may not mint or empower accounts',
+    (handler) => {
+      expect(Reflect.getMetadata(INTERACTIVE_ONLY_KEY, UserController.prototype[handler])).toBe(true);
+    },
+  );
 
   it('defines auditable metadata for create/update/delete/superuser operations', () => {
     const createAudit = Reflect.getMetadata(AUDITABLE_KEY, UserController.prototype.createUser) as {

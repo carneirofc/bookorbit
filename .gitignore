@@ -2,6 +2,7 @@ node_modules/
 dist/
 .env
 .env.local
+.bookorbit-session.json
 client/.env
 server/.env
 server/.venv/
@@ -39,3 +40,6 @@ test-results/
 
 # vite-plugin-pwa dev service worker output
 dev-dist
+
+# Poedit writes compiled catalogs beside the .po files; the plugin reads .po only.
+koreader-plugin/bookorbit.koplugin/l10n/*.mo

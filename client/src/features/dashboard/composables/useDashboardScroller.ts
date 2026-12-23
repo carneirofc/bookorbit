@@ -3,7 +3,8 @@ import { onMounted, ref } from 'vue'
 import {
   DASHBOARD_SCROLLER_BATCH_MAX,
   type BookCard,
-  type BookScrollerType,
+  type DashboardIssueStack,
+  type ScrollerType,
   type DashboardScrollerBatchRequest,
   type DashboardScrollerBatchResponse,
   type DashboardScrollerBatchResult,
@@ -54,7 +55,7 @@ async function flushBatch(): Promise<void> {
   }
 }
 
-function requestScroller(type: BookScrollerType, limit: number, smartScopeId?: number): Promise<DashboardScrollerBatchResult> {
+function requestScroller(type: ScrollerType, limit: number, smartScopeId?: number): Promise<DashboardScrollerBatchResult> {
   return new Promise((resolve, reject) => {
     requestSequence += 1
     pendingRequests.push({
@@ -63,6 +64,7 @@ function requestScroller(type: BookScrollerType, limit: number, smartScopeId?: n
         type,
         limit,
         ...(type === 'smart-scope' && smartScopeId ? { smartScopeId } : {}),
+        ...(type === 'recently-added' ? { stackIssues: true } : {}),
       },
       resolve,
       reject,
@@ -71,8 +73,10 @@ function requestScroller(type: BookScrollerType, limit: number, smartScopeId?: n
   })
 }
 
-export function useDashboardScroller(type: BookScrollerType, limit = 20, smartScopeId?: number) {
+export function useDashboardScroller(type: ScrollerType, limit = 20, smartScopeId?: number) {
   const books = ref<BookCard[]>([])
+  /** Issues of a magazine that arrived together, by the book whose cover they stand behind. */
+  const stacks = ref<ReadonlyMap<number, DashboardIssueStack>>(new Map())
   const loading = ref(true)
   const error = ref(false)
 
@@ -82,6 +86,7 @@ export function useDashboardScroller(type: BookScrollerType, limit = 20, smartSc
     try {
       const result = await requestScroller(type, limit, smartScopeId)
       books.value = result.books
+      stacks.value = new Map((result.stacks ?? []).map((stack) => [stack.bookId, stack]))
       error.value = result.failed
     } catch {
       error.value = true
@@ -92,5 +97,5 @@ export function useDashboardScroller(type: BookScrollerType, limit = 20, smartSc
 
   useBookProgressRefresh(load)
   onMounted(load)
-  return { books, loading, error, refresh: load }
+  return { books, stacks, loading, error, refresh: load }
 }

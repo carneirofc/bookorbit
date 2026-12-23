@@ -34,6 +34,7 @@ function makeService(db: any = {}) {
     scanBookFolderAsync: vi.fn(),
     scanBookDirectoryAsync: vi.fn(),
     isScanRunning: vi.fn().mockReturnValue(false),
+    ownsPath: vi.fn().mockResolvedValue(true),
     bufferBookMissingEvent: vi.fn(),
     bufferBooksUnavailableNotification: vi.fn(),
     bufferBooksRestoredNotification: vi.fn(),
@@ -118,6 +119,23 @@ describe('FileWatcherService lifecycle and watcher controls', () => {
 
     await expect(service.startWatcher(7, [])).resolves.toBeUndefined();
     expect(mockWatch).not.toHaveBeenCalled();
+  });
+
+  it('uses polling for a read-only library', async () => {
+    mockWatch.mockReturnValue({ ...makeReadyWatcher(), options: { backendCapabilities: { polling: true } } } as never);
+    const { service } = makeService();
+    await service.startWatcher(8, ['/books'], true);
+    expect(mockWatch).toHaveBeenCalledWith('/books', expect.objectContaining({ backend: 'polling', ignoreInitial: true }));
+    await service.onModuleDestroy();
+  });
+
+  it('closes a native watcher if the environment overrides polling for a read-only library', async () => {
+    const watcher = { ...makeReadyWatcher(), options: { backendCapabilities: { polling: false } } };
+    mockWatch.mockReturnValue(watcher as never);
+    const { service } = makeService();
+    await service.startWatcher(8, ['/books'], true);
+    expect(watcher.close).toHaveBeenCalled();
+    expect(watcher.on).not.toHaveBeenCalled();
   });
 
   it('subscribes to paths and normalizes create/update/delete events', async () => {

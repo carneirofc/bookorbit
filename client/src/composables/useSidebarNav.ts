@@ -1,15 +1,34 @@
 import { computed, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, type RouteLocationNormalizedLoaded, type RouteLocationRaw } from 'vue-router'
-import { BarChart3, BookPlus, Highlighter, LayoutDashboard, Library, ListMusic, PackageOpen, Tags, Trophy, Users, Wrench } from '@lucide/vue'
-import { Permission, type BrowseCounts, type LibraryType, type SidebarSectionId } from '@bookorbit/types'
+import {
+  Activity,
+  BarChart3,
+  BookPlus,
+  Compass,
+  Highlighter,
+  History,
+  LayoutDashboard,
+  Library,
+  Newspaper,
+  PackageOpen,
+  Shapes,
+  Tags,
+  Trophy,
+  Users,
+  Wrench,
+} from '@lucide/vue'
+import { JOBS_VIEW_PERMISSIONS, Permission, type BrowseCounts, type SidebarSectionId } from '@bookorbit/types'
 import { useAuth } from '@/features/auth/composables/useAuth'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { useBookDockSummary } from '@/features/book-dock/composables/useBookDockSummary'
-import { useLibraries } from '@/features/library/composables/useLibraries'
 import { useBrowseCounts } from '@/composables/useBrowseCounts'
-import { useMediaMode } from '@/composables/useMediaMode'
 import { useBookRequestVisibility } from '@/features/book-requests/composables/useBookRequestVisibility'
+import { useAppInfo } from '@/features/settings/composables/useAppInfo'
+import { useJobsSummary } from '@/features/jobs/composables/useJobsSummary'
+import { useDiscoveryAccess } from '@/features/discover/composables/useDiscovery'
+import { usePublicDemo } from '@/composables/usePublicDemo'
+import { formatList } from '@/i18n/formatters'
 
 /** `primary` is pinned on top; useSidebarLayout places the others among the list sections in the user's order. */
 export const SIDEBAR_ZONE_IDS = ['primary', 'browse', 'reading'] as const
@@ -23,7 +42,36 @@ interface NavContext {
   outstandingRequestTotal: number
   outstandingRequestLabel: string
   browseCounts: BrowseCounts | null
-  firstPodcastLibraryId: number | null
+  /** The viewer has magazines; their entry stays away otherwise. */
+  hasMagazines?: boolean
+  /** The server builds story guides now; until it does, the permission to build them shows no jobs. */
+  storyGuidesBuilding?: boolean
+  /** The viewer's own jobs, phrased for the Jobs entry; null until the summary has loaded. */
+  jobs?: JobsNavState | null
+  /** An admin has turned Discover on; its entry stays away otherwise. */
+  discoverEnabled?: boolean
+  /** The server is a public demo: only the entries in PUBLIC_DEMO_NAV_IDS show. */
+  publicDemo?: boolean
+}
+
+export interface JobsNavState {
+  needsYou: number
+  needsYouLabel: string
+  signal: SidebarNavSignal | null
+}
+
+/** Live state beside an entry's icon: the Jobs entry's glow, tint and failure mark. */
+export interface SidebarNavSignal {
+  /** `running` glows; `waiting` holds a still tint. Null leaves the icon as it is. */
+  activity: 'running' | 'waiting' | null
+  /** Failures the viewer has not dismissed: a small red mark on the icon. */
+  failed: boolean
+  /** Work waiting on the viewer. The count shows as the badge; the collapsed sidebar, with no room for it, shows a dot. */
+  attention: boolean
+  /** Tooltip lines under the label. */
+  details: string[]
+  /** The same lines as one sentence, for screen readers. */
+  description: string
 }
 
 export interface SidebarNavBadge {
@@ -38,14 +86,13 @@ export interface SidebarNavEntry {
   labelKey: string
   icon: Component
   zone: SidebarZoneId
-  /** Absent = shown in every media mode. */
-  modes?: readonly LibraryType[]
   to: RouteLocationRaw | ((context: NavContext) => RouteLocationRaw)
   isActive: (route: RouteLocationNormalizedLoaded) => boolean
   /** Any-of: the entry is shown when the user holds at least one of these permissions. */
   permission?: string | string[]
   visible?: (context: NavContext) => boolean
   badge?: (context: NavContext) => SidebarNavBadge | null
+  signal?: (context: NavContext) => SidebarNavSignal | null
   /** A hidden row comes back while its accent badge counts work waiting on the user. */
   returnsWithWork?: boolean
   tourId?: string
@@ -58,6 +105,7 @@ export interface ResolvedSidebarNavEntry {
   to: RouteLocationRaw
   isActive: boolean
   badge: SidebarNavBadge | null
+  signal: SidebarNavSignal | null
   returnsWithWork: boolean
   tourId?: string
 }
@@ -86,12 +134,22 @@ function routeNameStartsWith(route: RouteLocationNormalizedLoaded, prefix: strin
   return typeof route.name === 'string' && route.name.startsWith(prefix)
 }
 
+/** Tags share the Genres row: the index switches between the two. */
+const GENRE_ROUTE_NAMES = new Set(['genres', 'genre-detail', 'tags', 'tag-detail'])
+
+/** Building story guides shows jobs only while the server builds them; every other Jobs permission always does. */
+function canSeeJobs(context: NavContext): boolean {
+  if (context.storyGuidesBuilding === true) return true
+  return JOBS_VIEW_PERMISSIONS.some((name) => name !== Permission.LibraryGenerateStoryGuide && context.hasPermission(name))
+}
+
 /** Browse badges stay out of the row until the counts have loaded and there is something to count. */
 function browseBadge(key: keyof BrowseCounts): (context: NavContext) => SidebarNavBadge | null {
-  return (context) => {
-    const total = context.browseCounts?.[key] ?? 0
-    return total > 0 ? { value: total } : null
-  }
+  return (context) => countBadge(context.browseCounts?.[key])
+}
+
+function countBadge(total: number | undefined): SidebarNavBadge | null {
+  return total ? { value: total } : null
 }
 
 export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
@@ -113,6 +171,14 @@ export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
     tourId: 'statistics-btn',
   },
   {
+    id: 'reading-history',
+    labelKey: 'components.appHeader.readingHistory',
+    icon: History,
+    zone: 'reading',
+    to: { name: 'reading-history' },
+    isActive: (route) => route.name === 'reading-history',
+  },
+  {
     id: 'achievements',
     labelKey: 'components.appHeader.achievements',
     icon: Trophy,
@@ -126,7 +192,6 @@ export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
     labelKey: 'components.appHeader.bookDock',
     icon: PackageOpen,
     zone: 'primary',
-    modes: ['books'],
     to: { name: 'book-dock' },
     isActive: (route) => route.name === 'book-dock',
     permission: 'book_dock_access',
@@ -139,7 +204,6 @@ export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
     labelKey: 'bookRequests.title',
     icon: BookPlus,
     zone: 'primary',
-    modes: ['books'],
     to: { name: 'book-requests' },
     // The drawer routes are children of this one, so the row has to stay lit while one is open.
     isActive: (route) => routeNameStartsWith(route, 'book-request'),
@@ -154,28 +218,35 @@ export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
     labelKey: 'components.sidebar.tools',
     icon: Wrench,
     zone: 'primary',
-    modes: ['books'],
-    to: (context) => ({ name: context.hasPermission('manage_libraries') ? 'tools-entity-manager' : 'tools-duplicate-books' }),
+    to: (context) => ({
+      name: context.hasPermission('manage_libraries')
+        ? 'tools-entity-manager'
+        : context.hasPermission('library_delete_books') || context.hasPermission('library_merge_books')
+          ? 'tools-duplicate-books'
+          : 'tools-chapter-health',
+    }),
     isActive: (route) => routeNameStartsWith(route, 'tools-'),
-    permission: ['manage_libraries', 'library_delete_books'],
+    permission: ['manage_libraries', 'library_delete_books', 'library_merge_books', 'library_edit_metadata'],
   },
   {
-    id: 'podcast-queue',
-    labelKey: 'components.sidebar.queue',
-    icon: ListMusic,
+    id: 'jobs',
+    labelKey: 'jobsArea.title',
+    icon: Activity,
     zone: 'primary',
-    modes: ['podcasts'],
-    /** The queue spans libraries, so any podcast library's queue tab shows all of it. */
-    to: (context) => ({ name: 'podcast-library', params: { id: context.firstPodcastLibraryId ?? 0 }, query: { view: 'queue' } }),
-    isActive: (route) => route.name === 'podcast-library' && route.query.view === 'queue',
-    visible: (context) => context.firstPodcastLibraryId !== null,
+    to: { name: 'jobs-activity' },
+    isActive: (route) => routeNameStartsWith(route, 'jobs-'),
+    permission: [...JOBS_VIEW_PERMISSIONS],
+    visible: canSeeJobs,
+    badge: (context) =>
+      context.jobs && context.jobs.needsYou > 0 ? { value: context.jobs.needsYou, label: context.jobs.needsYouLabel, tone: 'accent' } : null,
+    signal: (context) => context.jobs?.signal ?? null,
+    returnsWithWork: true,
   },
   {
     id: 'authors',
     labelKey: 'components.sidebar.authors',
     icon: Users,
     zone: 'browse',
-    modes: ['books'],
     to: { name: 'authors' },
     isActive: (route) => route.name === 'authors' || route.name === 'author-detail',
     badge: browseBadge('authors'),
@@ -185,17 +256,44 @@ export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
     labelKey: 'components.sidebar.series',
     icon: Library,
     zone: 'browse',
-    modes: ['books'],
     to: { name: 'series' },
     isActive: (route) => route.name === 'series' || route.name === 'series-detail',
-    badge: browseBadge('series'),
+    badge: (context) => countBadge(context.browseCounts?.bookSeries ?? context.browseCounts?.series),
+  },
+  {
+    id: 'magazines',
+    labelKey: 'components.sidebar.magazines',
+    icon: Newspaper,
+    zone: 'browse',
+    to: { name: 'magazines' },
+    isActive: (route) => route.name === 'magazines' || route.name === 'magazine-detail',
+    visible: (context) => context.hasMagazines === true,
+    badge: browseBadge('magazines'),
+  },
+  {
+    id: 'genres',
+    labelKey: 'components.sidebar.genres',
+    icon: Shapes,
+    zone: 'browse',
+    to: { name: 'genres' },
+    isActive: (route) => GENRE_ROUTE_NAMES.has(route.name as string),
+    badge: browseBadge('genres'),
+  },
+  {
+    id: 'discover',
+    labelKey: 'components.sidebar.discover',
+    icon: Compass,
+    zone: 'browse',
+    to: { name: 'discover' },
+    isActive: (route) => route.name === 'discover',
+    permission: Permission.DiscoverExternal,
+    visible: (context) => context.discoverEnabled === true,
   },
   {
     id: 'tag-browser',
     labelKey: 'components.sidebar.tags',
     icon: Tags,
     zone: 'browse',
-    modes: ['books'],
     to: { name: 'tag-browser' },
     isActive: (route) => route.name === 'tag-browser',
   },
@@ -204,18 +302,27 @@ export const SIDEBAR_NAV_REGISTRY: readonly SidebarNavEntry[] = [
     labelKey: 'components.appHeader.annotations',
     icon: Highlighter,
     zone: 'reading',
-    modes: ['books'],
     to: { name: 'annotations' },
     isActive: (route) => route.name === 'annotations',
     badge: browseBadge('annotations'),
   },
 ]
 
-export function entryVisibleInMode(entry: SidebarNavEntry, mode: LibraryType): boolean {
-  return !entry.modes || entry.modes.includes(mode)
-}
+/** Entries a public demo shows. An entry added later stays hidden there until it is listed. */
+const PUBLIC_DEMO_NAV_IDS: ReadonlySet<string> = new Set([
+  'dashboard',
+  'statistics',
+  'annotations',
+  'reading-history',
+  'achievements',
+  'authors',
+  'series',
+  'magazines',
+  'genres',
+])
 
 export function isNavEntryAllowed(entry: SidebarNavEntry, context: NavContext): boolean {
+  if (context.publicDemo && !PUBLIC_DEMO_NAV_IDS.has(entry.id)) return false
   if (entry.permission !== undefined) {
     const required = Array.isArray(entry.permission) ? entry.permission : [entry.permission]
     if (!required.some((name) => context.hasPermission(name))) return false
@@ -231,21 +338,49 @@ export function resolveNavEntry(entry: SidebarNavEntry, context: NavContext, rou
     to: typeof entry.to === 'function' ? entry.to(context) : entry.to,
     isActive: entry.isActive(route),
     badge: entry.badge ? entry.badge(context) : null,
+    signal: entry.signal ? entry.signal(context) : null,
     returnsWithWork: entry.returnsWithWork === true,
     tourId: entry.tourId,
   } satisfies ResolvedSidebarNavEntry
 }
 
 export function useSidebarNav(getOutstandingRequestTotal: () => number = () => 0) {
-  const { t } = useI18n()
+  const { t, te } = useI18n()
   const route = useRoute()
   const { hasPermission } = usePermissions()
   const { user } = useAuth()
   const { summary: bookDockSummary } = useBookDockSummary()
-  const { counts: browseCounts } = useBrowseCounts()
-  const { libraries } = useLibraries()
-  const { mode } = useMediaMode()
+  const { counts: browseCounts, hasMagazines } = useBrowseCounts()
   const { showBookRequests } = useBookRequestVisibility()
+  const { storyGuides } = useAppInfo()
+  const { summary: jobsSummary } = useJobsSummary()
+  const discoverEnabled = useDiscoveryAccess('page', false)
+  const { publicDemo } = usePublicDemo()
+
+  /** A type this build does not know yet still reads as a job. */
+  function jobTypeLabel(type: string): string {
+    const key = `jobsArea.types.${type}.label`
+    return te(key) ? t(key) : t('jobsArea.unknownType')
+  }
+
+  const jobs = computed<JobsNavState | null>(() => {
+    const summary = jobsSummary.value
+    if (!summary) return null
+    const details: string[] = []
+    if (summary.running > 0) details.push(t('components.sidebar.jobs.running', { count: summary.running }))
+    if (summary.waiting > 0) details.push(t('components.sidebar.jobs.waiting', { count: summary.waiting }))
+    const needsYouLabel = t('components.sidebar.jobs.needsYou', { count: summary.needsYou })
+    if (summary.needsYou > 0) details.push(needsYouLabel)
+    if (summary.failed > 0) details.push(t('components.sidebar.jobs.failed', { count: summary.failed }))
+    if (summary.background.length > 0) {
+      const types = formatList(summary.background.map(jobTypeLabel))
+      details.push(t('components.sidebar.jobs.background', { types }))
+    }
+    const activity = summary.running > 0 ? 'running' : summary.waiting > 0 ? 'waiting' : null
+    const signal: SidebarNavSignal | null =
+      details.length > 0 ? { activity, failed: summary.failed > 0, attention: summary.needsYou > 0, details, description: formatList(details) } : null
+    return { needsYou: summary.needsYou, needsYouLabel, signal }
+  })
 
   const context = computed<NavContext>(() => {
     const outstandingRequestTotal = getOutstandingRequestTotal()
@@ -261,7 +396,11 @@ export function useSidebarNav(getOutstandingRequestTotal: () => number = () => 0
       outstandingRequestTotal,
       outstandingRequestLabel: t(outstandingRequestLabelKey, { count: outstandingRequestTotal }),
       browseCounts: browseCounts.value,
-      firstPodcastLibraryId: libraries.value.find((library) => library.type === 'podcasts')?.id ?? null,
+      hasMagazines: hasMagazines.value,
+      storyGuidesBuilding: storyGuides.value?.building === true,
+      jobs: jobs.value,
+      discoverEnabled: discoverEnabled.value,
+      publicDemo: publicDemo.value,
     }
   })
 
@@ -270,11 +409,17 @@ export function useSidebarNav(getOutstandingRequestTotal: () => number = () => 0
       id: zoneId,
       labelKey: ZONE_LABEL_KEYS[zoneId],
       sectionId: ZONE_SECTION_IDS[zoneId],
-      entries: SIDEBAR_NAV_REGISTRY.filter(
-        (entry) => entry.zone === zoneId && entryVisibleInMode(entry, mode.value) && isNavEntryAllowed(entry, context.value),
-      ).map((entry) => resolveNavEntry(entry, context.value, route, t(entry.labelKey))),
+      entries: SIDEBAR_NAV_REGISTRY.filter((entry) => entry.zone === zoneId && isNavEntryAllowed(entry, context.value)).map((entry) =>
+        resolveNavEntry(entry, context.value, route, t(entry.labelKey)),
+      ),
     })).filter((zone) => zone.entries.length > 0),
   )
 
-  return { zones }
+  /** Whether this viewer has the Jobs entry at all, hidden by their layout or not; its summary is followed only then. */
+  const jobsAllowed = computed(() => {
+    const entry = SIDEBAR_NAV_REGISTRY.find((candidate) => candidate.id === 'jobs')
+    return entry ? isNavEntryAllowed(entry, context.value) : false
+  })
+
+  return { zones, jobsAllowed }
 }

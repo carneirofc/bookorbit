@@ -141,7 +141,7 @@ describe('useBulkEditMetadata', () => {
 
       await submit({ publisher: { value: 'Test' } })
 
-      expect(mocks.toastSuccess).toHaveBeenCalledWith('Updated metadata for 2 books')
+      expect(mocks.toastSuccess).toHaveBeenCalledWith('Updated the metadata of 2 books')
     })
 
     it('shows singular book in toast when only 1 book updated', async () => {
@@ -154,7 +154,7 @@ describe('useBulkEditMetadata', () => {
 
       await submit({ publisher: { value: 'Test' } })
 
-      expect(mocks.toastSuccess).toHaveBeenCalledWith('Updated metadata for 1 book')
+      expect(mocks.toastSuccess).toHaveBeenCalledWith('Updated the metadata of 1 book')
     })
 
     it('shows warning toast when all books had locked fields', async () => {
@@ -167,7 +167,7 @@ describe('useBulkEditMetadata', () => {
 
       await submit({ publisher: { value: 'Test' } })
 
-      expect(mocks.toastWarning).toHaveBeenCalledWith('All selected books had locked fields - no changes applied')
+      expect(mocks.toastWarning).toHaveBeenCalledWith('Every selected book has these fields locked, so nothing changed')
     })
 
     it('shows partial success toast when some books had locked fields', async () => {
@@ -180,7 +180,7 @@ describe('useBulkEditMetadata', () => {
 
       await submit({ publisher: { value: 'Test' } })
 
-      expect(mocks.toastSuccess).toHaveBeenCalledWith('Updated 2 books (some fields skipped due to locks)')
+      expect(mocks.toastSuccess).toHaveBeenCalledWith('Updated 2 books; some locked fields were skipped')
     })
 
     it('returns the result object on success', async () => {
@@ -233,7 +233,7 @@ describe('useBulkEditMetadata', () => {
 
       await submit({ publisher: { value: 'Test' } })
 
-      expect(mocks.toastError).toHaveBeenCalledWith('An unexpected error occurred while saving changes')
+      expect(mocks.toastError).toHaveBeenCalledWith('Something went wrong while saving the changes')
     })
 
     it('returns null when api() throws', async () => {
@@ -331,6 +331,20 @@ describe('useBulkEditMetadata', () => {
         expect(book.language).toBe('fr')
         expect(book.publishedYear).toBe(2025)
       }
+    })
+
+    it('shows the new year and place on the issues of a magazine as well', async () => {
+      const issue = { date: '2024-03-01', precision: 'month', endDate: '2024-04-01', number: '7', numberEnd: '8' }
+      const books = ref([makeBook({ id: 1, issue } as never), makeBook({ id: 2 })])
+      const { submit } = useBulkEditMetadata(ref(new Set([1, 2])), books)
+      mocks.api.mockResolvedValue({ ok: true, json: async () => makeBulkResult({ updatedBooks: 2 }) })
+
+      await submit({ publishedYear: { value: 2023 } })
+      expect(books.value[0]!.issue).toEqual({ date: '2023-01-01', precision: 'year', endDate: null, number: '7', numberEnd: '8' })
+      expect(books.value[1]!).not.toHaveProperty('issue')
+
+      await submit({ publishedYear: { value: null }, seriesMemberships: [{ seriesName: 'Wired', seriesIndex: '9', expectedBookCount: null }] })
+      expect(books.value[0]!.issue).toMatchObject({ date: null, precision: null, number: '9', numberEnd: null })
     })
 
     it('applies null scalar value to clear fields optimistically', async () => {

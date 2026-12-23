@@ -1,7 +1,16 @@
 import { basename } from 'path';
 
-import type { BookCard, BookMetadataLockField, CollapsedSeriesInfo, CustomMetadataBookValue, UserBookStatus } from '@bookorbit/types';
-import { BOOK_METADATA_LOCK_FIELDS, compareSeriesIndices, isContentBookFile, normalizeCoverAspectRatio } from '@bookorbit/types';
+import type {
+  BookCard,
+  BookMetadataLockField,
+  CollapsedSeriesInfo,
+  CustomMetadataBookValue,
+  SeriesKind,
+  SeriesUnit,
+  UserBookStatus,
+} from '@bookorbit/types';
+import { BOOK_METADATA_LOCK_FIELDS, compareSeriesPositions, isContentBookFile, normalizeCoverAspectRatio, seriesRunOf } from '@bookorbit/types';
+import { type IssueColumns, toBookIssue } from '../../../common/utils/published-date-precision.utils';
 import { mediaOverlayCapabilityFromFields } from '../../reader/epub/epub-media-overlay-capability';
 
 const LOCK_FIELD_SET = new Set<string>(BOOK_METADATA_LOCK_FIELDS);
@@ -24,15 +33,19 @@ type BookRow = {
   seriesId?: number | null;
   seriesName: string | null;
   seriesIndex: string | null;
+  seriesUnit?: SeriesUnit | null;
+  seriesVolumeIndex?: string | null;
   publishedDate: string | null;
   publishedYear: number | null;
   language: string | null;
   rating: number | null;
+  ratingExact?: number | null;
   metadataScore?: number | null;
   coverSource: string | null;
   lockedFields: string[] | null;
   subtitle: string | null;
   publisher: string | null;
+  editionName: string | null;
   pageCount: number | null;
   isbn13: string | null;
   hardcoverId: string | null;
@@ -48,6 +61,8 @@ type CollapsedBookRow = BookRow & {
   firstVolumeBookId: number | null;
   latestVolumeBookId: number | null;
   firstUnreadBookId: number | null;
+  firstIssueYear?: number | null;
+  lastIssueYear?: number | null;
 };
 
 type NameRow = { bookId: number; name: string };
@@ -58,18 +73,22 @@ type FileRow = {
   format: string | null;
   role: string;
   sizeBytes: number | null;
+  relPath?: string | null;
   mediaOverlayAvailable?: boolean | null;
   mediaOverlayDurationSeconds?: number | null;
   mediaOverlayCheckedAt?: Date | null;
 };
-type SeriesMembershipRow = {
+export type CardSeriesMembershipRow = {
   bookId: number;
   seriesId: number;
   seriesName: string;
   seriesIndex: string | null;
+  unit?: SeriesUnit | null;
+  volumeIndex?: string | null;
   displayOrder: number;
   expectedBookCount?: number | null;
-};
+  kind?: SeriesKind;
+} & Partial<Omit<IssueColumns, 'seriesIndex' | 'seriesVolumeIndex'>>;
 type ProgressRow = { bookFileId: number; percentage: number | null };
 type StatusRow = {
   bookId: number;
@@ -97,6 +116,25 @@ function serializeDateByBookId(values: Record<number, Date | null> | null | unde
   return result;
 }
 
+/** The issue a book is in the first magazine it belongs to. Its file name goes along only while nothing else tells it apart. */
+function issueOf(memberships: readonly CardSeriesMembershipRow[] = [], relPath: string | null): Pick<BookCard, 'issue' | 'issueFileName'> {
+  const inMagazines = memberships.filter((membership) => membership.kind === 'periodical').sort((a, b) => a.displayOrder - b.displayOrder);
+  const [membership] = inMagazines;
+  if (!membership) return {};
+  const issue = toBookIssue({
+    publishedDate: membership.publishedDate ?? null,
+    publishedYear: membership.publishedYear ?? null,
+    publishedDatePrecision: membership.publishedDatePrecision ?? null,
+    issueEndDate: membership.issueEndDate ?? null,
+    issueNumberEnd: membership.issueNumberEnd ?? null,
+    issueLabel: membership.issueLabel ?? null,
+    issueSpecial: membership.issueSpecial ?? null,
+    seriesIndex: membership.seriesIndex,
+    seriesVolumeIndex: membership.volumeIndex ?? null,
+  });
+  return issue.date === null && relPath ? { issue, issueFileName: basename(relPath) } : { issue };
+}
+
 export function assembleBookCards(
   rows: BookRow[],
   authorRows: NameRow[],
@@ -106,7 +144,7 @@ export function assembleBookCards(
   statusRows: StatusRow[] = [],
   narratorRows: NarratorRow[] = [],
   tagRows: NameRow[] = [],
-  seriesMembershipRows: SeriesMembershipRow[] = [],
+  seriesMembershipRows: CardSeriesMembershipRow[] = [],
   customMetadataRows: CustomMetadataRow[] = [],
 ): BookCard[] {
   const authorsByBook = new Map<number, string[]>();
@@ -124,6 +162,7 @@ export function assembleBookCards(
       format: row.format,
       role: row.role,
       sizeBytes: row.sizeBytes,
+      relPath: row.relPath,
       mediaOverlayAvailable: row.mediaOverlayAvailable,
       mediaOverlayDurationSeconds: row.mediaOverlayDurationSeconds,
       mediaOverlayCheckedAt: row.mediaOverlayCheckedAt,
@@ -168,7 +207,7 @@ export function assembleBookCards(
     tagsByBook.set(row.bookId, list);
   }
 
-  const seriesMembershipsByBook = new Map<number, SeriesMembershipRow[]>();
+  const seriesMembershipsByBook = new Map<number, CardSeriesMembershipRow[]>();
   for (const row of seriesMembershipRows) {
     const list = seriesMembershipsByBook.get(row.bookId) ?? [];
     list.push(row);
@@ -217,6 +256,8 @@ export function assembleBookCards(
       seriesId: row.seriesId ?? null,
       seriesName: row.seriesName ?? null,
       seriesIndex: row.seriesIndex ?? null,
+      seriesUnit: row.seriesUnit ?? null,
+      seriesVolumeIndex: seriesRunOf(row.seriesUnit, row.seriesVolumeIndex),
       seriesMemberships: (seriesMembershipsByBook.get(row.id) ?? [])
         .slice()
         .sort((a, b) => a.displayOrder - b.displayOrder || a.seriesId - b.seriesId)
@@ -224,9 +265,13 @@ export function assembleBookCards(
           seriesId: membership.seriesId,
           seriesName: membership.seriesName,
           seriesIndex: membership.seriesIndex,
+          unit: membership.unit ?? null,
+          volumeIndex: membership.volumeIndex ?? null,
           displayOrder: membership.displayOrder,
           expectedBookCount: membership.expectedBookCount ?? null,
+          kind: membership.kind ?? 'books',
         })),
+      ...issueOf(seriesMembershipsByBook.get(row.id), primaryFile?.relPath ?? null),
       authors: authorsByBook.get(row.id) ?? [],
       files,
       publishedDate: row.publishedDate ?? null,
@@ -234,6 +279,7 @@ export function assembleBookCards(
       language: row.language ?? null,
       genres: genresByBook.get(row.id) ?? [],
       rating: row.rating ?? null,
+      ratingExact: row.ratingExact ?? null,
       readingProgress,
       readStatus: statusByBookId.get(row.id) ?? null,
       addedAt: row.addedAt.toISOString(),
@@ -245,6 +291,7 @@ export function assembleBookCards(
       lockedFields: normalizeLockedFields(row.lockedFields),
       subtitle: row.subtitle ?? null,
       publisher: row.publisher ?? null,
+      editionName: row.editionName ?? null,
       pageCount: row.pageCount ?? null,
       isbn13: row.isbn13 ?? null,
       hardcoverId: row.hardcoverId ?? null,
@@ -265,7 +312,7 @@ export function assembleCollapsedBookCards(
   statusRows: StatusRow[] = [],
   narratorRows: NarratorRow[] = [],
   tagRows: NameRow[] = [],
-  seriesMembershipRows: SeriesMembershipRow[] = [],
+  seriesMembershipRows: CardSeriesMembershipRow[] = [],
   customMetadataRows: CustomMetadataRow[] = [],
 ): BookCard[] {
   const base = assembleBookCards(
@@ -296,12 +343,38 @@ export function assembleCollapsedBookCards(
         firstVolumeBookId: row.firstVolumeBookId ?? null,
         latestVolumeBookId: row.latestVolumeBookId ?? null,
         firstUnreadBookId: row.firstUnreadBookId ?? null,
+        kind: seriesKindOf(base[i]!),
       };
+      if (collapsed.kind === 'periodical') {
+        collapsed.firstYear = row.firstIssueYear ?? null;
+        collapsed.lastYear = row.lastIssueYear ?? null;
+      }
       base[i] = { ...base[i]!, collapsedSeries: collapsed };
     }
   }
 
   return base;
+}
+
+function seriesKindOf(card: BookCard): SeriesKind {
+  return card.seriesMemberships?.find((membership) => membership.seriesId === card.seriesId)?.kind ?? 'books';
+}
+
+/** The order `seriesLeadOrderBySql` gives: newest issue first, the undated ones after them by highest number. */
+function compareNewestIssue(a: BookCard, b: BookCard): number {
+  const dates = (b.issue?.date ?? '').localeCompare(a.issue?.date ?? '');
+  if (dates) return dates;
+  const unnumbered = a.issue?.date ? 0 : Number(a.seriesIndex === null) - Number(b.seriesIndex === null);
+  return unnumbered || compareSeriesPositions(positionOf(b), positionOf(a)) || (b.issue?.date ? b.id - a.id : a.id - b.id);
+}
+
+function issueYearsOf(newestFirst: readonly BookCard[]): Pick<CollapsedSeriesInfo, 'firstYear' | 'lastYear'> {
+  const years = newestFirst.flatMap((card) => (card.issue?.date ? [Number(card.issue.date.slice(0, 4))] : []));
+  return { firstYear: years.at(-1) ?? null, lastYear: years[0] ?? null };
+}
+
+function positionOf(card: BookCard) {
+  return { seriesIndex: card.seriesIndex, unit: card.seriesUnit, volumeIndex: card.seriesVolumeIndex };
 }
 
 export function collapseBookCards(cards: BookCard[]): BookCard[] {
@@ -311,7 +384,7 @@ export function collapseBookCards(cards: BookCard[]): BookCard[] {
   for (let i = 0; i < cards.length; i++) {
     const card = cards[i]!;
     if (card.seriesName?.trim()) {
-      const key = card.seriesName.trim().toLowerCase();
+      const key = `${seriesKindOf(card)}:${card.seriesName.trim().toLowerCase()}`;
       const group = seriesGroups.get(key);
       if (group) {
         group.books.push(card);
@@ -326,12 +399,13 @@ export function collapseBookCards(cards: BookCard[]): BookCard[] {
   const result: { index: number; card: BookCard }[] = [];
 
   for (const [, { firstIndex, books: group }] of seriesGroups) {
-    const sorted = [...group].sort((a, b) => {
-      if (a.seriesIndex !== null && b.seriesIndex !== null) return compareSeriesIndices(a.seriesIndex, b.seriesIndex);
-      if (a.seriesIndex !== null) return -1;
-      if (b.seriesIndex !== null) return 1;
-      return new Date(a.addedAt).getTime() - new Date(b.addedAt).getTime();
-    });
+    const kind = seriesKindOf(group[0]!);
+    const isMagazine = kind === 'periodical';
+    const sorted = [...group].sort(
+      isMagazine
+        ? compareNewestIssue
+        : (a, b) => compareSeriesPositions(positionOf(a), positionOf(b)) || new Date(a.addedAt).getTime() - new Date(b.addedAt).getTime(),
+    );
 
     const representative = { ...sorted[0]! };
     const readCount = group.filter((b) => b.readStatus?.status === 'read').length;
@@ -357,8 +431,10 @@ export function collapseBookCards(cards: BookCard[]): BookCard[] {
       coverUpdatedAtByBookId: Object.fromEntries(group.map((book) => [book.id, book.updatedAt ?? book.addedAt])),
       seriesLatestAddedAt,
       firstVolumeBookId: sorted[0]!.id,
-      latestVolumeBookId: (lastWithIndex ?? sorted[sorted.length - 1]!).id,
+      latestVolumeBookId: (isMagazine ? sorted[0]! : (lastWithIndex ?? sorted[sorted.length - 1]!)).id,
       firstUnreadBookId: firstUnread?.id ?? null,
+      kind,
+      ...(isMagazine ? issueYearsOf(sorted) : {}),
     };
     result.push({ index: firstIndex, card: representative });
   }

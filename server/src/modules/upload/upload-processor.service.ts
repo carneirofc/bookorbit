@@ -1,12 +1,14 @@
 import { realignAudioTrackOrder } from '../../db/audio-track-order';
 import { deleteBookFilesWithHashInvalidation, deleteBooksWithHashInvalidation } from '../../db/book-file-hash-history';
-import { Inject, Injectable, InternalServerErrorException, Logger, Optional } from '@nestjs/common';
+import { ConflictException, Inject, Injectable, InternalServerErrorException, Logger, Optional } from '@nestjs/common';
 import { stat } from 'fs/promises';
 import { basename } from 'path';
 import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { isAudioFormat } from '@bookorbit/types';
 import type { FileRole as BookFileRole } from '../scanner/lib/classify';
+import { BookChangesService } from '../../common/book-changes/book-changes.service';
+import { FileLockService, bookOperationLockKey } from '../../common/services/file-lock.service';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { selectPrimaryFileKeepingCurrent } from '../../common/utils/primary-file-selection.utils';
 import { naturalCompare } from '../../common/utils/natural-sort.utils';
@@ -19,6 +21,7 @@ import { BookMetadataFetchOrchestratorService } from '../book-metadata-fetch/boo
 import { BookCoverStore } from '../book-cover-store/book-cover-store.service';
 import { CoverSlotReconciler } from '../metadata/cover-slot-reconciler.service';
 import { MetadataService } from '../metadata/metadata.service';
+import type { FiledSeriesVolume } from '../metadata/regex/regex-metadata.service';
 import { ScannerService } from '../scanner/scanner.service';
 import { METADATA_AUDIO_FORMATS } from '../metadata/metadata-extraction.service';
 import { computeFileHash } from '../scanner/lib/hash';
@@ -95,6 +98,10 @@ const METADATA_FORMATS = new Set([
   'flac',
 ]);
 
+function joinTargetMoved(): ConflictException {
+  return new ConflictException('The book this file belongs with moved while the file was being added. Try again.');
+}
+
 @Injectable()
 export class UploadProcessorService {
   private readonly logger = new Logger(UploadProcessorService.name);
@@ -103,10 +110,45 @@ export class UploadProcessorService {
     @Inject(DB) private readonly db: Db,
     private readonly metadataService: MetadataService,
     private readonly coverStore: BookCoverStore,
+    private readonly fileLocks: FileLockService,
     @Optional() private readonly autoFetchOrchestrator?: BookMetadataFetchOrchestratorService,
     @Optional() private readonly coverReconciler?: CoverSlotReconciler,
     @Optional() private readonly scanner?: ScannerService,
+    @Optional() private readonly bookChanges?: BookChangesService,
   ) {}
+
+  /**
+   * Runs `work`, which places files into `folderPath` and records them, holding the lock of the book
+   * that already owns that folder: the one write-back, rename and merge take, so none of them moves
+   * or rewrites the folder between a file landing in it and its row. A folder no book owns needs no
+   * lock; the row lock in `upsertBookFile` orders two imports creating the same book there.
+   *
+   * `expectedBookId` is a book the caller resolved earlier and means to join. If the folder belongs
+   * to anything else by now, nothing is placed. The lock is not re-entrant: never call this while
+   * holding a book lock.
+   */
+  async withFolderBookLock<T>(libraryId: number, folderPath: string, work: () => Promise<T>, expectedBookId?: number): Promise<T> {
+    const bookId = await this.findBookIdAtFolder(libraryId, folderPath);
+    if (expectedBookId !== undefined && bookId !== expectedBookId) throw joinTargetMoved();
+    if (bookId === null) return work();
+
+    return this.fileLocks.withLock(bookOperationLockKey(bookId), async () => {
+      // A rename or merge may have moved the book while this waited. A folder left with no book is
+      // free to file into; one another book took since is not.
+      const current = await this.findBookIdAtFolder(libraryId, folderPath);
+      if (current !== bookId && (current !== null || expectedBookId !== undefined)) throw joinTargetMoved();
+      return work();
+    });
+  }
+
+  private async findBookIdAtFolder(libraryId: number, folderPath: string): Promise<number | null> {
+    const [row] = await this.db
+      .select({ id: books.id })
+      .from(books)
+      .where(and(eq(books.libraryId, libraryId), eq(books.folderPath, folderPath)))
+      .limit(1);
+    return row?.id ?? null;
+  }
 
   /** A file joined or left these books, so their cover slots are brought back in line with it. */
   reconcileCoversAsync(bookIds: readonly number[]): void {
@@ -160,6 +202,7 @@ export class UploadProcessorService {
       }
       return upserted;
     });
+    this.bookChanges?.notify({ bookIds: [result.bookId] });
     return { bookId: result.bookId, created: result.createdBook };
   }
 
@@ -179,7 +222,7 @@ export class UploadProcessorService {
     const measured: MeasuredFile[] = [];
     for (const file of files) measured.push(await this.measureFile(file.absolutePath, file.format));
 
-    return this.db.transaction(async (tx) => {
+    const records = await this.db.transaction(async (tx) => {
       const bookIds: number[] = [];
       const createdBookIds: number[] = [];
       const attachedFileIds: number[] = [];
@@ -214,6 +257,8 @@ export class UploadProcessorService {
 
       return { bookIds, createdBookIds, attachedFileIds, replacedPrimaries };
     });
+    this.bookChanges?.notify({ bookIds: records.bookIds });
+    return records;
   }
 
   /**
@@ -369,33 +414,40 @@ export class UploadProcessorService {
       );
   }
 
-  processNewBookImportAsync(bookId: number, libraryId: number, absolutePath: string, format: string): void {
-    void this.processNewBookImport(bookId, libraryId, absolutePath, format);
+  processNewBookImportAsync(bookId: number, libraryId: number, absolutePath: string, format: string, volume?: FiledSeriesVolume): void {
+    void this.processNewBookImport(bookId, libraryId, absolutePath, format, volume);
   }
 
-  processNewBookImport(bookId: number, libraryId: number, absolutePath: string, format: string): Promise<void> {
-    return this.runNewBookImport(bookId, libraryId, absolutePath, format);
+  processNewBookImport(bookId: number, libraryId: number, absolutePath: string, format: string, volume?: FiledSeriesVolume): Promise<void> {
+    return this.runNewBookImport(bookId, libraryId, absolutePath, format, volume);
   }
 
   /**
    * Fires-and-forgets metadata + cover extraction.
    * Errors are logged but never surfaced to the caller.
    */
-  extractMetadataAsync(bookId: number, absolutePath: string, format: string): void {
+  extractMetadataAsync(bookId: number, absolutePath: string, format: string, volume?: FiledSeriesVolume): void {
     if (!METADATA_FORMATS.has(format)) return;
 
     const event = 'upload.extract_metadata';
     const startedAt = Date.now();
     this.logger.debug(`[${event}] [start] bookId=${bookId} format=${format} - metadata extraction started`);
-    void this.runMetadataExtraction(bookId, absolutePath, format, event, startedAt);
+    void this.runMetadataExtraction(bookId, absolutePath, format, event, startedAt, volume);
   }
 
-  extractMetadata(bookId: number, absolutePath: string, format: string): Promise<void> {
+  extractMetadata(bookId: number, absolutePath: string, format: string, volume?: FiledSeriesVolume): Promise<void> {
     if (!METADATA_FORMATS.has(format)) return Promise.resolve();
-    return this.runMetadataExtraction(bookId, absolutePath, format, 'upload.extract_metadata', Date.now());
+    return this.runMetadataExtraction(bookId, absolutePath, format, 'upload.extract_metadata', Date.now(), volume);
   }
 
-  private async runMetadataExtraction(bookId: number, absolutePath: string, format: string, event: string, startedAt: number): Promise<void> {
+  private async runMetadataExtraction(
+    bookId: number,
+    absolutePath: string,
+    format: string,
+    event: string,
+    startedAt: number,
+    volume?: FiledSeriesVolume,
+  ): Promise<void> {
     try {
       const fileSize = await stat(absolutePath)
         .then((value) => value.size)
@@ -409,6 +461,7 @@ export class UploadProcessorService {
       // An upload records its own file, so no later scan would apply the library's regex rules to it.
       const extractedWithRules = (await this.scanner?.extractMetadataWithLibraryRules(bookId)) ?? false;
       if (!extractedWithRules) await this.metadataService.extractAndSave(bookId, absolutePath, format);
+      if (volume) await this.metadataService.keepFiledVolume(bookId, volume);
       // The embedded extractor writes the aggregate duration to book_metadata, but the
       // per-file book_files.durationSeconds the player sums is only populated here.
       if (isAudioFormat(format)) {
@@ -426,13 +479,13 @@ export class UploadProcessorService {
     }
   }
 
-  private async runNewBookImport(bookId: number, libraryId: number, absolutePath: string, format: string): Promise<void> {
+  private async runNewBookImport(bookId: number, libraryId: number, absolutePath: string, format: string, volume?: FiledSeriesVolume): Promise<void> {
     const event = 'upload.process_new_book_import';
     const startedAt = Date.now();
     this.logger.debug(`[${event}] [start] libraryId=${libraryId} bookId=${bookId} format=${format} - new book import processing started`);
 
     if (METADATA_FORMATS.has(format)) {
-      await this.runMetadataExtraction(bookId, absolutePath, format, 'upload.extract_metadata', startedAt);
+      await this.runMetadataExtraction(bookId, absolutePath, format, 'upload.extract_metadata', startedAt, volume);
     }
 
     if (!this.autoFetchOrchestrator) {

@@ -2,13 +2,13 @@ import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { COVER_MEDIA, isAudioFormat, type CoverMedium } from '@bookorbit/types';
 import { readFile, stat } from 'fs/promises';
 import { basename } from 'path';
-import sharp from 'sharp';
 
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import type { BookCoverContext, BookCoverSourceFile } from '../book-cover-store/book-cover-store.repository';
 import { BookCoverStore } from '../book-cover-store/book-cover-store.service';
 import { assignFolderImages, type FolderImageCandidate } from '../book-cover-store/cover-shape';
 import { hasAudioFiles, selectEmbeddedCoverSources, selectFolderImages } from '../book-cover-store/cover-sources';
+import { openCoverImage } from './lib/cover';
 import { MetadataExtractionService } from './metadata-extraction.service';
 
 const RECONCILE_CONCURRENCY = 2;
@@ -184,7 +184,7 @@ export class CoverSlotReconciler implements OnModuleDestroy {
 
     for (const medium of needed) {
       const source = embeddedSources[medium];
-      const bytes = source ? await this.extractEmbedded(context.bookId, source) : null;
+      const bytes = source ? await this.extractEmbedded(context.bookId, source, medium) : null;
       if (!bytes) {
         withoutEmbeddedArt.push(medium);
         continue;
@@ -229,9 +229,9 @@ export class CoverSlotReconciler implements OnModuleDestroy {
     }
   }
 
-  private async extractEmbedded(bookId: number, file: BookCoverSourceFile): Promise<Buffer | null> {
+  private async extractEmbedded(bookId: number, file: BookCoverSourceFile, medium: CoverMedium): Promise<Buffer | null> {
     try {
-      return await this.extraction.extractEmbeddedCover(file.absolutePath, file.format!);
+      return await this.extraction.extractEmbeddedCover(file.absolutePath, file.format!, medium);
     } catch (error) {
       this.logger.debug(
         `[cover.slot_reconcile] [fail] bookId=${bookId} format=${file.format} path="${sanitizeLogValue(file.absolutePath)}" errorClass=${error instanceof Error ? error.name : 'Error'} - embedded cover unreadable`,
@@ -247,7 +247,7 @@ export class CoverSlotReconciler implements OnModuleDestroy {
         const { size } = await stat(file.absolutePath);
         if (size === 0 || size > MAX_FOLDER_IMAGE_BYTES) continue;
         const bytes = await readFile(file.absolutePath);
-        const { width, height } = await sharp(bytes, { failOn: 'error' }).metadata();
+        const { width, height } = await openCoverImage(bytes, 'error').metadata();
         if (!width || !height) continue;
         loaded.push({ path: file.absolutePath, name: basename(file.absolutePath), width, height, bytes });
       } catch {

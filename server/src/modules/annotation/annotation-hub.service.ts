@@ -12,6 +12,8 @@ import type {
   AnnotationSyncDetail,
 } from '@bookorbit/types';
 import { ANNOTATION_PURGE_PENDING_DEVICE_SYNC } from '@bookorbit/types';
+import { KoreaderDeviceDirectoryService, type KoreaderDeviceDescription } from '../../common/koreader-devices/koreader-device-directory.service';
+import { EXCHANGE_DEVICE_ID_PREFIX } from '../../common/utils/koreader-exchange-device.utils';
 import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { BookService } from '../book/book.service';
@@ -23,6 +25,7 @@ import { AnnotationSyncRepository } from './annotation-sync.repository';
 import { AnnotationRepository, type HubAccess, type HubAnnotationRow, type HubFilters, type HubSort } from './annotation.repository';
 import { DevicePositionRebuilderRegistry } from './device-position-rebuilder';
 import type { AnnotationBulkDto, AnnotationExportQueryDto, AnnotationHubQueryDto } from './dto/annotation-hub.dto';
+import { parsePagePosition } from './dto/annotation-response.dto';
 
 const BULK_EVENT = 'annotation.bulk';
 const RETRY_EVENT = 'annotation.position_retry';
@@ -48,7 +51,31 @@ export class AnnotationHubService {
     private readonly rebuilderRegistry: DevicePositionRebuilderRegistry,
     private readonly libraryService: LibraryService,
     private readonly bookService: BookService,
+    private readonly koreaderDevices: KoreaderDeviceDirectoryService,
   ) {}
+
+  /**
+   * Names each synced device the way its owner knows it: a Kobo by its own name, a KOReader device by
+   * the name given to it and its model. KOReader exchange rows are keyed per book, so they are only
+   * named when `bookId` says which book's hashes to rebuild them from.
+   */
+  private async deviceLabels(userId: number, devices: readonly { source: string; deviceId: string }[], bookId?: number) {
+    const koboIds = devices.filter((device) => device.source === 'kobo' && /^\d+$/.test(device.deviceId)).map((device) => Number(device.deviceId));
+    const koreaderIds = devices.filter((device) => device.source === 'koreader').map((device) => device.deviceId);
+    const [koboNames, koreaderDevices, exchangeDevices] = await Promise.all([
+      this.syncRepo.findKoboDeviceNames(koboIds),
+      this.koreaderDevices.describeDevices(
+        userId,
+        koreaderIds.filter((id) => !id.startsWith(EXCHANGE_DEVICE_ID_PREFIX)),
+      ),
+      bookId === undefined ? new Map<string, KoreaderDeviceDescription>() : this.koreaderDevices.describeExchangeDevices(userId, bookId, koreaderIds),
+    ]);
+    return (device: { source: string; deviceId: string }): { deviceName: string | null; deviceModel: string | null } => {
+      if (device.source === 'kobo') return { deviceName: koboNames.get(device.deviceId) ?? null, deviceModel: null };
+      const koreader = device.source === 'koreader' ? (koreaderDevices.get(device.deviceId) ?? exchangeDevices.get(device.deviceId)) : undefined;
+      return { deviceName: koreader?.name ?? null, deviceModel: koreader?.model ?? null };
+    };
+  }
 
   // Highlights on books the user can no longer open (library access revoked, content rules) stay
   // stored but leave the hub, as they leave the Notebook; they come back with the access.
@@ -81,6 +108,7 @@ export class AnnotationHubService {
           { origin: 'web', count: Number(statsRow?.web ?? 0) },
           { origin: 'koreader', count: Number(statsRow?.koreader ?? 0) },
           { origin: 'kobo', count: Number(statsRow?.kobo ?? 0) },
+          { origin: 'import', count: Number(statsRow?.import ?? 0) },
         ] as AnnotationHubStats['originBreakdown']
       ).filter((entry) => entry.count > 0),
     };
@@ -99,7 +127,7 @@ export class AnnotationHubService {
    */
   async overview(user: RequestUser, query: AnnotationHubQueryDto): Promise<AnnotationHubOverview> {
     const userId = user.id;
-    const access = await this.access(user);
+    const [access, titleOrder] = await Promise.all([this.access(user), this.bookService.resolveTitleOrder(userId)]);
     const filters = { ...this.buildFilters(query), access };
     const now = new Date();
     const since = new Date(now.getTime() - ACTIVITY_WINDOW_DAYS * DAY_MS);
@@ -109,14 +137,13 @@ export class AnnotationHubService {
       this.annotationRepo.getHubColorBreakdown(userId, filters),
       this.annotationRepo.countHubNeedsReview(userId, filters),
       this.annotationRepo.countHubTrashed(userId, access),
-      this.annotationRepo.findHubBookFacets(userId, { status: filters.status, limit: SHELF_LIMIT, order: 'count', access }),
+      this.annotationRepo.findHubBookFacets(userId, { status: filters.status, limit: SHELF_LIMIT, order: 'count', access, titleOrder }),
       this.annotationRepo.getHubActivityWeeks(userId, filters, since),
       this.annotationRepo.getHubDeviceSummary(userId, access),
     ]);
 
     const weeks = foldActivityWeeks(weekRows);
-    const koboIds = deviceRows.filter((row) => row.source === 'kobo' && /^\d+$/.test(row.deviceId)).map((row) => Number(row.deviceId));
-    const koboNames = await this.syncRepo.findKoboDeviceNames(koboIds);
+    const labelDevice = await this.deviceLabels(userId, deviceRows);
 
     return {
       total,
@@ -129,6 +156,7 @@ export class AnnotationHubService {
           { origin: 'web', count: Number(statsRow?.web ?? 0) },
           { origin: 'koreader', count: Number(statsRow?.koreader ?? 0) },
           { origin: 'kobo', count: Number(statsRow?.kobo ?? 0) },
+          { origin: 'import', count: Number(statsRow?.import ?? 0) },
         ] as AnnotationHubOverview['originBreakdown']
       )
         .filter((entry) => entry.count > 0)
@@ -141,7 +169,7 @@ export class AnnotationHubService {
       devices: deviceRows.map((row) => ({
         source: row.source,
         deviceId: row.deviceId,
-        deviceName: row.source === 'kobo' ? (koboNames.get(row.deviceId) ?? null) : null,
+        ...labelDevice(row),
         annotations: Number(row.annotations),
         behind: Number(row.behind),
         lastSyncedAt: (row.lastSyncedAt ?? new Date()).toISOString(),
@@ -154,9 +182,9 @@ export class AnnotationHubService {
     params: { status: 'active' | 'trashed'; q?: string; limit?: number; selectedId?: number },
   ): Promise<AnnotationHubBookFacet[]> {
     const userId = user.id;
-    const access = await this.access(user);
+    const [access, titleOrder] = await Promise.all([this.access(user), this.bookService.resolveTitleOrder(userId)]);
     const limit = params.limit ?? DEFAULT_BOOK_FACET_LIMIT;
-    const rows = await this.annotationRepo.findHubBookFacets(userId, { status: params.status, q: params.q, limit, access });
+    const rows = await this.annotationRepo.findHubBookFacets(userId, { status: params.status, q: params.q, limit, access, titleOrder });
     const facets = rows.map(toBookFacet);
     if (params.selectedId && !facets.some((facet) => facet.bookId === params.selectedId)) {
       const selected = await this.annotationRepo.findHubBookFacet(userId, params.status, params.selectedId, access);
@@ -197,6 +225,7 @@ export class AnnotationHubService {
         cfi: null,
         cfiStatus: null,
         cfiExtras: null,
+        isbn: null,
         bookTitle: null,
         author: null,
         jumpFileId: null,
@@ -223,7 +252,8 @@ export class AnnotationHubService {
   async export(user: RequestUser, query: AnnotationExportQueryDto, scopeLabel: string): Promise<AnnotationExportResult> {
     const userId = user.id;
     const format: AnnotationExportFormat = query.format ?? 'md';
-    const rows = await this.annotationRepo.findHubAll(userId, { ...this.buildFilters(query), access: await this.access(user) });
+    const [access, titleOrder] = await Promise.all([this.access(user), this.bookService.resolveTitleOrder(userId)]);
+    const rows = await this.annotationRepo.findHubAll(userId, { ...this.buildFilters(query), access, titleOrder });
     this.logger.log(
       `[annotation.export] [end] userId=${userId} format=${format} rows=${rows.length} scope="${sanitizeLogValue(scopeLabel)}" - annotations exported`,
     );
@@ -239,8 +269,7 @@ export class AnnotationHubService {
       this.syncRepo.findStatesByAnnotation(annotationId, userId),
     ]);
 
-    const koboDeviceIds = stateRows.filter((state) => state.source === 'kobo' && /^\d+$/.test(state.deviceId)).map((state) => Number(state.deviceId));
-    const koboNames = await this.syncRepo.findKoboDeviceNames(koboDeviceIds);
+    const labelDevice = await this.deviceLabels(userId, stateRows, annotation.bookId);
 
     const positions: AnnotationPositionInfo[] = positionRows.map((row) => ({
       format: row.format as AnnotationPositionFormat,
@@ -253,7 +282,7 @@ export class AnnotationHubService {
     const devices: AnnotationDeviceSyncInfo[] = stateRows.map((state) => ({
       source: state.source as AnnotationDeviceSyncInfo['source'],
       deviceId: state.deviceId,
-      deviceName: state.source === 'kobo' ? (koboNames.get(state.deviceId) ?? null) : null,
+      ...labelDevice(state),
       lastAppliedVersion: state.lastAppliedVersion,
       upToDate: annotation.deletedAt ? state.deleteAckedAt != null : state.lastAppliedVersion >= annotation.version,
       deleteAckedAt: state.deleteAckedAt ? state.deleteAckedAt.toISOString() : null,
@@ -311,6 +340,7 @@ export class AnnotationHubService {
       jumpFileId: row.jumpFileId,
       jumpFileFormat: row.jumpFileFormat,
       pageno: row.pageno,
+      page: parsePagePosition(row.pagePos0),
       starredAt: row.starredAt ? row.starredAt.toISOString() : null,
     };
   }

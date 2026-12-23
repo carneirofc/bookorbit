@@ -1,8 +1,10 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, ref, watch, type Ref } from 'vue'
 
-import type { BookCard, SeriesDetail } from '@bookorbit/types'
+import type { BookCard, SeriesBookSort, SeriesDetail, SeriesUnitClass, UpdateSeriesSortNameResult } from '@bookorbit/types'
+import { titleOrderEpoch } from '@/composables/useTitleOrderPreference'
 import { fetchSeriesBooks } from '../api/series'
-import type { SeriesBookSort, SortDirection } from '../types/series'
+import { seriesHasMixedUnits } from '../lib/series-unit-label'
+import type { SortDirection } from '../types/series'
 
 const PAGE_SIZE = 50
 type LoadOptions = {
@@ -21,9 +23,28 @@ export function useSeriesDetail(seriesId: Ref<number | null>) {
   const sort = ref<SeriesBookSort>('seriesIndex')
   const order = ref<SortDirection>('asc')
   const libraryId = ref<number | null>(null)
+  /** The kind tab: volumes or chapters, or null for every book. */
+  const unit = ref<SeriesUnitClass | null>(null)
 
   const page = ref(0)
   const hasMore = computed(() => items.value.length < total.value)
+  const unitCounts = computed(() => seriesInfo.value?.unitCounts ?? null)
+  const hasUnitTabs = computed(() => seriesHasMixedUnits(unitCounts.value))
+
+  watch(seriesId, () => {
+    unit.value = null
+  })
+
+  // The counts ignore the kind filter, so they still say when a library switch has left the series
+  // with one kind; a filter on a tab that no longer shows would hide books with no way back.
+  watch(seriesInfo, (info) => {
+    if (info && unit.value !== null && !seriesHasMixedUnits(info.unitCounts)) unit.value = null
+  })
+
+  // Books are ordered by Sort Title or by title according to the reader's Title order, so a new mode starts the list over.
+  watch(titleOrderEpoch, () => {
+    if (seriesId.value !== null && (seriesInfo.value !== null || loading.value)) void load({ reset: true, keepPreviousData: true })
+  })
 
   let requestToken = 0
 
@@ -67,6 +88,8 @@ export function useSeriesDetail(seriesId: Ref<number | null>) {
         sort: sort.value,
         order: order.value,
         libraryId: libraryId.value,
+        collapseLinked: true,
+        unit: unit.value,
       })
 
       if (token !== requestToken) return
@@ -87,6 +110,17 @@ export function useSeriesDetail(seriesId: Ref<number | null>) {
     }
   }
 
+  /** Takes a saved Sort Name into the header without reading the series again. */
+  function applySortName(result: UpdateSeriesSortNameResult): void {
+    if (!seriesInfo.value) return
+    seriesInfo.value = {
+      ...seriesInfo.value,
+      sortName: result.sortName,
+      sortNameSource: result.sortNameSource,
+      sortNameLanguage: result.sortNameLanguage,
+    }
+  }
+
   return {
     seriesInfo,
     items,
@@ -98,6 +132,10 @@ export function useSeriesDetail(seriesId: Ref<number | null>) {
     sort,
     order,
     libraryId,
+    unit,
+    unitCounts,
+    hasUnitTabs,
     load,
+    applySortName,
   }
 }

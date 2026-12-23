@@ -19,6 +19,9 @@ function summary(overrides: Partial<SeriesSummary> = {}): SeriesSummary {
     lastAddedAt: null,
     libraryNames: [],
     expectedBookCount: null,
+    ownedVolumeCount: 1,
+    readVolumeCount: 0,
+    readingVolumeCount: 0,
     volumes: [],
     volumesTruncated: false,
     gaps: [],
@@ -31,51 +34,73 @@ function summary(overrides: Partial<SeriesSummary> = {}): SeriesSummary {
 }
 
 describe('seriesRowFacts', () => {
-  it('counts volumes off the ladder, so two editions of one volume count once', () => {
-    const facts = seriesRowFacts(
-      summary({
-        bookCount: 4,
-        readCount: 1,
-        volumes: [slot({ index: 1, bookId: 1, status: 'read' }), slot({ index: 2, bookId: 2, status: 'unread' })],
-      }),
-    )
+  it('reports volumes rather than books, so two editions of one volume count once', () => {
+    const facts = seriesRowFacts(summary({ bookCount: 4, readCount: 2, ownedVolumeCount: 2, readVolumeCount: 1 }))
 
     expect(facts.ownedVolumes).toBe(2)
     expect(facts.readVolumes).toBe(1)
     expect(facts.percentRead).toBe(50)
   })
 
-  it('does not count a missing rung as something the library owns', () => {
+  it('counts a series past the capped ladder instead of stopping at the cap', () => {
+    const volumes = Array.from({ length: 60 }, (_, i) => slot({ index: i + 1, bookId: i + 1, status: 'read' }))
     const facts = seriesRowFacts(
-      summary({
-        bookCount: 2,
-        volumes: [
-          slot({ index: 1, bookId: 1, status: 'read' }),
-          slot({ index: 2, bookId: null, title: null, status: 'missing' }),
-          slot({ index: 3, bookId: 3, status: 'unread' }),
-        ],
-        gaps: [2],
-        gapCount: 1,
-      }),
+      summary({ bookCount: 300, readCount: 60, ownedVolumeCount: 300, readVolumeCount: 60, volumes, volumesTruncated: true }),
     )
 
-    expect(facts.ownedVolumes).toBe(2)
-    expect(facts.hasGaps).toBe(true)
+    expect(facts.ownedVolumes).toBe(300)
+    expect(facts.readVolumes).toBe(60)
+    expect(facts.percentRead).toBe(20)
     expect(facts.isComplete).toBe(false)
   })
 
-  it('falls back to the book counts when there is no ladder to count', () => {
-    const facts = seriesRowFacts(summary({ bookCount: 9, readCount: 4, readingCount: 1, volumes: [], volumesTruncated: true }))
+  it('reports the volumes in progress', () => {
+    const facts = seriesRowFacts(summary({ ownedVolumeCount: 9, readVolumeCount: 4, readingVolumeCount: 1 }))
 
-    expect(facts.ownedVolumes).toBe(9)
-    expect(facts.readVolumes).toBe(4)
     expect(facts.readingVolumes).toBe(1)
+    expect(facts.isStarted).toBe(true)
+  })
+
+  it('flags gaps from the gap count', () => {
+    expect(seriesRowFacts(summary({ gaps: [2], gapCount: 1 })).hasGaps).toBe(true)
   })
 
   it('is complete only when every owned volume is read', () => {
-    const read = [slot({ index: 1, bookId: 1, status: 'read' }), slot({ index: 2, bookId: 2, status: 'read' })]
-    expect(seriesRowFacts(summary({ volumes: read })).isComplete).toBe(true)
-    expect(seriesRowFacts(summary({ volumes: [], bookCount: 0, readCount: 0 })).isComplete).toBe(false)
+    expect(seriesRowFacts(summary({ ownedVolumeCount: 2, readVolumeCount: 2 })).isComplete).toBe(true)
+    expect(seriesRowFacts(summary({ ownedVolumeCount: 0, readVolumeCount: 0, bookCount: 0 })).isComplete).toBe(false)
+  })
+
+  it('adds chapters to the volumes they sit beside', () => {
+    const facts = seriesRowFacts(
+      summary({
+        ownedVolumeCount: 3,
+        readVolumeCount: 1,
+        unitCounts: { volume: 3, chapter: 3, issue: 0 },
+        chapterReadCount: 2,
+        gapCount: 1,
+        gaps: [4],
+      }),
+    )
+
+    expect(facts).toMatchObject({ ownedVolumes: 3, chapters: 3, ownedTotal: 6, readTotal: 3, volumeGapCount: 1 })
+  })
+
+  it('reads the ladder of a series with no volumes as its chapters, counted once', () => {
+    const facts = seriesRowFacts(
+      summary({
+        ownedVolumeCount: 3,
+        readVolumeCount: 1,
+        unitCounts: { volume: 0, chapter: 0, issue: 3 },
+        chapterReadCount: 1,
+        gaps: [3],
+        gapCount: 1,
+        chapterGaps: [3],
+        chapterGapCount: 1,
+      }),
+    )
+
+    expect(facts).toMatchObject({ ownedVolumes: 0, readVolumes: 0, chapters: 3, readChapters: 1, ownedTotal: 3, readTotal: 1, volumeGapCount: 0 })
+    expect(facts.hasGaps).toBe(true)
   })
 })
 
@@ -91,6 +116,28 @@ describe('seriesCoverSlots', () => {
   it('falls back to the cover ids when the ladder could not be built', () => {
     const slots = seriesCoverSlots(summary({ volumes: [], coverBookIds: [7, 8] }))
     expect(slots.map((s) => s.bookId)).toEqual([7, 8])
+  })
+})
+
+describe('a magazine in the list', () => {
+  const magazine = (owned: number, read: number) =>
+    summary({ kind: 'periodical', volumes: [], gaps: [], gapCount: 0, ownedVolumeCount: owned, readVolumeCount: read, readingVolumeCount: 0 })
+
+  it('is neither untouched at one issue read nor done at one left', () => {
+    expect(seriesRowFacts(magazine(36500, 1)).percentRead).toBe(1)
+    expect(seriesRowFacts(magazine(5000, 4999)).percentRead).toBe(99)
+    expect(seriesRowFacts(magazine(5000, 5000)).percentRead).toBe(100)
+    expect(seriesRowFacts(magazine(5000, 0)).percentRead).toBe(0)
+  })
+
+  it('leaves the rounding of book series alone', () => {
+    const books = summary({ ownedVolumeCount: 1000, readVolumeCount: 999, readingVolumeCount: 0 })
+
+    expect(seriesRowFacts(books).percentRead).toBe(100)
+  })
+
+  it('has one slot to draw when no issue has a cover', () => {
+    expect(seriesCoverSlots(summary({ kind: 'periodical', volumes: [], coverBookIds: [] }))).toHaveLength(1)
   })
 })
 

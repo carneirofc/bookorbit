@@ -12,7 +12,7 @@ import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { AudiolessEpubService } from './audioless-epub.service';
 import { FileLockService } from '../file-write/file-lock.service';
 import { DeliveryArtifactRepository } from './delivery-artifact.repository';
-import { inspectDeliveryEpub } from './epub-delivery-validation';
+import { hasMultimediaEntries, inspectDeliveryEpub } from './epub-delivery-validation';
 
 const DELIVERY_DETECTOR_VERSION = 'overlay-inspection-v3';
 export const DELIVERY_TRANSFORM_VERSION = 'text-only-v3';
@@ -38,6 +38,12 @@ async function digestHandle(handle: FileHandle): Promise<string> {
 }
 export const deliveryFileSignature = (value: Awaited<ReturnType<FileHandle['stat']>>) =>
   `${value.dev}:${value.ino}:${value.size}:${value.mtimeMs}:${value.ctimeMs}`;
+
+export class StaleDeliverySourceException extends ConflictException {
+  constructor() {
+    super({ code: 'DELIVERY_SOURCE_CHANGED', errorCode: 'DELIVERY_SOURCE_CHANGED' });
+  }
+}
 
 @Injectable()
 export class DeliveryArtifactService {
@@ -107,13 +113,15 @@ export class DeliveryArtifactService {
             throw new ForbiddenException({ code: 'DELIVERY_SOURCE_OUTSIDE_LIBRARY' });
           handle = await open(resolvedSource, 'r');
           const before = await handle.stat();
-          if (
-            source.mtime &&
-            (Math.floor(before.mtimeMs) !== source.mtime.getTime() ||
-              (source.sizeBytes !== undefined && source.sizeBytes !== null && source.sizeBytes !== before.size) ||
-              (source.ino !== undefined && source.ino !== (await handle.stat({ bigint: true })).ino))
-          )
-            throw new ConflictException({ code: 'DELIVERY_SOURCE_CHANGED' });
+          if (source.mtime) {
+            const diskStat = await handle.stat({ bigint: true });
+            if (
+              Number(diskStat.mtimeMs) !== source.mtime.getTime() ||
+              (source.sizeBytes != null && Number(diskStat.size) !== source.sizeBytes) ||
+              (source.ino !== undefined && diskStat.ino !== source.ino)
+            )
+              throw new StaleDeliverySourceException();
+          }
           const revisionKey = `${source.id}:${resolvedSource}:${deliveryFileSignature(before)}`;
           const knownRevision = this.revisions.get(revisionKey);
           const sourceRevision = knownRevision ?? (await digestHandle(handle));
@@ -262,10 +270,13 @@ export class DeliveryArtifactService {
       await publish;
       return { ...metadata, path: join(directory, 'book.epub') };
     } catch (error) {
-      if (requestedVariant !== null || error instanceof ConflictException) throw error;
-      this.logger.warn(
-        `[delivery.prepare] [fail] fileId=${source.id} durationMs=${Date.now() - startedAt} errorClass=${error instanceof Error ? error.name : 'Error'} error="${sanitizeLogValue(error instanceof Error ? error.message : String(error))}" - inherited delivery uses original fallback`,
-      );
+      if (error instanceof ConflictException) throw error;
+      const failure = `fileId=${source.id} durationMs=${Date.now() - startedAt} errorClass=${error instanceof Error ? error.name : 'Error'} error="${sanitizeLogValue(error instanceof Error ? error.message : String(error))}"`;
+      if (requestedVariant !== null) {
+        this.logger.warn(`[delivery.prepare] [fail] ${failure} - text-only delivery refused`);
+        throw error;
+      }
+      this.logger.warn(`[delivery.prepare] [fail] ${failure} - inherited delivery uses original fallback`);
       return this.prepareOriginal(source, sourceRevision, requestedVariant, 'legacy_fallback');
     } finally {
       await rm(temporary, { recursive: true, force: true });
@@ -279,12 +290,22 @@ export class DeliveryArtifactService {
       if (cached.state === 'verified_present') return true;
       if (cached.retryAt && cached.retryAt > new Date()) throw new BadRequestException({ code: 'DELIVERY_INSPECTION_FAILED' });
     }
+    const startedAt = Date.now();
     try {
-      const present = await inspectDeliveryEpub(
-        await unzipper.Open.file(source.absolutePath),
-        this.limits.maxSourceEntries,
-        this.limits.maxMetadataBytes,
-      );
+      const zip = await unzipper.Open.file(source.absolutePath);
+      let present: boolean;
+      try {
+        present = await inspectDeliveryEpub(zip, this.limits.maxSourceEntries, this.limits.maxMetadataBytes, { allowUnmappedNarration: true });
+      } catch (error) {
+        // The strict checks guard the narration rewrite. A book with no narration is never rewritten,
+        // so a fault they trip on (duplicate ids, a missing resource, an oversized chapter) must not
+        // make it undeliverable: it goes out as stored, exactly as an original request would.
+        if (!(error instanceof BadRequestException) || source.mediaOverlayAvailable === true || hasMultimediaEntries(zip.files)) throw error;
+        this.logger.warn(
+          `[delivery.inspect] [fail] fileId=${source.id} durationMs=${Date.now() - startedAt} errorClass=${error.name} error="${sanitizeLogValue(error.message)}" - no narration present; delivering the original`,
+        );
+        present = false;
+      }
       await this.assertSourceRevision(source, sourceRevision);
       await this.repository.saveInspection({
         bookFileId: source.id,

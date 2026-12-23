@@ -2,9 +2,11 @@ import { BadRequestException, Logger } from '@nestjs/common';
 import { Readable } from 'stream';
 import { mkdir, realpath, stat } from 'fs/promises';
 
+import { UploadValidatorService } from '../upload/upload-validator.service';
 import { BookDockIngestService } from './book-dock-ingest.service';
 import { buildSingleBookCandidate } from '../scanner/lib/walk';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
+import { waitForDirectoryStability } from '../../common/utils/fs-stability.utils';
 
 vi.mock('fs/promises', () => ({
   mkdir: vi.fn().mockResolvedValue(undefined),
@@ -19,7 +21,7 @@ vi.mock('../scanner/lib/walk', async (importOriginal) => ({
   buildSingleBookCandidate: vi.fn(),
 }));
 
-vi.mock('../../common/utils/fs-stability.utils', () => ({ waitForDirectoryStability: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../../common/utils/fs-stability.utils', () => ({ waitForDirectoryStability: vi.fn().mockResolvedValue(true) }));
 vi.mock('../reader/epub/epub-media-overlay-capability', () => ({
   inspectEpubMediaOverlayFields: vi
     .fn()
@@ -43,14 +45,18 @@ function makeService(bookDockPath = '/books/book-dock') {
     createUnit: vi.fn().mockImplementation((data: Record<string, unknown>) => Promise.resolve({ id: 900, ...data })),
     findById: vi.fn(),
     findByAbsolutePath: vi.fn().mockResolvedValue(null),
+    findUnitFiles: vi.fn().mockResolvedValue([]),
     bookLibraryExists: vi.fn().mockResolvedValue(true),
     findSelectionBatch: vi.fn(),
     update: vi.fn(),
     countsByStatus: vi.fn().mockResolvedValue({}),
+    findLibraryFormats: vi.fn().mockResolvedValue({ name: 'Fiction', allowedFormats: [] }),
   };
 
+  const realValidator = new UploadValidatorService();
   const validator = {
     sanitizeFilename: vi.fn(),
+    isAllowedByLibrary: vi.fn((fileName: string, formats: string[]) => realValidator.isAllowedByLibrary(fileName, formats)),
   };
 
   const storage = {
@@ -83,7 +89,16 @@ function makeService(bookDockPath = '/books/book-dock') {
     emitChanged: vi.fn(),
   };
 
+  const dockRegistry = {
+    findById: vi.fn().mockResolvedValue(undefined),
+  };
+
+  const keptFiles = {
+    unchangedKept: vi.fn().mockResolvedValue(new Set<string>()),
+  };
+
   const service = new BookDockIngestService(
+    { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
     config as never,
     repo as never,
     validator as never,
@@ -94,9 +109,24 @@ function makeService(bookDockPath = '/books/book-dock') {
     metadataFetchPipeline as never,
     processingState as never,
     gateway as never,
+    dockRegistry as never,
+    keptFiles as never,
   );
 
-  return { service, repo, validator, storage, metadataService, events, appSettings, metadataFetchPipeline, processingState, gateway };
+  return {
+    service,
+    repo,
+    validator,
+    storage,
+    metadataService,
+    events,
+    appSettings,
+    metadataFetchPipeline,
+    processingState,
+    gateway,
+    dockRegistry,
+    keptFiles,
+  };
 }
 
 describe('BookDockIngestService', () => {
@@ -223,6 +253,56 @@ describe('BookDockIngestService', () => {
     });
   });
 
+  describe('ingestUpload into a library dock', () => {
+    const fiction = { dockId: 3, libraryId: 10, folderId: 100, folderName: 'Fiction' };
+
+    function prepare() {
+      const made = makeService();
+      made.validator.sanitizeFilename.mockReturnValue('book.epub');
+      mockedStat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      made.storage.streamToTemp.mockResolvedValue({ tempPath: '/tmp/upload.bin', sizeBytes: 1024 });
+      made.storage.moveToPath.mockResolvedValue(undefined);
+      made.repo.create.mockResolvedValue({ id: 43 });
+      return made;
+    }
+
+    it("lands in the dock's folder, made again if it is gone, headed for its library and folder", async () => {
+      const { service, storage, repo } = prepare();
+
+      await expect(service.ingestUpload('raw.epub', new Readable({ read() {} }), 5, fiction)).resolves.toBe(43);
+
+      expect(vi.mocked(mkdir)).toHaveBeenCalledWith('/books/book-dock/_libraries/Fiction', { recursive: true });
+      expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', '/books/book-dock/_libraries/Fiction/book.epub');
+      expect(repo.create).toHaveBeenCalledWith({
+        fileName: 'book.epub',
+        absolutePath: '/books/book-dock/_libraries/Fiction/book.epub',
+        fileSize: 1024,
+        format: 'epub',
+        status: 'pending',
+        uploadedBy: 5,
+        dockId: 3,
+        targetLibraryId: 10,
+        targetFolderId: 100,
+      });
+    });
+
+    it('waits for a folder when the dock has lost its own', async () => {
+      const { service, repo } = prepare();
+
+      await service.ingestUpload('raw.epub', new Readable({ read() {} }), 5, { ...fiction, folderId: null });
+
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dockId: 3,
+          targetLibraryId: 10,
+          targetFolderId: null,
+          holdReason: 'no_folder',
+          holdDetail: { libraryId: 10, libraryName: 'Fiction' },
+        }),
+      );
+    });
+  });
+
   describe('ingestFromWatchedFolder', () => {
     it('skips if file already exists in repo', async () => {
       const { service, repo } = makeService();
@@ -247,6 +327,18 @@ describe('BookDockIngestService', () => {
 
       const result = await service.ingestFromWatchedFolder('/watched/book.epub');
       expect(result).toBeNull();
+      expect(repo.create).not.toHaveBeenCalled();
+    });
+
+    it('leaves a file a keep-original dock already filed or discarded, while it is unchanged', async () => {
+      const { service, repo, keptFiles } = makeService();
+      mockedStat.mockResolvedValue({ size: 2048 } as never);
+      keptFiles.unchangedKept.mockResolvedValue(new Set(['/watched/seeding.epub']));
+
+      const result = await service.ingestFromWatchedFolder('/watched/seeding.epub');
+
+      expect(result).toBeNull();
+      expect(keptFiles.unchangedKept).toHaveBeenCalledWith(['/watched/seeding.epub']);
       expect(repo.create).not.toHaveBeenCalled();
     });
 
@@ -294,7 +386,73 @@ describe('BookDockIngestService', () => {
       await (service as any).metadataQueue.waitForIdle();
 
       expect(result).toBeNull();
-      expect(metadataService.extractAndSave).toHaveBeenCalledWith(6, '/watched/book.epub', 'epub', '/books/book-dock/covers');
+      expect(metadataService.extractAndSave).toHaveBeenCalledWith(6, '/watched/book.epub', 'epub', '/data/book-dock-covers');
+    });
+
+    it('gives a file dropped in a library dock that dock, its library and its folder', async () => {
+      const { service, repo } = makeService();
+      mockedStat.mockResolvedValue({ size: 2048 } as never);
+      repo.create.mockResolvedValue({ id: 10 });
+
+      await service.ingestFromWatchedFolder('/watched/_libraries/Fiction/novel.epub', { dockId: 3, libraryId: 14, folderId: 22 });
+
+      expect(repo.create).toHaveBeenCalledWith(expect.objectContaining({ dockId: 3, targetLibraryId: 14, targetFolderId: 22 }));
+      expect(repo.create.mock.calls[0][0]).not.toHaveProperty('holdReason');
+    });
+
+    it('holds a file the dock library does not accept, naming the library', async () => {
+      const { service, repo } = makeService();
+      repo.findLibraryFormats.mockResolvedValue({ name: 'Fiction', allowedFormats: ['epub'] });
+      mockedStat.mockResolvedValue({ size: 2048 } as never);
+      repo.create.mockResolvedValue({ id: 10 });
+
+      await service.ingestFromWatchedFolder('/watched/_libraries/Fiction/Saga.cbz', { dockId: 3, libraryId: 14, folderId: 22 });
+
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dockId: 3,
+          targetLibraryId: 14,
+          holdReason: 'not_allowed_in_library',
+          holdDetail: { libraryId: 14, libraryName: 'Fiction' },
+        }),
+      );
+    });
+
+    it('holds a file whose dock has no library folder to file into', async () => {
+      const { service, repo } = makeService();
+      mockedStat.mockResolvedValue({ size: 2048 } as never);
+      repo.create.mockResolvedValue({ id: 10 });
+
+      await service.ingestFromWatchedFolder('/watched/_libraries/Fiction/novel.epub', { dockId: 3, libraryId: 14, folderId: null });
+
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ dockId: 3, targetLibraryId: 14, targetFolderId: null, holdReason: 'no_folder' }),
+      );
+    });
+
+    it('leaves a file in Unsorted when the dock library is gone', async () => {
+      const { service, repo } = makeService();
+      repo.findLibraryFormats.mockResolvedValue(undefined);
+      mockedStat.mockResolvedValue({ size: 2048 } as never);
+      repo.create.mockResolvedValue({ id: 10 });
+
+      await service.ingestFromWatchedFolder('/watched/_libraries/Fiction/novel.epub', { dockId: 3, libraryId: 14, folderId: 22 });
+
+      expect(repo.create.mock.calls[0][0]).not.toHaveProperty('dockId');
+      expect(repo.create.mock.calls[0][0]).not.toHaveProperty('targetLibraryId');
+    });
+
+    it('never changes the destination of a row found again on a rescan', async () => {
+      const { service, repo } = makeService();
+      const row = { id: 6, status: 'ready', format: 'epub', absolutePath: '/watched/_libraries/Fiction/book.epub', targetLibraryId: 40 };
+      repo.findByAbsolutePath.mockResolvedValue(row);
+
+      await expect(service.ingestFromWatchedFolder(row.absolutePath, { dockId: 3, libraryId: 14, folderId: 22 })).resolves.toBeNull();
+      await (service as any).metadataQueue.waitForIdle();
+
+      expect(repo.findLibraryFormats).not.toHaveBeenCalled();
+      expect(repo.create).not.toHaveBeenCalled();
+      expect(repo.update).not.toHaveBeenCalled();
     });
 
     it('does not requeue existing ready rows during a watched-folder rescan', async () => {
@@ -306,6 +464,132 @@ describe('BookDockIngestService', () => {
 
       expect(result).toBeNull();
       expect(metadataService.extractAndSave).not.toHaveBeenCalled();
+    });
+  });
+
+  // #2391: a request import claims its row before it copies, so the watcher can queue it while
+  // the copy is still running. Nothing may read the file until every byte its source had is there.
+  describe('rows a request import is still copying in', () => {
+    const claimedRow = (overrides: Record<string, unknown> = {}) => ({
+      id: 21,
+      status: 'pending',
+      format: 'm4b',
+      absolutePath: '/books/book-dock/request-1-book.m4b',
+      fileSize: 6_675_220,
+      unitDirectory: null,
+      autoFinalizeSuppressed: true,
+      ...overrides,
+    });
+
+    it('leaves the row pending while the file is shorter than its source', async () => {
+      const { service, repo, metadataService, events } = makeService();
+      repo.findById.mockResolvedValue(claimedRow());
+      mockedStat.mockResolvedValue({ size: 2_359_296 } as never);
+
+      await (service as any).processMetadataJob(21);
+
+      expect(repo.update).not.toHaveBeenCalled();
+      expect(metadataService.extractAndSave).not.toHaveBeenCalled();
+      expect(events.emit).not.toHaveBeenCalled();
+      expect(Logger.prototype.log).toHaveBeenCalledWith(expect.stringContaining('placedBytes=2359296 expectedBytes=6675220'));
+    });
+
+    it('says so once, however often the watcher sees the copy grow', async () => {
+      const { service, repo } = makeService();
+      repo.findById.mockResolvedValue(claimedRow());
+      mockedStat.mockResolvedValueOnce({ size: 1_000_000 } as never).mockResolvedValueOnce({ size: 2_000_000 } as never);
+
+      await (service as any).processMetadataJob(21);
+      await (service as any).processMetadataJob(21);
+
+      const reports = vi.mocked(Logger.prototype.log).mock.calls.filter(([message]) => String(message).includes('still being copied in'));
+      expect(reports).toHaveLength(1);
+    });
+
+    it('leaves the row pending while the copy has not created the file yet', async () => {
+      const { service, repo, metadataService } = makeService();
+      repo.findById.mockResolvedValue(claimedRow());
+      mockedStat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+      await (service as any).processMetadataJob(21);
+
+      expect(repo.update).not.toHaveBeenCalled();
+      expect(metadataService.extractAndSave).not.toHaveBeenCalled();
+    });
+
+    it('reads the file once all of it is in place', async () => {
+      const { service, repo, metadataService } = makeService();
+      const row = claimedRow();
+      repo.findById.mockResolvedValue(row);
+      mockedStat.mockResolvedValue({ size: 6_675_220 } as never);
+
+      await (service as any).processMetadataJob(21);
+
+      expect(repo.update).toHaveBeenCalledWith(21, { status: 'extracting', holdReason: null });
+      expect(metadataService.extractAndSave).toHaveBeenCalledWith(21, row.absolutePath, 'm4b', '/data/book-dock-covers');
+    });
+
+    it('waits for every track of a multi-file import, not only the one metadata is read from', async () => {
+      const { service, repo, metadataService } = makeService();
+      repo.findById.mockResolvedValue(claimedRow({ unitDirectory: '/books/book-dock/request-1-Book', fileSize: 1000 }));
+      repo.findUnitFiles.mockResolvedValue([
+        { absolutePath: '/books/book-dock/request-1-Book/01.mp3', fileSize: 1000 },
+        { absolutePath: '/books/book-dock/request-1-Book/02.mp3', fileSize: 3000 },
+      ]);
+      mockedStat.mockImplementation((path) => Promise.resolve({ size: String(path).endsWith('01.mp3') ? 1000 : 512 }) as never);
+
+      await (service as any).processMetadataJob(21);
+
+      expect(metadataService.extractAndSave).not.toHaveBeenCalled();
+      expect(Logger.prototype.log).toHaveBeenCalledWith(expect.stringContaining('02.mp3" placedBytes=512 expectedBytes=3000'));
+    });
+
+    it('never holds back a file the watcher found by itself', async () => {
+      const { service, repo, metadataService } = makeService();
+      repo.findById.mockResolvedValue(claimedRow({ autoFinalizeSuppressed: false }));
+
+      await (service as any).processMetadataJob(21);
+
+      expect(repo.findUnitFiles).not.toHaveBeenCalled();
+      expect(metadataService.extractAndSave).toHaveBeenCalled();
+    });
+
+    it('runs again when the import finishes while a run that found the copy unfinished is under way', async () => {
+      const { service, repo, metadataService } = makeService();
+      const row = claimedRow();
+      repo.findById.mockResolvedValue(row);
+      repo.findByAbsolutePath.mockResolvedValue(row);
+      let checkStarted!: () => void;
+      let releaseCheck!: () => void;
+      const started = new Promise<void>((resolve) => (checkStarted = resolve));
+      const released = new Promise<void>((resolve) => (releaseCheck = resolve));
+      repo.findUnitFiles.mockImplementationOnce(async () => {
+        checkStarted();
+        await released;
+        return [];
+      });
+      mockedStat.mockResolvedValueOnce({ size: 2_359_296 } as never).mockResolvedValue({ size: 6_675_220 } as never);
+
+      // The watcher's sighting starts a run that will find the copy unfinished...
+      expect(await service.ingestFromWatchedFolder(row.absolutePath)).toBeNull();
+      await started;
+      // ...and the import reports the file placed before that run has finished looking.
+      await service.queuePlacedFile(row.absolutePath);
+      releaseCheck();
+      await (service as any).metadataQueue.waitForIdle();
+
+      expect(metadataService.extractAndSave).toHaveBeenCalledTimes(1);
+      expect(metadataService.extractAndSave).toHaveBeenCalledWith(21, row.absolutePath, 'm4b', '/data/book-dock-covers');
+    });
+
+    it('creates the row as a watched file would when the claimed row is gone', async () => {
+      const { service, repo } = makeService();
+      mockedStat.mockResolvedValue({ size: 2048 } as never);
+      repo.create.mockResolvedValue({ id: 10 });
+
+      await service.queuePlacedFile('/watched/novel.epub');
+
+      expect(repo.create).toHaveBeenCalledWith(expect.objectContaining({ absolutePath: '/watched/novel.epub', fileSize: 2048 }));
     });
   });
 
@@ -341,6 +625,19 @@ describe('BookDockIngestService', () => {
       ]);
     });
 
+    it('makes no book of a folder still being written after a minute, and says it has not settled', async () => {
+      const { service, repo } = makeService();
+      vi.mocked(buildSingleBookCandidate).mockResolvedValue({
+        folderPath: '/books/book-dock/Neuromancer',
+        files: [candidateFile('/books/book-dock/Neuromancer/Chapter 1.mp3', 'mp3')],
+      } as never);
+      vi.mocked(waitForDirectoryStability).mockResolvedValueOnce(false);
+
+      await expect(service.ingestUnitDirectory('/books/book-dock/Neuromancer')).resolves.toMatchObject({ created: 0, settled: false });
+
+      expect(repo.createUnit).not.toHaveBeenCalled();
+    });
+
     /**
      * `buildSingleBookCandidate` returns one candidate for any folder, so without the interpreter
      * a dropped comic run would become a single book of sixty files.
@@ -357,6 +654,27 @@ describe('BookDockIngestService', () => {
       // None of them owns the folder: claiming it would hide the others from the watcher, and
       // deleting one would take the whole folder with it.
       for (const [anchor] of repo.createUnit.mock.calls) expect(anchor.unitDirectory).toBeNull();
+    });
+
+    it('gives every unit of a folder dropped in a library dock that dock and holds the ones it cannot take', async () => {
+      const { service, repo } = makeService();
+      repo.findLibraryFormats.mockResolvedValue({ name: 'Comics', allowedFormats: ['cbz'] });
+      vi.mocked(buildSingleBookCandidate).mockResolvedValue({
+        folderPath: '/books/book-dock/_libraries/Comics/Saga',
+        files: [
+          candidateFile('/books/book-dock/_libraries/Comics/Saga/Saga 001.cbz', 'cbz'),
+          candidateFile('/books/book-dock/_libraries/Comics/Saga/Saga 002.cbr', 'cbr'),
+        ],
+      } as never);
+
+      await service.ingestUnitDirectory('/books/book-dock/_libraries/Comics/Saga', { dockId: 5, libraryId: 9, folderId: 30 });
+
+      const anchors = repo.createUnit.mock.calls.map(([anchor]) => anchor);
+      expect(anchors).toHaveLength(2);
+      for (const anchor of anchors) expect(anchor).toMatchObject({ dockId: 5, targetLibraryId: 9, targetFolderId: 30 });
+      expect(anchors.find((anchor) => anchor.format === 'cbz')).not.toHaveProperty('holdReason');
+      expect(anchors.find((anchor) => anchor.format === 'cbr')).toMatchObject({ holdReason: 'not_allowed_in_library' });
+      expect(repo.findLibraryFormats).toHaveBeenCalledTimes(1);
     });
 
     it('ignores a folder with no supported book file', async () => {
@@ -469,11 +787,29 @@ describe('BookDockIngestService', () => {
     it('returns early when auto-fetch is disabled', async () => {
       const { service, appSettings, repo } = makeService();
       appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(false);
+      repo.findById.mockResolvedValue({ id: 8, fileName: 'dune.epub', status: 'ready', dockId: null, embeddedMetadata: { title: 'Dune' } });
 
       await (service as any).autoFetchMetadataAsync(8);
 
-      expect(repo.findById).not.toHaveBeenCalled();
       expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { global: true, dock: false, fetches: false },
+      { global: false, dock: true, fetches: true },
+      { global: true, dock: null, fetches: true },
+      { global: false, dock: null, fetches: false },
+    ])('follows the dock choice $dock over the global $global', async ({ global, dock, fetches }) => {
+      const { service, appSettings, repo, metadataFetchPipeline, dockRegistry } = makeService();
+      appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(global);
+      dockRegistry.findById.mockResolvedValue({ id: 3, autoFetchMetadata: dock });
+      repo.findById.mockResolvedValue({ id: 8, fileName: 'dune.epub', status: 'ready', dockId: 3, embeddedMetadata: { title: 'Dune' } });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: {}, sources: {} });
+
+      await (service as any).autoFetchMetadataAsync(8);
+
+      expect(dockRegistry.findById).toHaveBeenCalledWith(3);
+      expect((metadataFetchPipeline as any).runWithSources).toHaveBeenCalledTimes(fetches ? 1 : 0);
     });
 
     it('forces an explicit refetch when automatic fetching is disabled', async () => {
@@ -537,7 +873,12 @@ describe('BookDockIngestService', () => {
         },
         {},
         undefined,
-        { coverMedia: { hasEbook: true, hasAudio: false }, lockedCoverSlots: ['audio'], cacheDirective: { policy: 'default', allowFallback: true } },
+        {
+          coverMedia: { hasEbook: true, hasAudio: false },
+          lockedCoverSlots: ['audio'],
+          statedFields: {},
+          cacheDirective: { policy: 'default', allowFallback: true },
+        },
       );
       expect(repo.update).toHaveBeenNthCalledWith(1, 8, { status: 'fetching' });
       expect(repo.update).toHaveBeenNthCalledWith(2, 8, { status: 'ready' });
@@ -568,7 +909,12 @@ describe('BookDockIngestService', () => {
         },
         { isbn10: undefined, isbn13: '9781401284770' },
         undefined,
-        { coverMedia: { hasEbook: true, hasAudio: false }, lockedCoverSlots: ['audio'], cacheDirective: { policy: 'default', allowFallback: true } },
+        {
+          coverMedia: { hasEbook: true, hasAudio: false },
+          lockedCoverSlots: ['audio'],
+          statedFields: {},
+          cacheDirective: { policy: 'default', allowFallback: true },
+        },
       );
     });
 
@@ -583,8 +929,32 @@ describe('BookDockIngestService', () => {
       expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(expect.objectContaining({ isAudiobook: true }), {}, undefined, {
         coverMedia: { hasEbook: false, hasAudio: true },
         lockedCoverSlots: ['ebook'],
+        statedFields: {},
         cacheDirective: { policy: 'default', allowFallback: true },
       });
+    });
+
+    it('tells the lookup which genres and series the file already states', async () => {
+      const { service, appSettings, repo, metadataFetchPipeline } = makeService();
+      appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+      const stated = { genres: ['Classics'], seriesName: 'Dune', seriesIndex: '1' };
+      repo.findById.mockResolvedValue({
+        id: 8,
+        fileName: 'Dune.epub',
+        status: 'ready',
+        format: 'epub',
+        embeddedMetadata: { title: 'Dune', ...stated },
+      });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: {}, sources: {} });
+
+      await (service as any).autoFetchMetadataAsync(8);
+
+      expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(
+        expect.anything(),
+        { isbn10: undefined, isbn13: undefined },
+        undefined,
+        expect.objectContaining({ statedFields: stated }),
+      );
     });
 
     it('asks providers live for a manual refetch, without falling back to saved answers', async () => {
@@ -756,6 +1126,7 @@ describe('BookDockIngestService', () => {
       expect(metadataFetchPipeline.runWithSources).toHaveBeenCalledWith(expect.objectContaining({ isAudiobook: false }), {}, undefined, {
         coverMedia: { hasEbook: true, hasAudio: true },
         lockedCoverSlots: ['audio'],
+        statedFields: {},
         cacheDirective: { policy: 'default', allowFallback: true },
       });
     });
@@ -942,6 +1313,74 @@ describe('BookDockIngestService', () => {
       );
     });
 
+    it.each([
+      [
+        'an exact Cyrillic title and author',
+        { title: 'Война и мир', authors: ['Лев Толстой'] },
+        { title: 'Война и мир', authors: ['Лев Толстой'] },
+        85,
+      ],
+      ['a numbered Cyrillic title against its unnumbered form', { title: '01 Пример названия' }, { title: 'Пример названия' }, 37],
+      ['unrelated Cyrillic titles', { title: 'Первая книга' }, { title: 'Другая история' }, 0],
+      ['different Cyrillic authors', { title: 'Example', authors: ['Лев Толстой'] }, { title: 'Example', authors: ['Михаил Булгаков'] }, 55],
+      ['an unrelated Japanese book', { title: 'ノルウェイの森', authors: ['村上春樹'] }, { title: '雪国', authors: ['川端康成'] }, 0],
+      [
+        'an exact Japanese title and author',
+        { title: 'ノルウェイの森', authors: ['村上春樹'] },
+        { title: 'ノルウェイの森', authors: ['村上春樹'] },
+        85,
+      ],
+      ['titles differing only in kana voicing', { title: 'ガラス' }, { title: 'カラス' }, 0],
+      ['an exact Devanagari title', { title: 'हिन्दी साहित्य' }, { title: 'हिन्दी साहित्य' }, 55],
+      ['different Devanagari titles', { title: 'गोदान' }, { title: 'निर्मला' }, 0],
+      ['an Arabic title with and without vowel pointing', { title: 'كِتَاب' }, { title: 'كتاب' }, 55],
+      [
+        'a Latin title with and without accents',
+        { title: 'Les Misérables', authors: ['Émile Zola'] },
+        { title: 'Les Miserables', authors: ['Emile Zola'] },
+        85,
+      ],
+      ['a decomposed accent against a precomposed one', { title: 'Cafe\u0301 Society' }, { title: 'Caf\u00e9 Society' }, 55],
+      ['punctuation-only titles', { title: '...' }, { title: '!!!' }, 0],
+      ['two titles made only of stop words', { title: 'The' }, { title: 'It' }, 0],
+      [
+        'a title made only of a stop word, matched exactly',
+        { title: 'It', authors: ['Stephen King'] },
+        { title: 'It', authors: ['King, Stephen'] },
+        85,
+      ],
+      ['a single-letter title, matched exactly', { title: 'V.' }, { title: 'V' }, 55],
+      ['a Latin title and author', { title: 'Example', authors: ['Jane Smith'] }, { title: 'Example', authors: ['Jane Smith'] }, 85],
+    ])('scores %s', async (_label, embedded, fetched, confidence) => {
+      const { service, appSettings, repo, metadataFetchPipeline } = makeService();
+      appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+      repo.findById.mockResolvedValue({ id: 14, fileName: 'book.epub', status: 'ready', embeddedMetadata: embedded });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({ resolved: fetched, sources: {} });
+
+      await (service as any).autoFetchMetadataAsync(14);
+
+      expect(repo.update).toHaveBeenLastCalledWith(14, expect.objectContaining({ confidence }));
+    });
+
+    it('keeps an exact ISBN match ahead of disagreeing Cyrillic titles', async () => {
+      const { service, appSettings, repo, metadataFetchPipeline } = makeService();
+      appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
+      repo.findById.mockResolvedValue({
+        id: 16,
+        fileName: 'book.epub',
+        status: 'ready',
+        embeddedMetadata: { title: 'Первая книга', isbn13: '9780306406157' },
+      });
+      (metadataFetchPipeline as any).runWithSources = vi.fn().mockResolvedValue({
+        resolved: { title: 'Другая история', isbn13: '9780306406157' },
+        sources: {},
+      });
+
+      await (service as any).autoFetchMetadataAsync(16);
+
+      expect(repo.update).toHaveBeenLastCalledWith(16, expect.objectContaining({ confidence: 95 }));
+    });
+
     it('marks ready without fetchedMetadata when providers return only undefined fields', async () => {
       const { service, appSettings, repo, metadataFetchPipeline } = makeService();
       appSettings.isBookDockAutoFetchEnabled.mockResolvedValue(true);
@@ -1020,9 +1459,9 @@ describe('BookDockIngestService', () => {
     (service as any).extractMetadataAsync(12, 'epub');
     await (service as any).metadataQueue.waitForIdle();
 
-    expect(metadataService.extractAndSave).toHaveBeenCalledWith(12, '/bucket/12.epub', 'epub', '/books/book-dock/covers');
+    expect(metadataService.extractAndSave).toHaveBeenCalledWith(12, '/bucket/12.epub', 'epub', '/data/book-dock-covers');
     expect(autoFetchSpy).toHaveBeenCalledWith(12, false);
-    expect(repo.update).toHaveBeenCalledWith(12, { status: 'extracting' });
+    expect(repo.update).toHaveBeenCalledWith(12, { status: 'extracting', holdReason: null });
     expect(emitSummarySpy).toHaveBeenCalledTimes(2);
     expect(events.emit).toHaveBeenCalledWith('book-dock.file.ingested', 12);
   });
@@ -1058,8 +1497,8 @@ describe('BookDockIngestService', () => {
       userId: 0,
       canManageAll: true,
     });
-    expect(enqueueSpy).toHaveBeenCalledWith(1, { primary: 1, secondary: 1 });
-    expect(enqueueSpy).toHaveBeenCalledWith(2, { primary: 2, secondary: 2 });
+    expect(enqueueSpy).toHaveBeenCalledWith(1, { primary: 1, secondary: 1 }, { rerunIfRunning: false });
+    expect(enqueueSpy).toHaveBeenCalledWith(2, { primary: 2, secondary: 2 }, { rerunIfRunning: false });
   });
 
   it('requeueProcessableFiles does no work while paused', async () => {
@@ -1118,7 +1557,7 @@ describe('BookDockIngestService', () => {
       await vi.advanceTimersByTimeAsync(250);
       await newestStarted;
       expect(metadataService.extractAndSave).toHaveBeenCalledTimes(1);
-      expect(metadataService.extractAndSave).toHaveBeenCalledWith(2, '/bucket/2.epub', 'epub', '/books/book-dock/covers');
+      expect(metadataService.extractAndSave).toHaveBeenCalledWith(2, '/bucket/2.epub', 'epub', '/data/book-dock-covers');
 
       resolveNewest();
       await Promise.resolve();
