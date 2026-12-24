@@ -53,7 +53,6 @@ export function buildCspDirectives(options: CspOptions = {}) {
   const connectSrc = [
     // Covers the app's own ws:// and wss:// too. Naming the bare schemes would allow a socket to any host.
     "'self'",
-    'https://cdn.jsdelivr.net',
     ...DICTIONARY_CONNECT_SRC,
     TRANSLATE_CONNECT_SRC,
     ...(allowCloudflareInsights ? [CLOUDFLARE_INSIGHTS_CONNECT_SRC] : []),

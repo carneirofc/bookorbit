@@ -186,13 +186,13 @@ describe('buildCspDirectives', () => {
   });
 
   describe('connectSrc', () => {
-    it('always includes jsDelivr CDN for embedpdf stamps manifest', () => {
+    it('allows the app itself and no script CDN', () => {
       const { connectSrc } = buildCspDirectives({ allowCloudflareInsights: false });
 
       expect(connectSrc).toContain("'self'");
       expect(connectSrc).not.toContain('ws:');
       expect(connectSrc).not.toContain('wss:');
-      expect(connectSrc).toContain('https://cdn.jsdelivr.net');
+      expect(connectSrc).not.toContain('https://cdn.jsdelivr.net');
     });
 
     it('does not include Cloudflare Insights connect endpoint when disabled', () => {
@@ -227,7 +227,7 @@ describe('buildCspDirectives', () => {
     it('adds Cloudflare Insights connect domain when enabled', () => {
       const { connectSrc } = buildCspDirectives({ allowCloudflareInsights: true });
 
-      expect(connectSrc).toContain('https://cdn.jsdelivr.net');
+      expect(connectSrc).not.toContain('https://cdn.jsdelivr.net');
       expect(connectSrc).toContain('https://cloudflareinsights.com');
     });
 
