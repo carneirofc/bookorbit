@@ -8,6 +8,7 @@ import { KoboModule } from './kobo.module';
 import { KoboReadingServicesController } from './kobo-reading-services.controller';
 import { KoboSyncController } from './kobo-sync.controller';
 import { KoboUserController } from './kobo-user.controller';
+import { KoboDeviceIdFailureLimiter } from './guards/kobo-device-id-failure-limiter';
 import { KoboTokenGuard } from './guards/kobo-token.guard';
 import { KepubConversionService } from './services/kepub-conversion.service';
 import { KepubifyBinaryService } from './services/kepubify-binary.service';
@@ -59,6 +60,7 @@ describe('KoboModule', () => {
     expect(controllers).toEqual([KoboUserController, KoboAuthController, KoboSyncController, KoboDeviceController, KoboReadingServicesController]);
     expect(providers).toEqual([
       KoboTokenGuard,
+      KoboDeviceIdFailureLimiter,
       KepubifyBinaryService,
       KepubConversionService,
       KoboDeviceService,

@@ -19,6 +19,7 @@ import { KoboDeviceController } from './kobo-device.controller';
 import { KoboReadingServicesController } from './kobo-reading-services.controller';
 import { KoboSyncController } from './kobo-sync.controller';
 import { KoboUserController } from './kobo-user.controller';
+import { KoboDeviceIdFailureLimiter } from './guards/kobo-device-id-failure-limiter';
 import { KoboTokenGuard } from './guards/kobo-token.guard';
 import { KepubConversionService } from './services/kepub-conversion.service';
 import { KoboBookAccessService } from './services/kobo-book-access.service';
@@ -71,6 +72,7 @@ import { KoboAnalyticsService } from './services/kobo-analytics.service';
   controllers: [KoboUserController, KoboAuthController, KoboSyncController, KoboDeviceController, KoboReadingServicesController],
   providers: [
     KoboTokenGuard,
+    KoboDeviceIdFailureLimiter,
     KepubifyBinaryService,
     KepubConversionService,
     KoboDeviceService,

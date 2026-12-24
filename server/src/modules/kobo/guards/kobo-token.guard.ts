@@ -1,13 +1,15 @@
-import { CanActivate, ExecutionContext, Inject, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, HttpException, HttpStatus, Inject, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { and, eq, ne } from 'drizzle-orm';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { Permission } from '@bookorbit/types';
 import { DB } from '../../../db/db.module';
 import * as schema from '../../../db/schema';
 import { PermissionService } from '../../../common/services/permission.service';
+import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { AuthService } from '../../auth/auth.service';
+import { KoboDeviceIdFailureLimiter } from './kobo-device-id-failure-limiter';
 
 export interface KoboDeviceContext {
   deviceId: number;
@@ -17,10 +19,13 @@ export interface KoboDeviceContext {
 
 @Injectable()
 export class KoboTokenGuard implements CanActivate {
+  private readonly logger = new Logger(KoboTokenGuard.name);
+
   constructor(
     @Inject(DB) private readonly db: NodePgDatabase<typeof schema>,
     private readonly authService: AuthService,
     private readonly permissionService: PermissionService,
+    private readonly deviceIdFailureLimiter: KoboDeviceIdFailureLimiter,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -37,9 +42,7 @@ export class KoboTokenGuard implements CanActivate {
       });
     } else {
       if (!clientDeviceId) throw new UnauthorizedException('Missing device token');
-      device = await this.db.query.koboDevices.findFirst({
-        where: eq(schema.koboDevices.clientDeviceId, clientDeviceId),
-      });
+      device = await this.findByClientDeviceId(clientDeviceId, request.ip ?? null, context.switchToHttp().getResponse<FastifyReply>());
     }
 
     if (!device) throw new UnauthorizedException(deviceToken ? 'Invalid device token' : 'Unknown Kobo device');
@@ -51,6 +54,7 @@ export class KoboTokenGuard implements CanActivate {
     // Tokened calls learn the device's hardware id so token-less Reading Services
     // calls (no :deviceToken in the path) can be attributed to the same device.
     if (clientDeviceId) {
+      this.deviceIdFailureLimiter.recordSuccess(request.ip ?? null, clientDeviceId);
       await this.touchDevice(device.id, clientDeviceId).catch(() => undefined);
     } else {
       this.touchDevice(device.id, null).catch(() => undefined);
@@ -64,6 +68,25 @@ export class KoboTokenGuard implements CanActivate {
     } satisfies KoboDeviceContext;
 
     return true;
+  }
+
+  private async findByClientDeviceId(clientDeviceId: string, clientIp: string | null, reply: FastifyReply) {
+    return this.deviceIdFailureLimiter.inTurn(clientIp, async () => {
+      const retryAfterSeconds = this.deviceIdFailureLimiter.blockedRetryAfterSeconds(clientIp, clientDeviceId);
+      if (retryAfterSeconds !== null) {
+        reply.header('Retry-After', String(retryAfterSeconds));
+        throw new HttpException({ message: 'Too many unknown Kobo device IDs', retryAfterSeconds }, HttpStatus.TOO_MANY_REQUESTS);
+      }
+
+      const device = await this.db.query.koboDevices.findFirst({ where: eq(schema.koboDevices.clientDeviceId, clientDeviceId) });
+      if (!device) {
+        this.deviceIdFailureLimiter.recordFailure(clientIp, clientDeviceId);
+        this.logger.warn(
+          `[kobo.device_id_auth] [fail] ip="${sanitizeLogValue(clientIp ?? 'unknown')}" reason=unknown_device - Kobo device ID not recognised`,
+        );
+      }
+      return device;
+    });
   }
 
   private async touchDevice(deviceId: number, clientDeviceId: string | null): Promise<void> {
