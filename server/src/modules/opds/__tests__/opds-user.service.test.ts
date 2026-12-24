@@ -157,6 +157,12 @@ describe('OpdsUserService', () => {
       expect(result).toBeNull();
     });
 
+    it('treats a name with a NUL byte as unknown, since PostgreSQL cannot look one up', async () => {
+      db.query.opdsUsers.findFirst.mockRejectedValue(new Error('invalid byte sequence for encoding "UTF8": 0x00'));
+
+      await expect(service.validateCredentials('rea\0der', 'pass')).resolves.toBeNull();
+    });
+
     it('returns null when password does not match', async () => {
       db.query.opdsUsers.findFirst.mockResolvedValue({
         id: 1,

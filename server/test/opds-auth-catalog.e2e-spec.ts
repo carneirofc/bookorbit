@@ -398,6 +398,11 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expect(response.headers['www-authenticate']).toContain('Basic realm=');
     });
 
+    it('rejects a name with a NUL byte as invalid credentials', async () => {
+      const response = await opdsGet('/api/v1/opds/libraries', { username: 'rea\0der', password: 'WrongPassword123' });
+      expectError(response, 401, 'Invalid credentials');
+    });
+
     it('rejects OPDS auth for disabled parent users', async () => {
       const response = await opdsGet('/api/v1/opds/libraries', disabledCredentials);
       expectError(response, 401, 'disabled');

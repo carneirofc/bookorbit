@@ -96,9 +96,12 @@ export class OpdsUserService {
   }
 
   async validateCredentials(username: string, password: string) {
-    const opdsUser = await this.db.query.opdsUsers.findFirst({
-      where: eq(schema.opdsUsers.username, username),
-    });
+    // PostgreSQL rejects a query for text with a NUL byte, so no stored name can contain one.
+    const opdsUser = username.includes('\0')
+      ? undefined
+      : await this.db.query.opdsUsers.findFirst({
+          where: eq(schema.opdsUsers.username, username),
+        });
     if (!opdsUser) {
       await compare(password, UNKNOWN_USER_HASH);
       return null;
