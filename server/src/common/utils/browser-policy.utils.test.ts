@@ -18,6 +18,8 @@ describe('registerBrowserPolicyHeaders', () => {
   it('turns off device access on every response', async () => {
     expect((await headersFor())['permissions-policy']).toBe(PERMISSIONS_POLICY);
     expect(PERMISSIONS_POLICY).toContain('camera=(), microphone=(), geolocation=()');
+    // Chromium does not know this one and logs an error for it on every page.
+    expect(PERMISSIONS_POLICY).not.toContain('bluetooth');
   });
 
   it('isolates the window from its opener over HTTPS only', async () => {
