@@ -5,6 +5,7 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -99,6 +100,8 @@ export class AuthController {
   @Public()
   @Post('logout')
   @HttpCode(HttpStatus.OK)
+  // Versioned covers sit in the browser's HTTP cache for a year, where the next account could still load them.
+  @Header('Clear-Site-Data', '"cache"')
   logout(@Body() dto: LogoutDto, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     return this.authService.logout(req, reply, dto);
   }

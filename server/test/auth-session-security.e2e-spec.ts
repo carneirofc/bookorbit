@@ -698,6 +698,7 @@ describe('Auth session security (e2e)', () => {
       const logoutCookies = getSetCookieLines(logoutResponse.headers);
       expect(cookieValue(logoutCookies, 'refresh_token')).toBe('');
       expect(cookieValue(logoutCookies, 'access_token')).toBe('');
+      expect(logoutResponse.headers['clear-site-data']).toBe('"cache"');
 
       const tokenRow = await findRefreshTokenByRawToken(context.db, loginResult.refreshToken);
       expect(tokenRow?.revokedAt).not.toBeNull();
