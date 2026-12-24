@@ -89,7 +89,8 @@ jobs:
           SUITE_ID: ${{ inputs.suite-id }}
           VITEST_ARGS: ${{ inputs.vitest-args }}
         run: |
-          read -ra vitest_args <<< "$VITEST_ARGS"
+          # xargs keeps quoted values together, as a shell would, without running anything in them.
+          mapfile -t vitest_args < <(xargs -r -n1 printf '%s\n' <<< "$VITEST_ARGS")
           pnpm run e2e:run -- "$SUITE_ID" "${vitest_args[@]}"
 
       - name: Publish test report annotations
