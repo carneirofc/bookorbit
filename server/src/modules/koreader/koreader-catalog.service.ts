@@ -786,7 +786,7 @@ export class KoreaderCatalogService {
         reply.status(304).send();
         return;
       }
-      reply.header('Cache-Control', 'no-cache');
+      reply.header('Cache-Control', 'private, no-cache');
       reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
       reply.header('ETag', etag);
       reply.type(imageContentTypeFromPath(thumbnailPath));
@@ -810,7 +810,7 @@ export class KoreaderCatalogService {
         reply.status(304).send();
         return;
       }
-      reply.header('Cache-Control', 'no-cache');
+      reply.header('Cache-Control', 'private, no-cache');
       reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
       reply.header('ETag', etag);
       reply.type('image/jpeg');

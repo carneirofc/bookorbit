@@ -1417,6 +1417,7 @@ describe('KoreaderCatalogService', () => {
 
     expect(bookService.getThumbnailPath).toHaveBeenCalledWith(10, expect.objectContaining({ id: 1 }), { medium: 'ebook' });
     expect(reply.header).toHaveBeenCalledWith('ETag', '"5000"');
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, no-cache');
     expect(reply.type).toHaveBeenCalledWith('image/jpeg');
     expect(mockCreateReadStream).toHaveBeenCalledWith(join('/data', 'covers', '10', 'thumbnail.jpg'));
 
@@ -1850,6 +1851,7 @@ describe('KoreaderCatalogService', () => {
       expect(opdsBookService.findVisibleAuthor).toHaveBeenCalledWith(7, { id: 134 }, false, user.contentFilters);
       expect(authorImageStorage.getThumbnailPath).toHaveBeenCalledWith(134);
       expect(reply.header).toHaveBeenCalledWith('ETag', '"5000"');
+      expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, no-cache');
       expect(reply.type).toHaveBeenCalledWith('image/jpeg');
       expect(mockCreateReadStream).toHaveBeenCalledWith(join('/data', 'authors', '134', 'thumbnail.jpg'));
     });

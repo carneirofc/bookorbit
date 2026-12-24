@@ -266,7 +266,7 @@ describe('BookController', () => {
     await controller.getCover(7, makeUser(), reply, { t: '1234567890' }, '"1234"');
 
     expect(reply.status).toHaveBeenCalledWith(304);
-    expect(headers['Cache-Control']).toBe('public, max-age=31536000, immutable');
+    expect(headers['Cache-Control']).toBe('private, max-age=31536000, immutable');
   });
 
   it('streams cover with 24h private cache when no ?t= param', async () => {
@@ -292,7 +292,7 @@ describe('BookController', () => {
 
     await controller.getCover(7, makeUser(), reply, { t: '1234567890' }, undefined);
 
-    expect(headers['Cache-Control']).toBe('public, max-age=31536000, immutable');
+    expect(headers['Cache-Control']).toBe('private, max-age=31536000, immutable');
     expect(reply.type).toHaveBeenCalledWith('image/jpeg');
   });
 
@@ -976,7 +976,7 @@ describe('BookController', () => {
 
     await controller.getThumbnail(7, makeUser(), reply, { t: '1234567890', preferredMediaKind: 'audiobook' }, undefined);
     expect(bookService.getThumbnailPath).toHaveBeenCalledWith(7, expect.anything(), expect.objectContaining({ preferredMediaKind: 'audiobook' }));
-    expect(headers['Cache-Control']).toBe('public, max-age=31536000, immutable');
+    expect(headers['Cache-Control']).toBe('private, max-age=31536000, immutable');
   });
 
   it('throws NotFoundException when thumbnail is missing', async () => {

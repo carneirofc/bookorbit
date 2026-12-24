@@ -223,7 +223,7 @@ export class AuthorsController {
     }
 
     const { mtimeMs } = await stat(thumbnailPath);
-    reply.header('Cache-Control', 'no-cache');
+    reply.header('Cache-Control', 'private, no-cache');
     reply.header('ETag', `"${Math.floor(mtimeMs)}"`);
     reply.type('image/jpeg');
     reply.send(createReadStream(thumbnailPath));
@@ -238,7 +238,7 @@ export class AuthorsController {
     }
 
     const { mtimeMs } = await stat(imagePath);
-    reply.header('Cache-Control', 'no-cache');
+    reply.header('Cache-Control', 'private, no-cache');
     reply.header('ETag', `"${Math.floor(mtimeMs)}"`);
 
     reply.type(imageContentTypeFromPath(imagePath));

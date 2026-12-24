@@ -72,7 +72,7 @@ describe('KoboThumbnailService', () => {
 
     expect(coverStore.resolve).toHaveBeenCalledWith(12, { medium: 'ebook', variant: 'thumbnail' });
     expect(createReadStreamMock).toHaveBeenCalledWith('/app-data/covers/12/ebook/thumbnail.jpg');
-    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'max-age=86400');
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, max-age=86400');
     expect(reply.header).toHaveBeenCalledWith('ETag', '"5678"');
     expect(reply.type).toHaveBeenCalledWith('image/jpeg');
     expect(reply.send).toHaveBeenCalledWith(stream);
@@ -110,6 +110,7 @@ describe('KoboThumbnailService', () => {
     expect(coverStore.resolve).toHaveBeenCalledWith(25, { medium: 'ebook', variant: 'cover' });
     expect(createReadStreamMock).toHaveBeenCalledWith('/app-data/covers/25/ebook/cover_custom.png');
     expect(reply.header).toHaveBeenCalledWith('ETag', '"9999"');
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, max-age=86400');
     expect(reply.type).toHaveBeenCalledWith('image/png');
     expect(reply.send).toHaveBeenCalledWith(stream);
   });
@@ -168,6 +169,7 @@ describe('KoboThumbnailService', () => {
       const sent = reply.send.mock.calls[0][0] as Buffer;
       await expect(sharp(sent).metadata()).resolves.toMatchObject({ format: 'jpeg', width: 1120, height: 1680 });
       expect(reply.header).toHaveBeenCalledWith('ETag', '"4321-1264x1680-q80"');
+      expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, max-age=86400');
       expect(reply.type).toHaveBeenCalledWith('image/jpeg');
       expect(createReadStreamMock).not.toHaveBeenCalled();
     });

@@ -158,7 +158,7 @@ describe('UserController', () => {
     statMock.mockResolvedValueOnce({ mtimeMs: 5678.9 } as any);
     await controller.getAvatar({ id: 7 } as any, 2, reply as any);
 
-    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'no-cache');
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, no-cache');
     expect(reply.header).toHaveBeenCalledWith('ETag', '"5678"');
     expect(reply.type).toHaveBeenCalledWith('image/jpeg');
     expect(reply.send).toHaveBeenCalledWith(stream);

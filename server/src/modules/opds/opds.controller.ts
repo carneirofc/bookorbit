@@ -247,7 +247,7 @@ export class OpdsController {
         reply.status(304).send();
         return;
       }
-      reply.header('Cache-Control', 'no-cache');
+      reply.header('Cache-Control', 'private, no-cache');
       reply.header('ETag', etag);
       reply.type(imageContentTypeFromPath(coverPath));
       reply.send(createReadStream(coverPath));
@@ -293,7 +293,7 @@ export class OpdsController {
       reply.status(304).send();
       return;
     }
-    reply.header('Cache-Control', 'no-cache');
+    reply.header('Cache-Control', 'private, no-cache');
     reply.header('ETag', etag);
     reply.type('image/jpeg');
     reply.send(createReadStream(thumbnailPath));

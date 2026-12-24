@@ -414,7 +414,7 @@ export class BookController {
 
     const { mtimeMs } = await stat(coverPath);
     const etag = `"${Math.floor(mtimeMs)}"`;
-    const cacheControl = query.t ? 'public, max-age=31536000, immutable' : 'private, max-age=86400';
+    const cacheControl = query.t ? 'private, max-age=31536000, immutable' : 'private, max-age=86400';
 
     if (ifNoneMatch === etag) {
       reply.status(304).header('Cache-Control', cacheControl).header('ETag', etag).send();
@@ -447,7 +447,7 @@ export class BookController {
 
     const { mtimeMs } = await stat(thumbnailPath);
     const etag = `"${Math.floor(mtimeMs)}"`;
-    const cacheControl = query.t ? 'public, max-age=31536000, immutable' : 'private, max-age=86400';
+    const cacheControl = query.t ? 'private, max-age=31536000, immutable' : 'private, max-age=86400';
 
     if (ifNoneMatch === etag) {
       reply.status(304).header('Cache-Control', cacheControl).header('ETag', etag).send();

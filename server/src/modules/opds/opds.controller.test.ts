@@ -269,6 +269,7 @@ describe('OpdsController', () => {
     expect(reply.header).toHaveBeenCalledWith('Cross-Origin-Resource-Policy', 'cross-origin');
     expect(mockCreateReadStream).toHaveBeenCalledWith('/books/covers/42/ebook/cover_custom.png');
     expect(reply.header).toHaveBeenCalledWith('ETag', '"1234"');
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, no-cache');
     expect(reply.type).toHaveBeenCalledWith('image/png');
     expect(reply.send).toHaveBeenCalledWith(stream);
   });
@@ -310,6 +311,7 @@ describe('OpdsController', () => {
     expect(reply.header).toHaveBeenCalledWith('Cross-Origin-Resource-Policy', 'cross-origin');
     expect(reply.type).toHaveBeenCalledWith('image/jpeg');
     expect(reply.header).toHaveBeenCalledWith('ETag', '"2222"');
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'private, no-cache');
     expect(mockCreateReadStream).toHaveBeenCalledWith('/books/covers/12/ebook/thumbnail.jpg');
     expect(reply.send).toHaveBeenCalledWith(stream);
   });

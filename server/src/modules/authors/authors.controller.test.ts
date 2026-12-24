@@ -353,11 +353,11 @@ describe('AuthorsController', () => {
     await controller.getThumbnail(user, 2, thumbnailReply);
     await controller.getImage(user, 2, imageReply);
 
-    expect(thumbnailHeaders['Cache-Control']).toBe('no-cache');
+    expect(thumbnailHeaders['Cache-Control']).toBe('private, no-cache');
     expect(thumbnailHeaders['ETag']).toBe('"1234"');
     expect(thumbnailReply.type).toHaveBeenCalledWith('image/jpeg');
 
-    expect(imageHeaders['Cache-Control']).toBe('no-cache');
+    expect(imageHeaders['Cache-Control']).toBe('private, no-cache');
     expect(imageHeaders['ETag']).toBe('"1234"');
     expect(imageReply.type).toHaveBeenCalledWith('image/png');
     expect(createReadStream).toHaveBeenCalledWith('/tmp/author-2-image.png');

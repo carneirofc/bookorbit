@@ -185,7 +185,7 @@ export class UserController {
       return;
     }
 
-    reply.header('Cache-Control', 'no-cache');
+    reply.header('Cache-Control', 'private, no-cache');
     reply.header('ETag', etag);
     reply.type('image/jpeg');
     reply.send(createReadStream(avatarPath));
