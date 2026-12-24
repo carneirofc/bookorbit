@@ -29,6 +29,7 @@ import {
   shouldInjectEmptyJsonBody,
   shouldServeSpaFallback,
 } from './common/utils/bootstrap.utils';
+import { registerBrowserPolicyHeaders } from './common/utils/browser-policy.utils';
 import { applyStaticCacheHeaders } from './common/utils/static-cache.utils';
 import { demoCacheControl } from './common/utils/public-demo';
 
@@ -103,6 +104,7 @@ async function bootstrap() {
   const allowTurnstile = Boolean(auth.magicLinkTurnstileSiteKey);
   await app.register(fastifyHelmet as never, buildHelmetOptions({ allowCloudflareInsights, allowTurnstile }));
   registerConditionalHsts(standardFastify);
+  registerBrowserPolicyHeaders(standardFastify);
 
   await app.register(fastifyCompress as never, { encodings: ['gzip', 'br'] });
 

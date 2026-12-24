@@ -190,8 +190,8 @@ describe('buildCspDirectives', () => {
       const { connectSrc } = buildCspDirectives({ allowCloudflareInsights: false });
 
       expect(connectSrc).toContain("'self'");
-      expect(connectSrc).toContain('ws:');
-      expect(connectSrc).toContain('wss:');
+      expect(connectSrc).not.toContain('ws:');
+      expect(connectSrc).not.toContain('wss:');
       expect(connectSrc).toContain('https://cdn.jsdelivr.net');
     });
 

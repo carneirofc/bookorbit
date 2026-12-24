@@ -51,9 +51,8 @@ export function buildCspDirectives(options: CspOptions = {}) {
   const turnstile = options.allowTurnstile ? ['https://challenges.cloudflare.com'] : [];
   const scriptSrc = ["'self'", "'wasm-unsafe-eval'", ...(allowCloudflareInsights ? [CLOUDFLARE_INSIGHTS_SCRIPT_SRC] : []), ...turnstile];
   const connectSrc = [
+    // Covers the app's own ws:// and wss:// too. Naming the bare schemes would allow a socket to any host.
     "'self'",
-    'ws:',
-    'wss:',
     'https://cdn.jsdelivr.net',
     ...DICTIONARY_CONNECT_SRC,
     TRANSLATE_CONNECT_SRC,
@@ -69,6 +68,8 @@ export function buildCspDirectives(options: CspOptions = {}) {
     mediaSrc: ["'self'", 'data:', 'blob:'],
     fontSrc: ["'self'", 'data:', 'blob:', 'https://fonts.gstatic.com'],
     objectSrc: ["'none'"],
+    baseUri: ["'self'"],
+    formAction: ["'self'"],
     frameSrc: ["'self'", 'blob:', ...turnstile],
     frameAncestors: ["'self'"],
     workerSrc: ["'self'", 'blob:'],
