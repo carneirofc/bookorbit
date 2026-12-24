@@ -236,6 +236,7 @@ These are the variables you are most likely to need during development. See `ser
 | `DATABASE_URL`        | PostgreSQL connection string         | `postgres://bookorbit:bookorbit@localhost:5432/bookorbit` |
 | `PORT`                | Server listen port                   | `3000`                                                    |
 | `HOST`                | Server listen address (IPv4 or IPv6) | `0.0.0.0`                                                 |
+| `TRUST_PROXY`         | Proxies trusted for client addresses | `loopback,linklocal,uniquelocal`                          |
 | `NODE_ENV`            | Runtime mode                         | `development`                                             |
 | `JWT_SECRET`          | Signing key for auth tokens          | `change-me-in-production`                                 |
 | `APP_DATA_PATH`       | Storage for covers, avatars, cache   | `../local/data`                                           |
@@ -248,6 +249,8 @@ These are the variables you are most likely to need during development. See `ser
 For a native server accessible only on this machine, set `HOST=127.0.0.1` in `server/.env`. `HOST` accepts an IPv4 or IPv6 address without a port or brackets, such as `::1` for IPv6 loopback. An unset or blank value keeps the existing `0.0.0.0` default. `PORT` continues to select the listen port.
 
 With Docker bridge networking, keep `HOST` unset and set `APP_PORT=127.0.0.1:3000` in the deployment `.env` to publish only on host loopback. `HOST` controls the container's listener, while `APP_PORT` controls host port publishing. Binding to loopback inside the container prevents normal port forwarding and access from other containers. A reverse proxy in another container can instead use the shared Docker network with the app's published port removed. With host networking, `HOST` controls the host's listener directly.
+
+`TRUST_PROXY` lists the reverse proxies whose `X-Forwarded-For` header the server believes. It takes a comma-separated list of IP addresses, CIDR ranges and the names in the default, or `true` / `false`; numeric hop counts are rejected at startup. The default covers a proxy on the same host or a Docker network. Avoid `true`, which lets any client choose its own address. The proxy must also pass on the real client address. Otherwise all visitors share the proxy's address, the sign-in limits count them together, and one person's failed attempts can lock out others.
 
 ---
 

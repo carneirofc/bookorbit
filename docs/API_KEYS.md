@@ -64,7 +64,7 @@ Sign-in, registration, and the other public routes do not need a credential, and
 ## Limits
 
 - A person can have at most **25** active keys. Creating another answers `409` with `API_KEY_LIMIT_REACHED`.
-- An address that presents more than 30 unknown or invalid keys within a minute gets `429` for the rest of that minute.
+- An address that presents more than 30 unknown or invalid keys within a minute gets `429` for the rest of that minute. An IPv6 `/64` network counts as one address.
 - The last-used time and address are recorded at most once a minute per key.
 - Revoked and expired keys stay visible for 90 days, then they are removed.
 - A bulk action started with a key, such as a metadata refresh for many books, keeps running after the request ends, counts toward the owner's 10 unfinished bulk actions, and stops once the key is revoked or expires; a running action checks its key again at least every 30 seconds. See [Jobs](JOBS.md#bulk-actions).
