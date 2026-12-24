@@ -28,6 +28,7 @@ import { DeliverySelectionService } from './delivery-selection.service';
 import { DeliveryArtifactService } from './delivery-artifact.service';
 import { AudiolessEpubService } from './audioless-epub.service';
 import { BookReadService } from './book-read.service';
+import { BookListingRegistry } from './book-listing.registry';
 import { BookQueryBuilder } from './book-query-builder.service';
 import { BookSortBuilder } from './book-sort-builder.service';
 import { BookController } from './book.controller';
@@ -91,6 +92,7 @@ import { ReadingProgressService } from './reading-progress.service';
     BookJobSubjects,
     BookJobSubjectsRepository,
     BookLinkMembersRepository,
+    BookListingRegistry,
     BookReadService,
     BookSortBuilder,
     BookQueryBuilder,
@@ -107,6 +109,15 @@ import { ReadingProgressService } from './reading-progress.service';
     DeliveryHashRegistrationService,
     ReadingProgressService,
   ],
-  exports: [BookService, BookJobSubjects, BookReadService, BookQueryBuilder, AudiolessEpubService, DeliveryArtifactService, DeliverySelectionService],
+  exports: [
+    BookService,
+    BookJobSubjects,
+    BookListingRegistry,
+    BookReadService,
+    BookQueryBuilder,
+    AudiolessEpubService,
+    DeliveryArtifactService,
+    DeliverySelectionService,
+  ],
 })
 export class BookModule {}
