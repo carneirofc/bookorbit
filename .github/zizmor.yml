@@ -1,0 +1,5 @@
+rules:
+  dangerous-triggers:
+    ignore:
+      # Runs only after CI succeeded for a push to main, and checks out that commit, never a pull request's.
+      - container-image.yml

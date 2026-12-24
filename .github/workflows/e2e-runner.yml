@@ -86,12 +86,11 @@ jobs:
         env:
           # Unset, the server falls back to /data, which the runner user cannot create.
           APP_DATA_PATH: ${{ runner.temp }}/bookorbit-data
+          SUITE_ID: ${{ inputs.suite-id }}
+          VITEST_ARGS: ${{ inputs.vitest-args }}
         run: |
-          if [ -n "${{ inputs.vitest-args }}" ]; then
-            pnpm run e2e:run -- ${{ inputs.suite-id }} ${{ inputs.vitest-args }}
-          else
-            pnpm run e2e:run -- ${{ inputs.suite-id }}
-          fi
+          read -ra vitest_args <<< "$VITEST_ARGS"
+          pnpm run e2e:run -- "$SUITE_ID" "${vitest_args[@]}"
 
       - name: Publish test report annotations
         if: always()
