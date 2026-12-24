@@ -3,6 +3,7 @@ import {
   OPDS_AUTH_MAX_IP_FAILURES,
   OPDS_AUTH_MAX_PAIR_FAILURES,
   OPDS_AUTH_MAX_TRACKED_KEYS,
+  OPDS_AUTH_REMEMBER_SUCCESS_MS,
   OpdsAuthFailureLimiter,
 } from '../opds-auth-failure-limiter';
 
@@ -36,15 +37,75 @@ describe('OpdsAuthFailureLimiter', () => {
 
   it('blocks an address that spreads guesses over many names, and a success does not reset it', () => {
     for (let i = 0; i < OPDS_AUTH_MAX_IP_FAILURES; i++) limiter.recordFailure('1.1.1.1', `user-${i}`);
-    limiter.clearSuccess('1.1.1.1', 'user-0');
+    limiter.recordSuccess('1.1.1.1', 'user-0');
     expect(limiter.blockedRetryAfterSeconds('1.1.1.1', 'someone-else')).not.toBeNull();
   });
 
   it('clears the pair on success', () => {
     fail(OPDS_AUTH_MAX_PAIR_FAILURES - 1);
-    limiter.clearSuccess('1.1.1.1', 'reader');
+    limiter.recordSuccess('1.1.1.1', 'reader');
     fail(1);
     expect(limiter.blockedRetryAfterSeconds('1.1.1.1', 'reader')).toBeNull();
+  });
+
+  describe('when every client shares the address of a proxy', () => {
+    function blockAddress() {
+      for (let i = 0; i < OPDS_AUTH_MAX_IP_FAILURES; i++) fail(1, '10.0.0.1', `guess-${i}`);
+    }
+
+    it('lets a name that signed in from there recently past the limit of the address', () => {
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      blockAddress();
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', ' READER ')).toBeNull();
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'stranger')).toBe(60);
+    });
+
+    it('still limits guesses at that name', () => {
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      blockAddress();
+      fail(OPDS_AUTH_MAX_PAIR_FAILURES, '10.0.0.1');
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'reader')).toBe(60);
+    });
+
+    it('does not let the requests of the real reader refill the guesses of an attacker', () => {
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      blockAddress();
+      let guesses = 0;
+      while (guesses < 100 && limiter.blockedRetryAfterSeconds('10.0.0.1', 'reader') === null) {
+        fail(1, '10.0.0.1');
+        guesses += 1;
+        limiter.recordSuccess('10.0.0.1', 'reader');
+      }
+      expect(guesses).toBe(OPDS_AUTH_MAX_PAIR_FAILURES);
+    });
+
+    it('counts guesses at that name against the address', () => {
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      for (let i = 0; i < OPDS_AUTH_MAX_IP_FAILURES; i++) fail(1, '10.0.0.1');
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'stranger')).toBe(60);
+    });
+
+    it('does not extend the exception to another address, or past its time', () => {
+      limiter.recordSuccess('10.0.0.2', 'reader');
+      blockAddress();
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'reader')).toBe(60);
+
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      vi.advanceTimersByTime(OPDS_AUTH_REMEMBER_SUCCESS_MS);
+      blockAddress();
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'reader')).toBe(60);
+    });
+
+    it('remembers a bounded number of names and forgets the one unused for longest', () => {
+      limiter.recordSuccess('10.0.0.1', 'idle');
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      for (let i = 0; i < OPDS_AUTH_MAX_TRACKED_KEYS - 2; i++) limiter.recordSuccess('10.0.0.1', `user-${i}`);
+      limiter.recordSuccess('10.0.0.1', 'reader');
+      limiter.recordSuccess('10.0.0.1', 'newcomer');
+      blockAddress();
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'idle')).toBe(60);
+      expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'reader')).toBeNull();
+    });
   });
 
   it('unblocks when the window ends', () => {

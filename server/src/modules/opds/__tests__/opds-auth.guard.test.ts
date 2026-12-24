@@ -2,7 +2,7 @@ import { ExecutionContext, ForbiddenException, UnauthorizedException } from '@ne
 import type { ConfigService } from '@nestjs/config';
 import { Permission } from '@bookorbit/types';
 
-import { OPDS_AUTH_MAX_PAIR_FAILURES, OpdsAuthFailureLimiter } from '../opds-auth-failure-limiter';
+import { OPDS_AUTH_MAX_IP_FAILURES, OPDS_AUTH_MAX_PAIR_FAILURES, OpdsAuthFailureLimiter } from '../opds-auth-failure-limiter';
 import { createCoverToken, OpdsAuthGuard } from '../opds-auth.guard';
 import type { OpdsRequestUser } from '../opds-auth.guard';
 import type { OpdsUserService } from '../opds-user.service';
@@ -192,6 +192,20 @@ describe('OpdsAuthGuard', () => {
     await expect(guard.canActivate(context)).rejects.toMatchObject({ status: 429 });
     expect(reply.header).toHaveBeenCalledWith('Retry-After', expect.stringMatching(/^\d+$/));
     expect(svc.validateCredentials).toHaveBeenCalledTimes(OPDS_AUTH_MAX_PAIR_FAILURES);
+  });
+
+  it('keeps serving a reader who signed in before others at the same address used up its limit', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    const signIn = (name: string, password = 'pass') => guard.canActivate(mockContext(basicHeader(name, password)).context);
+    await expect(signIn('reader')).resolves.toBe(true);
+
+    svc.validateCredentials.mockResolvedValue(null);
+    for (let i = 0; i < OPDS_AUTH_MAX_IP_FAILURES; i++) await expect(signIn(`guess-${i}`)).rejects.toThrow(UnauthorizedException);
+    await expect(signIn('stranger')).rejects.toMatchObject({ status: 429 });
+
+    svc.validateCredentials.mockResolvedValue({ opdsUser: OPDS_USER, parentUser: PARENT_USER });
+    await expect(signIn('reader')).resolves.toBe(true);
   });
 
   it('does not reveal a correct guess that raced past the limit in a parallel burst', async () => {

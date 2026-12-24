@@ -6,6 +6,7 @@ export const OPDS_AUTH_FAILURE_WINDOW_MS = 60_000;
 export const OPDS_AUTH_MAX_PAIR_FAILURES = 5;
 export const OPDS_AUTH_MAX_IP_FAILURES = 20;
 export const OPDS_AUTH_MAX_TRACKED_KEYS = 10_000;
+export const OPDS_AUTH_REMEMBER_SUCCESS_MS = 7 * 24 * 60 * 60_000;
 
 const MAX_KEY_PART_LENGTH = 128;
 
@@ -18,11 +19,15 @@ interface FailureWindow {
  * Counts failed OPDS sign-ins per `(clientIp, username)` pair and per client IP. Readers send Basic
  * credentials with every request, so `@nestjs/throttler`, which also counts successful requests,
  * would block ordinary catalog browsing.
+ *
+ * Behind a proxy that hides client addresses, everybody shares one per-IP count and one attacker
+ * could use it up for all. A pair that signed in recently is therefore held to its own limit only.
  */
 @Injectable()
 export class OpdsAuthFailureLimiter {
   private readonly pairWindows = new Map<string, FailureWindow>();
   private readonly ipWindows = new Map<string, FailureWindow>();
+  private readonly recentSuccesses = new Map<string, number>();
   private readonly lastTurns = new Map<string, Promise<unknown>>();
 
   /**
@@ -44,9 +49,10 @@ export class OpdsAuthFailureLimiter {
   blockedRetryAfterSeconds(address: string | null, username: string): number | null {
     const now = Date.now();
     const ip = clientAddressKey(address);
+    const pair = pairKey(ip, username);
     const retries = [
-      retryAfterSeconds(currentWindow(this.pairWindows, pairKey(ip, username), now), OPDS_AUTH_MAX_PAIR_FAILURES, now),
-      retryAfterSeconds(currentWindow(this.ipWindows, ip, now), OPDS_AUTH_MAX_IP_FAILURES, now),
+      retryAfterSeconds(currentWindow(this.pairWindows, pair, now), OPDS_AUTH_MAX_PAIR_FAILURES, now),
+      this.signedInRecently(pair, now) ? null : this.ipRetryAfterSeconds(ip, now),
     ].filter((retry) => retry !== null);
     return retries.length > 0 ? Math.max(...retries) : null;
   }
@@ -58,9 +64,28 @@ export class OpdsAuthFailureLimiter {
     increment(this.ipWindows, ip, now);
   }
 
-  /** Leaves the per-IP count alone, so one valid login cannot reset the cap on guessing other names. */
-  clearSuccess(address: string | null, username: string): void {
-    this.pairWindows.delete(pairKey(clientAddressKey(address), username));
+  /**
+   * Leaves the per-IP count alone, so one valid login cannot reset the cap on guessing other names.
+   * Once that cap is reached the pair count is all that limits guesses at a remembered name, so the
+   * reader's own requests must not reset it either.
+   */
+  recordSuccess(address: string | null, username: string): void {
+    const now = Date.now();
+    const ip = clientAddressKey(address);
+    const pair = pairKey(ip, username);
+    if (this.ipRetryAfterSeconds(ip, now) === null) this.pairWindows.delete(pair);
+    this.recentSuccesses.delete(pair);
+    makeRoom(this.recentSuccesses);
+    this.recentSuccesses.set(pair, now);
+  }
+
+  private ipRetryAfterSeconds(ip: string, now: number): number | null {
+    return retryAfterSeconds(currentWindow(this.ipWindows, ip, now), OPDS_AUTH_MAX_IP_FAILURES, now);
+  }
+
+  private signedInRecently(pair: string, now: number): boolean {
+    const at = this.recentSuccesses.get(pair);
+    return at !== undefined && now - at < OPDS_AUTH_REMEMBER_SUCCESS_MS;
   }
 }
 
@@ -82,12 +107,15 @@ function increment(windows: Map<string, FailureWindow>, key: string, now: number
     existing.failures += 1;
     return;
   }
-  // Insertion order matches ascending startedAt, so the head is always expired or the oldest.
-  if (windows.size >= OPDS_AUTH_MAX_TRACKED_KEYS) {
-    const oldest = windows.keys().next().value;
-    if (oldest !== undefined) windows.delete(oldest);
-  }
+  makeRoom(windows);
   windows.set(key, { startedAt: now, failures: 1 });
+}
+
+/** Entries are inserted in order of time, so the first one is always expired or the oldest. */
+function makeRoom(entries: Map<string, unknown>): void {
+  if (entries.size < OPDS_AUTH_MAX_TRACKED_KEYS) return;
+  const oldest = entries.keys().next().value;
+  if (oldest !== undefined) entries.delete(oldest);
 }
 
 function retryAfterSeconds(window: FailureWindow | null, limit: number, now: number): number | null {

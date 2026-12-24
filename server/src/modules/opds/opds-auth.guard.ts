@@ -127,7 +127,7 @@ export class OpdsAuthGuard implements CanActivate {
     const result = await this.failureLimiter.inTurn(clientIp, async () => {
       this.assertNotBlocked(clientIp, username, reply);
       const valid = await this.opdsUserService.validateCredentials(username, password);
-      if (valid) this.failureLimiter.clearSuccess(clientIp, username);
+      if (valid) this.failureLimiter.recordSuccess(clientIp, username);
       else this.failureLimiter.recordFailure(clientIp, username);
       return valid;
     });
