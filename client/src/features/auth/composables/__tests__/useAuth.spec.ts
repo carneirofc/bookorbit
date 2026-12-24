@@ -264,6 +264,16 @@ describe('useAuth', () => {
     expect(routerPushMock).toHaveBeenLastCalledWith(target)
   })
 
+  it('drops covers an earlier version left in the service worker caches when the app starts without a session', async () => {
+    const remove = vi.fn<(name: string) => Promise<boolean>>().mockResolvedValue(true)
+    vi.stubGlobal('caches', { delete: remove })
+    refreshAccessTokenMock.mockRejectedValue(new Error('refresh failed'))
+    const { useAuth } = await import('../useAuth')
+    await expect(useAuth().init()).resolves.toBe('anonymous')
+    expect(remove).toHaveBeenCalledWith('book-covers')
+    expect(remove).toHaveBeenCalledWith('book-thumbnails')
+  })
+
   it('drops cached covers and OIDC claims on sign-out', async () => {
     const remove = vi.fn<(name: string) => Promise<boolean>>().mockResolvedValue(true)
     vi.stubGlobal('caches', { delete: remove })

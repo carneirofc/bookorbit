@@ -231,7 +231,7 @@ describe('BookController', () => {
     expect(bookService.updatePersonalNote).toHaveBeenCalledWith(7, { note: 'private note' }, user);
   });
 
-  it('returns 304 when cover etag matches (unversioned → 24h private cache)', async () => {
+  it('returns 304 when cover etag matches (unversioned)', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getCoverPath.mockResolvedValue('/tmp/cover.jpg');
@@ -240,7 +240,7 @@ describe('BookController', () => {
     await controller.getCover(7, makeUser(), reply, undefined, '"1234"');
 
     expect(reply.status).toHaveBeenCalledWith(304);
-    expect(headers['Cache-Control']).toBe('private, max-age=86400');
+    expect(headers['Cache-Control']).toBe('private, no-cache');
     expect(headers['ETag']).toBe('"1234"');
     expect(reply.send).toHaveBeenCalled();
     expect(mockCreateReadStream).not.toHaveBeenCalled();
@@ -257,7 +257,7 @@ describe('BookController', () => {
     expect(bookService.getCoverPath).toHaveBeenCalledWith(7, expect.anything(), { medium: undefined, strict: undefined, size: 'display' });
   });
 
-  it('returns 304 with immutable cache when cover etag matches and ?t= present', async () => {
+  it('returns 304 and still asks for a check on every use when cover etag matches and ?t= present', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getCoverPath.mockResolvedValue('/tmp/cover.jpg');
@@ -266,10 +266,10 @@ describe('BookController', () => {
     await controller.getCover(7, makeUser(), reply, { t: '1234567890' }, '"1234"');
 
     expect(reply.status).toHaveBeenCalledWith(304);
-    expect(headers['Cache-Control']).toBe('private, max-age=31536000, immutable');
+    expect(headers['Cache-Control']).toBe('private, no-cache');
   });
 
-  it('streams cover with 24h private cache when no ?t= param', async () => {
+  it('streams cover that is checked on every use when no ?t= param', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getCoverPath.mockResolvedValue('/tmp/cover.png');
@@ -277,14 +277,14 @@ describe('BookController', () => {
 
     await controller.getCover(7, makeUser(), reply, undefined, undefined);
 
-    expect(headers['Cache-Control']).toBe('private, max-age=86400');
+    expect(headers['Cache-Control']).toBe('private, no-cache');
     expect(headers['ETag']).toBe('"4321"');
     expect(reply.type).toHaveBeenCalledWith('image/png');
     expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/cover.png');
     expect(reply.send).toHaveBeenCalled();
   });
 
-  it('streams cover with immutable cache when ?t= param present', async () => {
+  it('streams cover that is checked on every use when ?t= param present', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getCoverPath.mockResolvedValue('/tmp/cover.jpg');
@@ -292,7 +292,7 @@ describe('BookController', () => {
 
     await controller.getCover(7, makeUser(), reply, { t: '1234567890' }, undefined);
 
-    expect(headers['Cache-Control']).toBe('private, max-age=31536000, immutable');
+    expect(headers['Cache-Control']).toBe('private, no-cache');
     expect(reply.type).toHaveBeenCalledWith('image/jpeg');
   });
 
@@ -960,15 +960,15 @@ describe('BookController', () => {
     await controller.getThumbnail(7, makeUser(), first.reply, undefined, '"1000"');
     expect(first.reply.status).toHaveBeenCalledWith(304);
     expect(first.headers['ETag']).toBe('"1000"');
-    expect(first.headers['Cache-Control']).toBe('private, max-age=86400');
+    expect(first.headers['Cache-Control']).toBe('private, no-cache');
 
     await controller.getThumbnail(7, makeUser(), second.reply, undefined, undefined);
     expect(second.reply.type).toHaveBeenCalledWith('image/jpeg');
-    expect(second.headers['Cache-Control']).toBe('private, max-age=86400');
+    expect(second.headers['Cache-Control']).toBe('private, no-cache');
     expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/thumb.jpg');
   });
 
-  it('uses immutable cache for thumbnail when ?t= param present', async () => {
+  it('checks a thumbnail on every use when ?t= param present', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getThumbnailPath.mockResolvedValue('/tmp/thumb.jpg');
@@ -976,7 +976,7 @@ describe('BookController', () => {
 
     await controller.getThumbnail(7, makeUser(), reply, { t: '1234567890', preferredMediaKind: 'audiobook' }, undefined);
     expect(bookService.getThumbnailPath).toHaveBeenCalledWith(7, expect.anything(), expect.objectContaining({ preferredMediaKind: 'audiobook' }));
-    expect(headers['Cache-Control']).toBe('private, max-age=31536000, immutable');
+    expect(headers['Cache-Control']).toBe('private, no-cache');
   });
 
   it('throws NotFoundException when thumbnail is missing', async () => {

@@ -918,7 +918,7 @@ describe('Book API contract (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () => {
       expect(cover.statusCode).toBe(200);
       expect(cover.headers['content-type']).toContain('image/png');
       expect(cover.headers.etag).toBeTruthy();
-      expect(cover.headers['cache-control']).toBe('private, max-age=86400');
+      expect(cover.headers['cache-control']).toBe('private, no-cache');
 
       const invalidMedium = await ctx.app.inject({
         method: 'GET',
@@ -946,6 +946,13 @@ describe('Book API contract (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () => {
       expect(cachedCover.statusCode).toBe(304);
       expect(cachedCover.headers.etag).toBe(cover.headers.etag);
 
+      const cachedCoverWithoutSession = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/v1/books/${visibleEpub.bookId}/cover`,
+        headers: { 'if-none-match': String(cover.headers.etag) },
+      });
+      expectError(cachedCoverWithoutSession, 401);
+
       const thumbnail = await ctx.app.inject({
         method: 'GET',
         url: `/api/v1/books/${visibleEpub.bookId}/thumbnail`,
@@ -955,7 +962,7 @@ describe('Book API contract (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, () => {
       expect(thumbnail.statusCode).toBe(200);
       expect(thumbnail.headers['content-type']).toContain('image/jpeg');
       expect(thumbnail.headers.etag).toBeTruthy();
-      expect(thumbnail.headers['cache-control']).toBe('private, max-age=86400');
+      expect(thumbnail.headers['cache-control']).toBe('private, no-cache');
 
       const cachedThumbnail = await ctx.app.inject({
         method: 'GET',

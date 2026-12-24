@@ -153,6 +153,7 @@ export class LoginError extends Error {
 export function useAuth() {
   async function init(): Promise<SessionOutcome> {
     isLoading.value = true
+    void clearPrivateCaches()
     let outcome: SessionOutcome = 'authenticated'
     try {
       await refreshAccessToken()

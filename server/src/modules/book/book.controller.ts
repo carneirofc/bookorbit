@@ -112,6 +112,12 @@ function resolveBookMimeType(format: string): string {
   return resolveAudioMimeType(format) ?? BOOK_MIME_TYPES[format.toLowerCase()] ?? 'application/octet-stream';
 }
 
+/**
+ * The browser keeps the image but asks before every use, versioned URL or not, so the session and the
+ * book access are checked each time. A copy it may use unasked outlives the session that loaded it.
+ */
+const COVER_CACHE_CONTROL = 'private, no-cache';
+
 @Controller('books')
 export class BookController {
   private readonly logger = new Logger(BookController.name);
@@ -414,15 +420,14 @@ export class BookController {
 
     const { mtimeMs } = await stat(coverPath);
     const etag = `"${Math.floor(mtimeMs)}"`;
-    const cacheControl = query.t ? 'private, max-age=31536000, immutable' : 'private, max-age=86400';
 
     if (ifNoneMatch === etag) {
-      reply.status(304).header('Cache-Control', cacheControl).header('ETag', etag).send();
+      reply.status(304).header('Cache-Control', COVER_CACHE_CONTROL).header('ETag', etag).send();
       return;
     }
 
     const contentType = imageContentTypeFromPath(coverPath);
-    reply.header('Cache-Control', cacheControl);
+    reply.header('Cache-Control', COVER_CACHE_CONTROL);
     reply.header('ETag', etag);
     reply.type(contentType);
     reply.send(createReadStream(coverPath));
@@ -447,14 +452,13 @@ export class BookController {
 
     const { mtimeMs } = await stat(thumbnailPath);
     const etag = `"${Math.floor(mtimeMs)}"`;
-    const cacheControl = query.t ? 'private, max-age=31536000, immutable' : 'private, max-age=86400';
 
     if (ifNoneMatch === etag) {
-      reply.status(304).header('Cache-Control', cacheControl).header('ETag', etag).send();
+      reply.status(304).header('Cache-Control', COVER_CACHE_CONTROL).header('ETag', etag).send();
       return;
     }
 
-    reply.header('Cache-Control', cacheControl);
+    reply.header('Cache-Control', COVER_CACHE_CONTROL);
     reply.header('ETag', etag);
     reply.type('image/jpeg');
     reply.send(createReadStream(thumbnailPath));

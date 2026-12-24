@@ -20,9 +20,11 @@ describe('clearPrivateCaches', () => {
     await expect(clearPrivateCaches()).resolves.toBeUndefined()
   })
 
-  it('covers every runtime cache the service worker fills from the API', () => {
+  it('has nothing new to delete, because the service worker answers no API request from a cache', () => {
     const config = readFileSync(resolve(process.cwd(), 'vite.config.ts'), 'utf8')
-    const apiCaches = [...config.matchAll(/urlPattern: \/[^\n]*api[^\n]*\n[\s\S]*?cacheName: '([^']+)'/g)].map((match) => match[1])
-    expect(new Set(apiCaches)).toEqual(new Set(PRIVATE_CACHE_NAMES))
+    const patterns = [...config.matchAll(/urlPattern: (\/.+\/),\n/g)].map((match) => match[1]!)
+    expect(patterns.length).toBeGreaterThan(0)
+    expect(patterns.filter((pattern) => pattern.includes('api'))).toEqual([])
+    for (const name of PRIVATE_CACHE_NAMES) expect(config).not.toContain(name)
   })
 })
