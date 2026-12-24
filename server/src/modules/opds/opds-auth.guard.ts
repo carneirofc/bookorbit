@@ -1,12 +1,23 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 
-import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { Permission } from '@bookorbit/types';
 import type { ContentFilterRules } from '@bookorbit/types';
 import { PermissionService } from '../../common/services/permission.service';
+import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { OpdsAuthFailureLimiter } from './opds-auth-failure-limiter';
 import { OpdsUserService } from './opds-user.service';
 import { AuthService } from '../auth/auth.service';
 
@@ -52,11 +63,14 @@ function parseCoverToken(token: string, secret: string): number | null {
 
 @Injectable()
 export class OpdsAuthGuard implements CanActivate {
+  private readonly logger = new Logger(OpdsAuthGuard.name);
+
   constructor(
     private readonly opdsUserService: OpdsUserService,
     private readonly authService: AuthService,
     private readonly permissionService: PermissionService,
     private readonly config: ConfigService,
+    private readonly failureLimiter: OpdsAuthFailureLimiter,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -109,11 +123,22 @@ export class OpdsAuthGuard implements CanActivate {
     const username = decoded.slice(0, colonIndex);
     const password = decoded.slice(colonIndex + 1);
 
+    const clientIp = request.ip ?? null;
+    this.assertNotBlocked(clientIp, username, reply);
+
     const result = await this.opdsUserService.validateCredentials(username, password);
+    // Checked again because guesses sent in parallel all pass the first check before any has failed.
+    this.assertNotBlocked(clientIp, username, reply);
     if (!result) {
+      this.failureLimiter.recordFailure(clientIp, username);
+      this.logger.warn(
+        `[opds.auth] [fail] username="${sanitizeLogValue(username)}" ip="${sanitizeLogValue(clientIp ?? 'unknown')}" reason=invalid_credentials - OPDS authentication failed`,
+      );
       reply.header('WWW-Authenticate', 'Basic realm="bookorbit OPDS"');
       throw new UnauthorizedException('Invalid credentials');
     }
+
+    this.failureLimiter.clearSuccess(clientIp, username);
 
     if (!result.parentUser.active) {
       throw new UnauthorizedException('Account is disabled');
@@ -142,5 +167,12 @@ export class OpdsAuthGuard implements CanActivate {
     } satisfies OpdsRequestUser;
 
     return true;
+  }
+
+  private assertNotBlocked(clientIp: string | null, username: string, reply: FastifyReply): void {
+    const retryAfterSeconds = this.failureLimiter.blockedRetryAfterSeconds(clientIp, username);
+    if (retryAfterSeconds === null) return;
+    reply.header('Retry-After', String(retryAfterSeconds));
+    throw new HttpException({ message: 'Too many failed OPDS authentication attempts', retryAfterSeconds }, HttpStatus.TOO_MANY_REQUESTS);
   }
 }

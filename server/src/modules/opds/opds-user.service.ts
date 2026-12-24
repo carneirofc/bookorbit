@@ -21,6 +21,9 @@ function isUniqueViolation(error: unknown): boolean {
   return causeCode === '23505';
 }
 
+/** Same cost as a stored hash, so response time does not tell which OPDS usernames exist. */
+const UNKNOWN_USER_HASH = '$2b$12$J./CU3qcmhMGcrDoYlnW9.qUzd7xTqumxERNXcsIceXtH/9zwy/Da';
+
 @Injectable()
 export class OpdsUserService {
   constructor(@Inject(DB) private readonly db: Db) {}
@@ -96,7 +99,10 @@ export class OpdsUserService {
     const opdsUser = await this.db.query.opdsUsers.findFirst({
       where: eq(schema.opdsUsers.username, username),
     });
-    if (!opdsUser) return null;
+    if (!opdsUser) {
+      await compare(password, UNKNOWN_USER_HASH);
+      return null;
+    }
 
     const valid = await compare(password, opdsUser.passwordHash);
     if (!valid) return null;
