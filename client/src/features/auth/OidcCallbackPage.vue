@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import type { OidcCallbackResponse } from '@bookorbit/types'
 import { OidcErrorCode } from '@bookorbit/types'
 import { setAccessToken } from '@/lib/api'
+import { internalPath } from '@/lib/internal-path'
 import { CircleAlert, LoaderCircle } from '@lucide/vue'
 import AuthAlert from './components/AuthAlert.vue'
 import AuthShell from './components/AuthShell.vue'
@@ -56,7 +57,7 @@ onMounted(async () => {
     if (data.mode === 'login') {
       setAccessToken(data.accessToken)
       user.value = data.user
-      const redirect = sessionStorage.getItem('oidc_redirect') ?? '/'
+      const redirect = internalPath(sessionStorage.getItem('oidc_redirect'))
       sessionStorage.removeItem('oidc_redirect')
       router.replace(redirect)
       return

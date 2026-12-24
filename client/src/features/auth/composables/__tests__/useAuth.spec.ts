@@ -251,4 +251,27 @@ describe('useAuth', () => {
     expect(setAccessTokenMock).toHaveBeenCalledWith(null)
     expect(routerPushMock).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['/book/12', '/book/12'],
+    ['//evil.example', '/'],
+  ])('after sign-in follows redirect=%s to %s', async (redirect, target) => {
+    vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({ accessToken: 't', user: { id: 1 } }) } as Response)
+    apiMock.mockResolvedValue({ ok: true, json: async () => ({ id: 1 }) } as Response)
+    currentRouteMock.value = { query: { redirect }, meta: {} }
+    const { useAuth } = await import('../useAuth')
+    await useAuth().login('reader', 'pass')
+    expect(routerPushMock).toHaveBeenLastCalledWith(target)
+  })
+
+  it('drops cached covers and OIDC claims on sign-out', async () => {
+    const remove = vi.fn<(name: string) => Promise<boolean>>().mockResolvedValue(true)
+    vi.stubGlobal('caches', { delete: remove })
+    sessionStorage.setItem('oidc_preview_claims', '{}')
+    const { useAuth } = await import('../useAuth')
+    await useAuth().logout()
+    expect(remove).toHaveBeenCalledWith('book-covers')
+    expect(remove).toHaveBeenCalledWith('book-thumbnails')
+    expect(sessionStorage.getItem('oidc_preview_claims')).toBeNull()
+  })
 })

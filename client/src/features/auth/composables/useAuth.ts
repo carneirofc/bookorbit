@@ -9,6 +9,8 @@ import {
   setAccessToken,
   setOnAuthFailure,
 } from '@/lib/api'
+import { internalPath } from '@/lib/internal-path'
+import { clearPrivateCaches } from '@/lib/private-caches'
 import router from '@/router'
 import { setClockFormat } from '@/i18n/clock-format'
 import { cancelPendingDisplaySettingsSync, initDisplaySettingsSync, loadDisplaySettingsFromServer } from '@/composables/useDisplaySettingsSync'
@@ -92,6 +94,8 @@ function clearAuth() {
   disconnectJobsSocket()
   disconnectScanSocket()
   resetWhatsNew()
+  sessionStorage.removeItem('oidc_preview_claims')
+  void clearPrivateCaches()
 }
 
 setOnAuthFailure(() => {
@@ -191,8 +195,7 @@ export function useAuth() {
     if (user.value?.isDefaultPassword) {
       router.push('/')
     } else {
-      const redirect = router.currentRoute.value.query.redirect as string | undefined
-      router.push(redirect ?? '/')
+      router.push(internalPath(router.currentRoute.value.query.redirect))
     }
   }
 
