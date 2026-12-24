@@ -1,6 +1,7 @@
 import { registerAs } from '@nestjs/config';
 import { join, resolve } from 'path';
 
+import { parseTrustProxy } from '../common/utils/bootstrap.utils';
 import { DEV_CLIENT_ORIGIN } from './dev-client-origin';
 export const appConfig = registerAs('app', () => ({
   nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -32,6 +33,8 @@ export const authConfig = registerAs('auth', () => ({
   refreshRotationGraceMs: parsePositiveInteger(process.env.AUTH_REFRESH_ROTATION_GRACE_MS, 30_000),
   passwordLoginEnabled: !parseBooleanFlag(process.env.DISABLE_LOCAL_AUTH, false),
   publicDemo: parseBooleanFlag(process.env.PUBLIC_DEMO, false),
+  /** Read again in main.ts for HTTP, before the config exists. */
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
   magicLinkTurnstileSiteKey: process.env.MAGIC_LINK_TURNSTILE_SITE_KEY?.trim() || undefined,
   magicLinkTurnstileSecretKey: process.env.MAGIC_LINK_TURNSTILE_SECRET_KEY?.trim() || undefined,
   magicLinkTurnstileHostname: process.env.MAGIC_LINK_TURNSTILE_HOSTNAME?.trim().toLowerCase() || undefined,

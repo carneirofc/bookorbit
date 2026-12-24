@@ -1,4 +1,7 @@
+import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { isIPv6 } from 'node:net';
+
+import proxyAddr from '@fastify/proxy-addr';
 
 const MAX_KEY_LENGTH = 128;
 
@@ -14,4 +17,14 @@ function ipv6Network(ip: string): string {
   const zeros = Array<string>(tail ? 8 - head.length - tail.length : 0).fill('0');
   const network = [...head, ...zeros, ...(tail ?? [])].slice(0, 4).map((group) => parseInt(group, 16));
   return network.some((group) => group !== 0) ? network.map((group) => group.toString(16)).join(':') : ip;
+}
+
+/**
+ * What `request.ip` is for an HTTP request, for connections Fastify does not see, such as sockets. Uses
+ * the library Fastify uses, so a forwarded address counts only when it comes from a trusted proxy.
+ */
+export function resolveClientAddress(peer: string, headers: IncomingHttpHeaders, trustProxy: string | boolean): string {
+  if (!trustProxy) return peer;
+  const isTrusted = trustProxy === true ? () => true : proxyAddr.compile(trustProxy.split(',').map((range) => range.trim()));
+  return proxyAddr({ headers, socket: { remoteAddress: peer } } as IncomingMessage, isTrusted);
 }

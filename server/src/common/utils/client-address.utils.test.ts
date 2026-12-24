@@ -1,4 +1,7 @@
-import { clientAddressKey } from './client-address.utils';
+import Fastify from 'fastify';
+
+import { parseTrustProxy } from './bootstrap.utils';
+import { clientAddressKey, resolveClientAddress } from './client-address.utils';
 
 describe('clientAddressKey', () => {
   it('counts an IPv6 /64 as one address, however it is written, since one client can use all of it', () => {
@@ -22,5 +25,24 @@ describe('clientAddressKey', () => {
 
   it('bounds the length of whatever a trusted proxy passes on', () => {
     expect(clientAddressKey('x'.repeat(5000))).toHaveLength(128);
+  });
+});
+
+describe('resolveClientAddress', () => {
+  const forwarded = [undefined, '203.0.113.7', '1.2.3.4, 203.0.113.7', '1.2.3.4, 10.0.0.5', '2001:db8::7', 'not-an-address', ' , '];
+  const peers = ['127.0.0.1', '::ffff:172.18.0.2', '198.51.100.9', '2001:db8::1'];
+
+  it.each([undefined, 'true', 'false', '198.51.100.0/24, loopback'])('answers what request.ip answers with TRUST_PROXY=%s', async (setting) => {
+    const trustProxy = parseTrustProxy(setting);
+    const app = Fastify({ trustProxy });
+    app.get('/', (request) => ({ ip: request.ip }));
+    for (const remoteAddress of peers) {
+      for (const header of forwarded) {
+        const headers = header === undefined ? {} : { 'x-forwarded-for': header };
+        const { ip } = (await app.inject({ url: '/', remoteAddress, headers })).json<{ ip: string }>();
+        expect(resolveClientAddress(remoteAddress, headers, trustProxy), `${remoteAddress} ${header}`).toBe(ip);
+      }
+    }
+    await app.close();
   });
 });

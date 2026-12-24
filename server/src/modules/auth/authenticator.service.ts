@@ -5,6 +5,7 @@ import type { AuthenticationMethod } from '@bookorbit/types';
 import type { Socket } from 'socket.io';
 
 import type { RequestUser } from '../../common/types/request-user';
+import { resolveClientAddress } from '../../common/utils/client-address.utils';
 import { isPublicDemoVisitor } from '../../common/utils/public-demo';
 import { authConfig } from '../../config/config';
 import { ApiKeyAuthenticator } from '../api-key/api-key.authenticator';
@@ -29,7 +30,7 @@ export class AuthenticatorService {
     private readonly jwtService: JwtService,
     private readonly authService: AuthService,
     private readonly apiKeys: ApiKeyAuthenticator,
-    @Inject(authConfig.KEY) private readonly auth: Pick<ConfigType<typeof authConfig>, 'publicDemo'>,
+    @Inject(authConfig.KEY) private readonly auth: Pick<ConfigType<typeof authConfig>, 'publicDemo' | 'trustProxy'>,
   ) {}
 
   authenticateApiKey(token: string, address: string | null): Promise<RequestUser> {
@@ -55,8 +56,9 @@ export class AuthenticatorService {
   async authenticateSocket(client: Socket): Promise<RequestUser> {
     const token: unknown = client.handshake.auth?.token;
     if (typeof token !== 'string' || token.length === 0) throw new UnauthorizedException('No token provided');
+    const { address, headers } = client.handshake;
     const user = isApiKeyShaped(token)
-      ? await this.authenticateApiKey(token, client.handshake.address || null)
+      ? await this.authenticateApiKey(token, resolveClientAddress(address, headers, this.auth.trustProxy) || null)
       : await this.authenticateAccessToken(token);
     // A public demo visitor works over HTTP alone. A refusal, not an auth failure, so the client does not retry.
     if (isPublicDemoVisitor(this.auth, user)) throw new ForbiddenException('Not available in the public demo');

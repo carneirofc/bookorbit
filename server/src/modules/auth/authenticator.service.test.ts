@@ -5,20 +5,20 @@ import { AuthenticatorService } from './authenticator.service';
 
 const SECRET = 'authenticator-test-secret';
 
-function makeAuthenticator(publicDemo = false) {
+function makeAuthenticator(publicDemo = false, trustProxy: string | boolean = 'loopback,linklocal,uniquelocal') {
   const jwtService = new JwtService({ secret: SECRET });
   const authService = { validateSessionUser: vi.fn() };
   const apiKeys = { authenticate: vi.fn() };
   return {
-    authenticator: new AuthenticatorService(jwtService, authService as never, apiKeys as never, { publicDemo }),
+    authenticator: new AuthenticatorService(jwtService, authService as never, apiKeys as never, { publicDemo, trustProxy }),
     jwtService,
     authService,
     apiKeys,
   };
 }
 
-function socketWith(auth: Record<string, unknown> | undefined) {
-  return { handshake: { auth, address: '10.1.1.1' } } as never;
+function socketWith(auth: Record<string, unknown> | undefined, address = '10.1.1.1', forwardedFor?: string) {
+  return { handshake: { auth, address, headers: forwardedFor ? { 'x-forwarded-for': forwardedFor } : {} } } as never;
 }
 
 describe('AuthenticatorService', () => {
@@ -104,5 +104,19 @@ describe('AuthenticatorService', () => {
     await expect(authenticator.authenticateSocket(socketWith({ token: key }))).resolves.toMatchObject({ id: 7 });
     expect(apiKeys.authenticate).toHaveBeenCalledWith(key, '10.1.1.1');
     expect(authService.validateSessionUser).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the client a trusted proxy names', '10.1.1.1', '203.0.113.7', undefined, '203.0.113.7'],
+    ['the hop nearest the proxy, not what the client claimed', '10.1.1.1', '1.2.3.4, 203.0.113.7', undefined, '203.0.113.7'],
+    ['the peer when it is not a trusted proxy', '198.51.100.9', '203.0.113.7', undefined, '198.51.100.9'],
+    ['the peer when no proxy is trusted', '10.1.1.1', '203.0.113.7', false, '10.1.1.1'],
+  ])('counts a refused socket API key against %s', async (_case, peer, forwardedFor, trustProxy, expected) => {
+    const { authenticator, apiKeys } = makeAuthenticator(false, trustProxy);
+    apiKeys.authenticate.mockRejectedValue(new UnauthorizedException());
+    const key = 'bok_' + 'a'.repeat(49);
+
+    await expect(authenticator.authenticateSocket(socketWith({ token: key }, peer, forwardedFor))).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(apiKeys.authenticate).toHaveBeenCalledWith(key, expected);
   });
 });
