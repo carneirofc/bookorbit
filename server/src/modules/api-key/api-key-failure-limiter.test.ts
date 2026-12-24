@@ -19,6 +19,14 @@ describe('ApiKeyFailureLimiter', () => {
     expect(() => limiter.assertNotBlocked('10.0.0.1')).not.toThrow();
   });
 
+  it('counts an IPv6 network as one address, since one client can use all of it', () => {
+    const limiter = new ApiKeyFailureLimiter();
+    for (let i = 1; i <= 30; i++) limiter.recordFailure(`2001:db8:1:2::${i.toString(16)}`);
+
+    expect(() => limiter.assertNotBlocked('2001:db8:1:2:aaaa:bbbb:cccc:dddd')).toThrow(HttpException);
+    expect(() => limiter.assertNotBlocked('2001:db8:1:3::1')).not.toThrow();
+  });
+
   it('does not block below the limit', () => {
     const limiter = new ApiKeyFailureLimiter();
     for (let i = 0; i < 29; i++) limiter.recordFailure(null);

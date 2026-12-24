@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 
+import { clientAddressKey } from '../../common/utils/client-address.utils';
+
 export const KOREADER_AUTH_FAILURE_WINDOW_MS = 60_000;
 export const KOREADER_AUTH_MAX_PAIR_FAILURES = 5;
 export const KOREADER_AUTH_MAX_IP_FAILURES = 20;
@@ -24,7 +26,7 @@ export class KoreaderAuthFailureLimiter {
 
   blockedRetryAfterSeconds(address: string | null, username: string): number | null {
     const now = Date.now();
-    const ipKey = this.normalizeIp(address);
+    const ipKey = clientAddressKey(address);
     const pairKey = this.buildPairKey(ipKey, username);
 
     const pairWindow = this.currentWindow(this.pairWindows, pairKey, now);
@@ -39,7 +41,7 @@ export class KoreaderAuthFailureLimiter {
 
   recordFailure(address: string | null, username: string): void {
     const now = Date.now();
-    const ipKey = this.normalizeIp(address);
+    const ipKey = clientAddressKey(address);
     const pairKey = this.buildPairKey(ipKey, username);
 
     this.incrementWindow(this.pairWindows, pairKey, now);
@@ -47,14 +49,9 @@ export class KoreaderAuthFailureLimiter {
   }
 
   clearSuccess(address: string | null, username: string): void {
-    const ipKey = this.normalizeIp(address);
+    const ipKey = clientAddressKey(address);
     // Clear only the pair bucket so one valid credential cannot reset the per-IP spray cap.
     this.pairWindows.delete(this.buildPairKey(ipKey, username));
-  }
-
-  private normalizeIp(address: string | null): string {
-    const trimmed = address?.trim();
-    return trimmed ? trimmed.slice(0, MAX_KEY_PART_LENGTH) : 'unknown';
   }
 
   private buildPairKey(ipKey: string, username: string): string {

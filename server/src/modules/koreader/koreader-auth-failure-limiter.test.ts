@@ -35,6 +35,15 @@ describe('KoreaderAuthFailureLimiter', () => {
     expect(limiter.blockedRetryAfterSeconds('10.0.0.1', 'alice')).toBeNull();
   });
 
+  it('counts an IPv6 network as one address, since one client can use all of it', () => {
+    const limiter = new KoreaderAuthFailureLimiter();
+
+    for (let i = 1; i <= KOREADER_AUTH_MAX_IP_FAILURES; i++) limiter.recordFailure(`2001:db8:1:2::${i.toString(16)}`, `user-${i}`);
+
+    expect(limiter.blockedRetryAfterSeconds('2001:db8:1:2:aaaa:bbbb:cccc:dddd', 'alice')).not.toBeNull();
+    expect(limiter.blockedRetryAfterSeconds('2001:db8:1:3::1', 'alice')).toBeNull();
+  });
+
   it('normalizes username case and surrounding whitespace for pair tracking', () => {
     const limiter = new KoreaderAuthFailureLimiter();
 

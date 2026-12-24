@@ -1,6 +1,6 @@
-import { isIPv6 } from 'node:net';
-
 import { Injectable } from '@nestjs/common';
+
+import { clientAddressKey } from '../../common/utils/client-address.utils';
 
 export const OPDS_AUTH_FAILURE_WINDOW_MS = 60_000;
 export const OPDS_AUTH_MAX_PAIR_FAILURES = 5;
@@ -31,7 +31,7 @@ export class OpdsAuthFailureLimiter {
    * waiting costs a real reader nothing.
    */
   async inTurn<T>(address: string | null, check: () => Promise<T>): Promise<T> {
-    const ip = ipKey(address);
+    const ip = clientAddressKey(address);
     const turn = (this.lastTurns.get(ip) ?? Promise.resolve()).then(check, check);
     this.lastTurns.set(ip, turn);
     try {
@@ -43,7 +43,7 @@ export class OpdsAuthFailureLimiter {
 
   blockedRetryAfterSeconds(address: string | null, username: string): number | null {
     const now = Date.now();
-    const ip = ipKey(address);
+    const ip = clientAddressKey(address);
     const retries = [
       retryAfterSeconds(currentWindow(this.pairWindows, pairKey(ip, username), now), OPDS_AUTH_MAX_PAIR_FAILURES, now),
       retryAfterSeconds(currentWindow(this.ipWindows, ip, now), OPDS_AUTH_MAX_IP_FAILURES, now),
@@ -53,28 +53,15 @@ export class OpdsAuthFailureLimiter {
 
   recordFailure(address: string | null, username: string): void {
     const now = Date.now();
-    const ip = ipKey(address);
+    const ip = clientAddressKey(address);
     increment(this.pairWindows, pairKey(ip, username), now);
     increment(this.ipWindows, ip, now);
   }
 
   /** Leaves the per-IP count alone, so one valid login cannot reset the cap on guessing other names. */
   clearSuccess(address: string | null, username: string): void {
-    this.pairWindows.delete(pairKey(ipKey(address), username));
+    this.pairWindows.delete(pairKey(clientAddressKey(address), username));
   }
-}
-
-function ipKey(address: string | null): string {
-  const ip = address?.trim().slice(0, MAX_KEY_PART_LENGTH) || 'unknown';
-  return isIPv6(ip) ? ipv6Network(ip) : ip;
-}
-
-/** The /64, because one IPv6 client usually holds all of it. IPv4 written as IPv6 has no network part and stays whole. */
-function ipv6Network(ip: string): string {
-  const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));
-  const zeros = Array<string>(tail ? 8 - head.length - tail.length : 0).fill('0');
-  const network = [...head, ...zeros, ...(tail ?? [])].slice(0, 4).map((group) => parseInt(group, 16));
-  return network.some((group) => group !== 0) ? network.map((group) => group.toString(16)).join(':') : ip;
 }
 
 function pairKey(ip: string, username: string): string {

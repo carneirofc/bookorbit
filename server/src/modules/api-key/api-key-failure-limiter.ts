@@ -1,5 +1,7 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 
+import { clientAddressKey } from '../../common/utils/client-address.utils';
+
 const WINDOW_MS = 60_000;
 const MAX_FAILURES_PER_WINDOW = 30;
 /** Bounds memory under a spray from many addresses: the oldest windows are dropped first. */
@@ -28,7 +30,7 @@ export class ApiKeyFailureLimiter {
   }
 
   recordFailure(address: string | null): void {
-    const key = address ?? 'unknown';
+    const key = clientAddressKey(address);
     const window = this.currentWindow(address);
     if (window) {
       window.failures += 1;
@@ -42,7 +44,7 @@ export class ApiKeyFailureLimiter {
   }
 
   private currentWindow(address: string | null): FailureWindow | null {
-    const key = address ?? 'unknown';
+    const key = clientAddressKey(address);
     const window = this.windows.get(key);
     if (!window) return null;
     if (Date.now() - window.startedAt >= WINDOW_MS) {
