@@ -53,6 +53,21 @@ describe('OpdsAuthFailureLimiter', () => {
     expect(limiter.blockedRetryAfterSeconds('1.1.1.1', 'reader')).toBeNull();
   });
 
+  it('counts an IPv6 network as one address, since one client can use all of it', () => {
+    for (let i = 1; i <= OPDS_AUTH_MAX_PAIR_FAILURES; i++) fail(1, `2001:db8:1:2::${i.toString(16)}`);
+    expect(limiter.blockedRetryAfterSeconds('2001:db8:1:2:aaaa:bbbb:cccc:dddd', 'reader')).not.toBeNull();
+    expect(limiter.blockedRetryAfterSeconds('2001:db8:1:3::1', 'reader')).toBeNull();
+  });
+
+  it.each([
+    ['::ffff:1.1.1.1', '::ffff:2.2.2.2'],
+    ['::ffff:101:101', '::ffff:202:202'],
+  ])('keeps IPv4 clients written as IPv6 apart: %s and %s', (blocked, other) => {
+    fail(OPDS_AUTH_MAX_PAIR_FAILURES, blocked);
+    expect(limiter.blockedRetryAfterSeconds(blocked, 'reader')).not.toBeNull();
+    expect(limiter.blockedRetryAfterSeconds(other, 'reader')).toBeNull();
+  });
+
   it('still counts requests without a known address', () => {
     fail(OPDS_AUTH_MAX_PAIR_FAILURES, null);
     expect(limiter.blockedRetryAfterSeconds(null, 'reader')).not.toBeNull();

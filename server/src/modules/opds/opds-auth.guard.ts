@@ -124,21 +124,20 @@ export class OpdsAuthGuard implements CanActivate {
     const password = decoded.slice(colonIndex + 1);
 
     const clientIp = request.ip ?? null;
-    this.assertNotBlocked(clientIp, username, reply);
-
-    const result = await this.opdsUserService.validateCredentials(username, password);
-    // Checked again because guesses sent in parallel all pass the first check before any has failed.
-    this.assertNotBlocked(clientIp, username, reply);
+    const result = await this.failureLimiter.inTurn(clientIp, async () => {
+      this.assertNotBlocked(clientIp, username, reply);
+      const valid = await this.opdsUserService.validateCredentials(username, password);
+      if (valid) this.failureLimiter.clearSuccess(clientIp, username);
+      else this.failureLimiter.recordFailure(clientIp, username);
+      return valid;
+    });
     if (!result) {
-      this.failureLimiter.recordFailure(clientIp, username);
       this.logger.warn(
         `[opds.auth] [fail] username="${sanitizeLogValue(username)}" ip="${sanitizeLogValue(clientIp ?? 'unknown')}" reason=invalid_credentials - OPDS authentication failed`,
       );
       reply.header('WWW-Authenticate', 'Basic realm="bookorbit OPDS"');
       throw new UnauthorizedException('Invalid credentials');
     }
-
-    this.failureLimiter.clearSuccess(clientIp, username);
 
     if (!result.parentUser.active) {
       throw new UnauthorizedException('Account is disabled');

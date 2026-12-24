@@ -207,6 +207,24 @@ describe('OpdsAuthGuard', () => {
     expect(results.at(-1)).toMatchObject({ status: 'rejected', reason: { status: 429 } });
   });
 
+  it('stops checking passwords once a parallel burst reaches the limit', async () => {
+    const guard = makeGuard({ validateResult: null });
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    const results = await Promise.allSettled(
+      Array.from({ length: 40 }, (_, i) => guard.canActivate(mockContext(basicHeader('reader', `guess-${i}`)).context)),
+    );
+    expect(results.every((result) => result.status === 'rejected')).toBe(true);
+    expect(svc.validateCredentials).toHaveBeenCalledTimes(OPDS_AUTH_MAX_PAIR_FAILURES);
+  });
+
+  it('serves a parallel burst of valid requests, also after a check that threw', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    svc.validateCredentials.mockRejectedValueOnce(new Error('database unavailable'));
+    const results = await Promise.allSettled(Array.from({ length: 30 }, () => guard.canActivate(mockContext(basicHeader('reader', 'pass')).context)));
+    expect(results.map((result) => result.status)).toEqual(['rejected', ...Array.from({ length: 29 }, () => 'fulfilled')]);
+  });
+
   it('never blocks a reader that keeps sending valid credentials', async () => {
     const guard = makeGuard();
     for (let i = 0; i < 50; i++) await expect(guard.canActivate(mockContext(basicHeader('reader', 'pass')).context)).resolves.toBe(true);

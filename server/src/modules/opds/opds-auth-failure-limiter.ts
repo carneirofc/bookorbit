@@ -1,3 +1,5 @@
+import { isIPv6 } from 'node:net';
+
 import { Injectable } from '@nestjs/common';
 
 export const OPDS_AUTH_FAILURE_WINDOW_MS = 60_000;
@@ -21,6 +23,23 @@ interface FailureWindow {
 export class OpdsAuthFailureLimiter {
   private readonly pairWindows = new Map<string, FailureWindow>();
   private readonly ipWindows = new Map<string, FailureWindow>();
+  private readonly lastTurns = new Map<string, Promise<unknown>>();
+
+  /**
+   * Runs one password check per client IP at a time. Guesses sent in parallel would otherwise all
+   * start their hash before the first failure is counted. Hashing blocks the event loop anyway, so
+   * waiting costs a real reader nothing.
+   */
+  async inTurn<T>(address: string | null, check: () => Promise<T>): Promise<T> {
+    const ip = ipKey(address);
+    const turn = (this.lastTurns.get(ip) ?? Promise.resolve()).then(check, check);
+    this.lastTurns.set(ip, turn);
+    try {
+      return await turn;
+    } finally {
+      if (this.lastTurns.get(ip) === turn) this.lastTurns.delete(ip);
+    }
+  }
 
   blockedRetryAfterSeconds(address: string | null, username: string): number | null {
     const now = Date.now();
@@ -46,7 +65,16 @@ export class OpdsAuthFailureLimiter {
 }
 
 function ipKey(address: string | null): string {
-  return address?.trim().slice(0, MAX_KEY_PART_LENGTH) || 'unknown';
+  const ip = address?.trim().slice(0, MAX_KEY_PART_LENGTH) || 'unknown';
+  return isIPv6(ip) ? ipv6Network(ip) : ip;
+}
+
+/** The /64, because one IPv6 client usually holds all of it. IPv4 written as IPv6 has no network part and stays whole. */
+function ipv6Network(ip: string): string {
+  const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));
+  const zeros = Array<string>(tail ? 8 - head.length - tail.length : 0).fill('0');
+  const network = [...head, ...zeros, ...(tail ?? [])].slice(0, 4).map((group) => parseInt(group, 16));
+  return network.some((group) => group !== 0) ? network.map((group) => group.toString(16)).join(':') : ip;
 }
 
 function pairKey(ip: string, username: string): string {
