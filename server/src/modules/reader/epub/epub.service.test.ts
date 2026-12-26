@@ -1,6 +1,10 @@
 vi.mock('fs/promises', () => ({ stat: vi.fn() }));
 vi.mock('unzipper', () => ({ Open: { file: vi.fn() } }));
 vi.mock('./epub-zip-entry-stream', () => ({ openEpubZipEntryRange: vi.fn() }));
+vi.mock('./epub-package', async (importActual) => {
+  const actual = await importActual<typeof import('./epub-package')>();
+  return { ...actual, parseEpubPackage: vi.fn(actual.parseEpubPackage) };
+});
 vi.mock('./epub-media-overlay', async (importActual) => {
   const actual = await importActual<typeof import('./epub-media-overlay')>();
   return { ...actual, buildEpubMediaOverlayPlaylist: vi.fn(actual.buildEpubMediaOverlayPlaylist) };
@@ -15,6 +19,7 @@ import * as unzipper from 'unzipper';
 import { MARKUP_MAX_TAGS, PACKAGE_DOCUMENT_MAX_BYTES, ZipEntryLimitError } from '../../../common/zip-entry-buffer';
 import { EpubService, chapterTitleForHref } from './epub.service';
 import { buildEpubMediaOverlayPlaylist } from './epub-media-overlay';
+import { parseEpubPackage } from './epub-package';
 import { openEpubZipEntryRange } from './epub-zip-entry-stream';
 import { BookReadService } from '../../book/book-read.service';
 import { LibraryService } from '../../library/library.service';
@@ -752,6 +757,32 @@ describe('EpubService', () => {
 
       expect(bookReadService.checkBookPassesContentFilters).not.toHaveBeenCalled();
     });
+  });
+
+  it('lets go of the books used longest ago once their packages list too much together', async () => {
+    const { parseEpubPackage: parse } = await vi.importActual<typeof import('./epub-package')>('./epub-package');
+    const listing = { itemref: Array.from({ length: 280_000 }, () => ({ '@_idref': 'chap1' })) };
+    vi.mocked(parseEpubPackage).mockReturnValue({ ...parse(OPF_XML), spine: listing });
+    const opened: string[] = [];
+    mockOpenFile.mockImplementation((path: string) => {
+      opened.push(path);
+      return Promise.resolve(makeEpubArchive() as any);
+    });
+    bookReadService.findPrimaryFilesByBookIds.mockImplementation(([bookId]: number[]) =>
+      Promise.resolve([{ id: bookId, format: 'epub', absolutePath: `${bookId}`, sizeBytes: null }]),
+    );
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const bookId of [1, 2, 3, 4, 4, 1]) {
+        vi.setSystemTime(Date.now() + 1_000);
+        await service.getBookInfo(bookId, undefined, user);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(opened).toEqual(['1', '2', '3', '4', '1']);
   });
 
   it('evicts oldest cache entry when capacity is reached', () => {

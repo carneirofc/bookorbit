@@ -18,7 +18,7 @@ import {
   type AudioTimeline,
   type MappedAudioTimeline,
 } from '../reader/epub/epub-media-overlay-timeline';
-import { playlistsPastBudget } from '../reader/epub/epub-playlist-budget';
+import { entriesPastBudget, MAX_CACHED_CLIPS } from '../reader/epub/epub-cache-budget';
 import { BookRepository } from './book.repository';
 import { type AudioSyncFile, type ReadAloudSyncFile, resolveReadAloudSourceTimeline } from './read-aloud-source-timeline';
 
@@ -754,7 +754,7 @@ export class AudiobookEbookProgressSyncService {
   }
 
   private evictPlaylistCache(): void {
-    for (const { fileId } of playlistsPastBudget(this.playlistCache.values(), ({ playlist }) => playlist.items.length))
+    for (const { fileId } of entriesPastBudget(this.playlistCache.values(), ({ playlist }) => playlist.items.length, MAX_CACHED_CLIPS))
       this.playlistCache.delete(fileId);
     if (this.playlistCache.size <= PLAYLIST_CACHE_MAX) return;
     const oldest = [...this.playlistCache.entries()].sort((a, b) => a[1].lastAccessed - b[1].lastAccessed)[0];

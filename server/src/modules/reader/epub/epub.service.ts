@@ -10,9 +10,9 @@ import { LibraryService } from '../../library/library.service';
 import type { RequestUser } from '../../../common/types/request-user';
 import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../common/zip-entry-buffer';
 import { parseEpubNavigation } from '../../../common/utils/epub-xhtml.utils';
+import { entriesPastBudget, MAX_CACHED_CLIPS } from './epub-cache-budget';
 import { buildEpubMediaOverlayPlaylist, cleanEpubZipPath, findEpubZipEntry } from './epub-media-overlay';
 import { parseEpubPackage } from './epub-package';
-import { playlistsPastBudget } from './epub-playlist-budget';
 import { openEpubZipEntryRange } from './epub-zip-entry-stream';
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -46,6 +46,7 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 const MAX_CACHE = 50;
+const MAX_CACHED_LISTINGS = 1_000_000;
 const TRAILING_PATHS_COMPARED = 8;
 const OPTIONAL_META_INF_FILES = [
   'META-INF/encryption.xml',
@@ -55,6 +56,7 @@ const OPTIONAL_META_INF_FILES = [
 ] as const;
 
 interface CacheEntry {
+  path: string;
   info: EpubBookInfo;
   mtime: number;
   validPaths: Set<string>;
@@ -275,6 +277,11 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
   return { containerPath: opfPath, rootPath, spine, manifest, optionalFiles, toc, metadata, coverPath };
 }
 
+function listingsIn({ manifest, spine, toc }: EpubBookInfo): number {
+  const contentsEntries = (items: EpubTocItem[] = []): number => items.reduce((total, { children }) => total + 1 + contentsEntries(children), 0);
+  return manifest.length + spine.length + contentsEntries(toc?.children);
+}
+
 function trailingPaths(path: string): string[] {
   const trailing: string[] = [];
   for (let slash = path.lastIndexOf('/'); slash > 0 && trailing.length < TRAILING_PATHS_COMPARED; slash = path.lastIndexOf('/', slash - 1)) {
@@ -373,7 +380,7 @@ export class EpubService {
     built.then(
       ({ items }) => {
         entry.playlistClips = (entry.playlistClips ?? 0) + items.length;
-        for (const past of playlistsPastBudget(this.cache.values(), ({ playlistClips }) => playlistClips ?? 0)) {
+        for (const past of entriesPastBudget(this.cache.values(), ({ playlistClips }) => playlistClips ?? 0, MAX_CACHED_CLIPS)) {
           past.playlists = undefined;
           past.playlistClips = 0;
         }
@@ -537,9 +544,10 @@ export class EpubService {
     for (const item of info.manifest) validPaths.add(normalizeZipPath(item.href));
     for (const path of info.optionalFiles ?? []) validPaths.add(normalizeZipPath(path));
 
-    const entry: CacheEntry = { info, mtime: mtimeMs, validPaths, lastAccessed: Date.now() };
+    const entry: CacheEntry = { path: epubPath, info, mtime: mtimeMs, validPaths, lastAccessed: Date.now() };
     this.evict();
     this.cache.set(epubPath, entry);
+    for (const past of entriesPastBudget(this.cache.values(), ({ info }) => listingsIn(info), MAX_CACHED_LISTINGS)) this.cache.delete(past.path);
     return entry;
   }
 
