@@ -6,6 +6,7 @@ import { EmailProviderController } from '../../modules/email/email-provider.cont
 import { KoboUserController } from '../../modules/kobo/kobo-user.controller';
 import { KoreaderController } from '../../modules/koreader/koreader.controller';
 import { OpdsUserController } from '../../modules/opds/opds-user.controller';
+import { UserController } from '../../modules/user/user.controller';
 import type { ApiKeyCredential } from '../types/request-user';
 import { ApiKeyPolicyGuard } from './api-key-policy.guard';
 
@@ -57,6 +58,21 @@ const CLOSED: RouteTable = [
     ['createCredentials', 'updateCredentials', 'deleteCredentials', 'testConnection', 'downloadPluginPackage'],
   ],
   ['Kobo devices', KoboUserController, ['createDevice', 'renameDevice', 'revokeDevice']],
+  [
+    "other people's accounts",
+    UserController,
+    [
+      'createUser',
+      'createSharedUser',
+      'updateUser',
+      'setPermissions',
+      'setSuperuser',
+      'adminResetPassword',
+      'unlockUser',
+      'setLibraries',
+      'setContentFilters',
+    ],
+  ],
 ];
 
 const OPEN: RouteTable = [
@@ -65,6 +81,7 @@ const OPEN: RouteTable = [
   ['listing OPDS sign-ins', OpdsUserController, ['findAll']],
   ['KOReader sync data', KoreaderController, ['getCredentials', 'getSyncStatus', 'getDevices']],
   ['Kobo devices and settings', KoboUserController, ['listDevices', 'getSettings', 'updateSettings']],
+  ['listing people', UserController, ['findAll', 'findById', 'getLibraries']],
 ];
 
 const byRoute = (table: RouteTable) =>

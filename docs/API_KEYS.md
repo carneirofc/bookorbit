@@ -55,7 +55,7 @@ Some routes are for a person at the keyboard and refuse every key with `403` and
 
 - creating, listing, renaming, regenerating, and revoking API keys, including an administrator's view of someone else's keys;
 - changing a password, listing or ending sessions, and editing one's own profile;
-- creating a user, editing another person's account, changing their permissions or superuser status, or resetting their password;
+- creating a user, editing or unlocking another person's account, changing their permissions, superuser status, libraries, or content filters, or resetting their password;
 - adding, changing, sharing, testing, or removing a mail server, and choosing the one for system mail, because password reset links go through it. A key can still list the mail servers and send books;
 - reading or changing single sign-on providers and their group mappings;
 - reading the list of all server settings, changing one through it, and changing the API key settings, invitation lifetime, starting permissions, or default library access. File naming settings stay open;
