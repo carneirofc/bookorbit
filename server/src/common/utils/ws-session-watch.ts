@@ -30,11 +30,6 @@ function accessFingerprint({ isSuperuser, permissions, contentFilters }: Request
   );
 }
 
-/**
- * A handshake is checked once, so without this an open socket would outlive the session, permissions
- * and content filters it was opened with. Checks run per session rather than per socket: a tab holds
- * a socket in several namespaces, and all of them stand on the same answer.
- */
 export class SocketSessionWatch {
   private readonly logger = new Logger(SocketSessionWatch.name);
   private readonly sessions = new Map<string, WatchedSession>();

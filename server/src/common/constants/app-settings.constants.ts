@@ -44,7 +44,6 @@ export const APP_SETTING_KEYS = {
   API_KEYS_MAX_LIFETIME_DAYS: 'api_keys_max_lifetime_days',
 } as const;
 
-/** Hold provider keys and client secrets, so the general settings list never includes them. */
 export const CREDENTIAL_SETTING_KEYS: readonly string[] = [APP_SETTING_KEYS.OIDC_CONFIG, APP_SETTING_KEYS.METADATA_PROVIDER_CONFIG];
 
 /** Written only through the API key settings endpoint, which validates them together. */

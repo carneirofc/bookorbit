@@ -117,10 +117,6 @@ export function withRequiredPermissions(permissions: readonly Permission[]): Per
   return [...resolved];
 }
 
-/**
- * The permissions an account cannot hand on because it does not hold them itself. A restriction is
- * never one of them: giving somebody less is not handing out more.
- */
 export function permissionsBeyond(
   holder: { isSuperuser: boolean; permissions: readonly Permission[] },
   permissions: readonly Permission[],

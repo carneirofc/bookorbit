@@ -20,7 +20,6 @@ const props = defineProps<{
   granted: number
   /** Context a permission needs beyond its checkbox, such as where it actually takes effect. */
   notes?: Partial<Record<string, { text: string; warning: boolean }>>
-  /** Permissions the viewer may take away but not hand out. */
   locked?: ReadonlySet<string>
 }>()
 

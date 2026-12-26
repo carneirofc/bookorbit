@@ -3,7 +3,6 @@ import { permissionsBeyond, type Permission } from '@bookorbit/types'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { grantingPermissions } from '../lib/permission-presets'
 
-/** What the signed-in manager may hand out. The server holds everybody but an administrator to the same rule. */
 export function useGrantLimits() {
   const { isSuperuser, userPermissions } = usePermissions()
 

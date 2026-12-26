@@ -219,10 +219,6 @@ export class ScanGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     this.server?.to(`user:${payload.userId}`).emit('book:progress-changed', event);
   }
 
-  /**
-   * The cards name the books, and nothing here can tell which of them a content filter hides, so a
-   * filtered viewer hears only the `books:changed` that follows and reads again under its own access.
-   */
   emitBooksAdded(event: ScanBooksAddedEvent): void {
     this.server?.to(`library:${event.libraryId}`).except(CONTENT_FILTERED_ROOM).emit('scan:books:added', event);
   }

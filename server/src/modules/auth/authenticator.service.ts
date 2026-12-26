@@ -55,10 +55,6 @@ export class AuthenticatorService {
     return user;
   }
 
-  /**
-   * The socket is closed again, as if its handshake had been refused, once the session or key ends,
-   * the account's access changes, or `stillAllowed` says no.
-   */
   async authenticateSocket(client: Socket, stillAllowed?: SocketAccessCheck): Promise<RequestUser> {
     const token: unknown = client.handshake.auth?.token;
     if (typeof token !== 'string' || token.length === 0) throw new UnauthorizedException('No token provided');

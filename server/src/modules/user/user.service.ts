@@ -564,7 +564,6 @@ export class UserService {
     }
   }
 
-  /** New accounts may also be given what the administrator lets every new account start with. */
   private async assertCanCreateWith(requestingUser: RequestUser, permissionNames: Permission[]): Promise<void> {
     if (permissionsBeyond(requestingUser, permissionNames).length === 0) return;
     const starting = new Set(withRequiredPermissions(await this.appSettingsService.getStartingPermissions()));
@@ -579,7 +578,6 @@ export class UserService {
     if (beyond.length > 0) throw new ForbiddenException(`You can only grant permissions you hold yourself. Missing: ${beyond.join(', ')}`);
   }
 
-  /** Taking over an account hands its permissions to whoever did it, so it is held to the rule granting them is. */
   private assertNotMorePrivileged(requestingUser: RequestUser, target: Pick<RequestUser, 'permissions'>, refusal: string): void {
     if (permissionsBeyond(requestingUser, target.permissions).length > 0) throw new ForbiddenException(refusal);
   }

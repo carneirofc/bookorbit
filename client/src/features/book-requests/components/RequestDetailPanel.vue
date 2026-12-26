@@ -154,7 +154,6 @@ const transferActive = computed(() => {
 
 const isPending = computed(() => request.value?.status === 'pending')
 const canDecide = computed(() => canManage.value && isPending.value)
-/** Sending files towards a library takes editor access to it, as `assertCanFile` on the server asks. */
 const canFileThis = computed(
   () => canManage.value || (canFulfilThis.value && hasLibraryPermission(Permission.BookRequestSelfFulfill, request.value?.targetLibraryId, 'editor')),
 )

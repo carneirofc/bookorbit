@@ -111,11 +111,7 @@ export function useRequestForm({ mediaKind, pairMode }: { mediaKind: Ref<BookReq
 
   // Nobody approves these requests afterwards, so this is the only chance to say where the book goes.
   const autoApproves = computed(() => hasPermission(Permission.BookRequestAutoApprove))
-  /**
-   * May download it now rather than asking for it, and pick the release by hand on the next screen.
-   * Only towards a library this person can edit: the server refuses any other, so there the request
-   * is made the ordinary way.
-   */
+  /** May download it now rather than asking for it, and pick the release by hand on the next screen. */
   const selfFulfils = computed(() => formatKinds.value.every((kind) => maySelfFulfil(landingLibraryId(kind))))
 
   function maySelfFulfil(libraryId: number | null): boolean {

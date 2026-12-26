@@ -314,11 +314,6 @@ export class BookRequestService {
     throw new ForbiddenException('You cannot fulfil this book request');
   }
 
-  /**
-   * Who may send files towards the library a request lands in. A self-fulfiller chooses the bytes
-   * with nobody reviewing them, so it takes the access a direct upload to that library takes. A
-   * moderator files wherever the request was approved for.
-   */
   async assertCanFile(requestId: number, user: RequestUser): Promise<void> {
     const { request } = await this.assertCanFulfil(requestId, user);
     if (this.canManageAll(user)) return;

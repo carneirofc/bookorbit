@@ -127,7 +127,6 @@ export class LibraryService {
     return new Set(rows.map(({ id }) => id));
   }
 
-  /** Which of these users can add books to this library. */
   async findUserIdsWithEditorAccess(libraryId: number, userIds: number[]): Promise<Set<number>> {
     if (userIds.length === 0) return new Set();
     const rows = await this.libraryRepo.findUserIdsWithAccess(libraryId, userIds, EDITOR_LEVELS);
@@ -181,10 +180,6 @@ export class LibraryService {
     return this.regexMetadata.preview(dto.config, dto.relativePath);
   }
 
-  /**
-   * Nobody but an administrator may raise their own library access, so a manager who creates a
-   * library starts as its owner rather than unable to open it.
-   */
   async createFor(dto: CreateLibraryDto, creator: RequestUser) {
     const library = await this.create(dto);
     if (!creator.isSuperuser) await this.libraryRepo.grantAccess(library.id, creator.id, 'owner');

@@ -153,10 +153,6 @@ export class ApiKeyService {
     return target;
   }
 
-  /**
-   * A key acts as its owner, so issuing one is held to more than seeing or revoking it: a manager
-   * gets no key for an account that holds permissions they do not.
-   */
   async assertCanIssueKeyFor(actor: RequestUser, targetUserId: number): Promise<void> {
     const target = await this.assertCanManageKeysOf(actor, targetUserId);
     if (permissionsBeyond(actor, target.permissions).length > 0) {

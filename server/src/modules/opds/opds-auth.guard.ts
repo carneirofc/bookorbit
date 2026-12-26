@@ -38,7 +38,6 @@ type CoverTokenOwner = Pick<RequestUser, 'id' | 'tokenVersion'>;
 const COVER_TOKEN_PATTERN = /^(\d{1,10})\.[0-9a-f]{32}$/;
 const MAX_USER_ID = 2_147_483_647;
 
-/** Signs the token version as well, so signing out everywhere or a new password ends the cover links handed out before it. */
 export function createCoverToken({ id, tokenVersion }: CoverTokenOwner, secret: string): string {
   const sig = createHmac('sha256', secret).update(`${id}.${tokenVersion}`).digest('hex').slice(0, 32);
   return `${id}.${sig}`;
