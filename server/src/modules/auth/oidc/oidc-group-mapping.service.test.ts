@@ -147,4 +147,21 @@ describe('OidcGroupMappingService', () => {
 
     expect(db.tx.delete).not.toHaveBeenCalledWith(schema.userPermissions);
   });
+
+  it.each([
+    ['no mappings', []],
+    ['mappings of its own', [{ oidcGroupClaim: 'readers', permissionName: 'library_download', providerId: 1 }]],
+  ])(
+    'does not give back what an administrator took away when the provider signed in with has %s and another one granted it',
+    async (_kind, mappings) => {
+      db.tx.query.oidcGroupMappings.findMany.mockResolvedValue(mappings);
+      db.tx.query.oidcPermissionGrants.findMany
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([{ userId: 42, providerId: 2, permissionName: 'manage_users' }]);
+
+      await service.syncUserGroups(42, 1, []);
+
+      expect(db.tx.insert).not.toHaveBeenCalledWith(schema.userPermissions);
+    },
+  );
 });

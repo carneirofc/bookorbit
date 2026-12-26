@@ -18,8 +18,8 @@ export class OidcGroupMappingService {
    *
    * For the given provider, calculates which permissions the user should have
    * based on their group claims and the provider's group mappings. Updates
-   * `oidc_permission_grants` for provenance tracking, then materializes the
-   * effective union of all provider grants into `user_permissions`.
+   * `oidc_permission_grants` for provenance tracking, then adds what this
+   * provider grants to `user_permissions` and removes what none grants any more.
    */
   async syncUserGroups(userId: number, providerId: number, groups: string[]): Promise<void> {
     const start = Date.now();
@@ -80,8 +80,8 @@ export class OidcGroupMappingService {
       });
       const currentUserPermSet = new Set(currentUserPerms.map((p) => p.permissionName));
 
-      // Add OIDC-granted permissions not yet in user_permissions
-      const permsToAdd = [...effectiveOidcPerms].filter((p) => !currentUserPermSet.has(p));
+      // Add permissions granted by this provider that are not yet in user_permissions
+      const permsToAdd = [...desired].filter((p) => !currentUserPermSet.has(p));
       // Remove OIDC-managed permissions that are no longer granted by any provider
       const permsToRemove = currentUserPerms
         .filter((p) => allOidcPermissions.has(p.permissionName) && !effectiveOidcPerms.has(p.permissionName))
