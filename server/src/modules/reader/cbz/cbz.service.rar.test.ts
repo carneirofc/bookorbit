@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+import { ARCHIVE_BOUNDS } from '../../../common/archive/release-archive';
 import { MAX_CBZ_ENTRY_BYTES } from '../../../common/cbz-zip-reader';
 import { buildRarFixture, type RarFixtureEntry } from '../../../common/test-utils/rar-fixture';
 import { CbzService } from './cbz.service';
@@ -54,6 +55,12 @@ describe('CbzService CBR pages against the real unrar module', () => {
 
     await expect(readPage(0)).rejects.toThrow(UnprocessableEntityException);
     await expect(readPage(1)).rejects.toThrow(UnprocessableEntityException);
+  });
+
+  it('refuses an archive that holds more entries than a comic has', async () => {
+    await writeComic(Array.from({ length: ARCHIVE_BOUNDS.maxEntries + 1 }, (_, index) => ({ name: `${index}.jpg`, data: '' })));
+
+    await expect(service.getPageCount(1, user)).rejects.toThrow(UnprocessableEntityException);
   });
 
   it('refuses an archive that declares far more than its own size', async () => {

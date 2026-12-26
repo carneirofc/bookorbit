@@ -246,9 +246,8 @@ export class CbzService implements OnModuleDestroy {
       // Some RAR 1.5 archives throw ERAR_BAD_DATA at the end-of-archive
       // marker instead of returning ERAR_END_ARCHIVE. If we already have
       // pages, the archive is readable - accept the partial list.
-      if (!isUnrarError(err) || pages.length === 0) {
-        throw isUnrarError(err) ? unreadableCbrArchive(err) : err;
-      }
+      if (!isUnrarError(err)) rejectOutOfBounds(err);
+      if (pages.length === 0) throw unreadableCbrArchive(err);
     }
 
     withinArchiveBounds(() => assertRarExpansion(entries, stamp.size));

@@ -93,6 +93,6 @@ function parseSize(value: string): number {
   return /^\d+$/.test(value) ? Number(value) : Number.POSITIVE_INFINITY;
 }
 
-function tooManyEntries(): ReleaseArchiveError {
+export function tooManyEntries(): ReleaseArchiveError {
   return new ReleaseArchiveError(`The archive contains more than ${ARCHIVE_BOUNDS.maxEntries} files`);
 }

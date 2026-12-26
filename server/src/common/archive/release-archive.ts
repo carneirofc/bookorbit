@@ -214,7 +214,8 @@ async function extractRar(archivePath: string, targetDirectory: string, budget: 
   const headers = (() => {
     try {
       return [...list.fileHeaders].filter((header) => !header.flags.directory);
-    } catch {
+    } catch (error) {
+      if (error instanceof ReleaseArchiveError) throw error;
       throw new ReleaseArchiveError('That RAR file could not be read');
     }
   })();
