@@ -37,6 +37,8 @@ const DB_PROVIDER = {
   updatedAt: new Date(),
 };
 
+vi.mock('../../common/utils/safe-fetch', () => ({ safeFetch: (url: string, init: RequestInit) => fetch(url, init) }));
+
 describe('TtsAdminService', () => {
   let service: TtsAdminService;
   let repo: ReturnType<typeof makeRepo>;
@@ -259,11 +261,7 @@ describe('TtsAdminService', () => {
 
     it('should return voices and supported=true when provider exposes /audio/voices', async () => {
       repo.findProviderById.mockResolvedValue(DB_PROVIDER);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve([{ id: 'alloy', name: 'Alloy' }]),
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(Response.json([{ id: 'alloy', name: 'Alloy' }]));
 
       const result = await service.discoverProviderVoices(1);
       expect(result.supported).toBe(true);
@@ -273,10 +271,7 @@ describe('TtsAdminService', () => {
 
     it('should return empty voices and supported=false when provider returns 404', async () => {
       repo.findProviderById.mockResolvedValue(DB_PROVIDER);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 404,
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
 
       const result = await service.discoverProviderVoices(1);
       expect(result.supported).toBe(false);
@@ -293,11 +288,7 @@ describe('TtsAdminService', () => {
 
     it('should throw BadGatewayException on non-404 upstream error', async () => {
       repo.findProviderById.mockResolvedValue(DB_PROVIDER);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 503,
-        text: () => Promise.resolve('Service Unavailable'),
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(new Response('Service Unavailable', { status: 503 }));
 
       const { BadGatewayException } = await import('@nestjs/common');
       await expect(service.discoverProviderVoices(1)).rejects.toThrow(BadGatewayException);
@@ -309,10 +300,7 @@ describe('TtsAdminService', () => {
         staticVoices: [{ id: 'af_heart', name: 'Heart', shortName: 'af_heart', language: 'English', locale: 'en-US', gender: 'Female' }],
       };
       repo.findProviderById.mockResolvedValue(providerWithStatic);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 404,
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
 
       const result = await service.discoverProviderVoices(1);
       expect(result.supported).toBe(false);

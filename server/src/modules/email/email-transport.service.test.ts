@@ -36,6 +36,14 @@ describe('EmailTransportService', () => {
     );
   });
 
+  it('gives up on a mail server that stops answering', () => {
+    service.buildTransporter({ host: 'smtp.test.com', port: 587, auth: false, ssl: false, startTls: true, tlsRejectUnauthorized: true });
+
+    expect(nodemailer.createTransport).toHaveBeenCalledWith(
+      expect.objectContaining({ connectionTimeout: 30_000, greetingTimeout: 30_000, socketTimeout: 300_000 }),
+    );
+  });
+
   it('should build transporter with secure: true for Port 465', () => {
     (nodemailer.createTransport as vi.Mock).mockReturnValue({});
 
