@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 
 import { PrivateAddressException } from '../../common/utils/ssrf.utils';
-import { HttpProviderClient, HttpProviderError, sniffImageType, type HttpProviderTarget } from './http-provider.client';
+import { HttpProviderClient, HttpProviderError, type HttpProviderTarget } from './http-provider.client';
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
@@ -79,14 +79,6 @@ describe('HttpProviderClient', () => {
     await expect(client.getIcon(target(), `${baseUrl}icon.png`)).rejects.toThrow('not a PNG');
     handler = image(Buffer.concat([PNG, Buffer.alloc(300 * 1024)]), 'image/png');
     await expect(client.getIcon(target(), `${baseUrl}icon.png`)).rejects.toThrow('too large');
-  });
-
-  it('recognises the raster formats it accepts by their first bytes', () => {
-    expect(sniffImageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe('image/jpeg');
-    expect(sniffImageType(Buffer.from('GIF89a....'))).toBe('image/gif');
-    expect(sniffImageType(Buffer.from('RIFF\0\0\0\0WEBPVP8 '))).toBe('image/webp');
-    expect(sniffImageType(Buffer.from([0, 0, 1, 0, 1, 0]))).toBe('image/x-icon');
-    expect(sniffImageType(Buffer.from('<?xml version="1.0"?><svg/>'))).toBeNull();
   });
 
   it('passes search params through and encodes lookup ids', async () => {

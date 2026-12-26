@@ -17,7 +17,7 @@ import { sanitizeLogValue } from '../../../../common/utils/log-sanitize.utils';
 import { safeFetch } from '../../../../common/utils/safe-fetch';
 import { withDeadline } from '../../../../common/utils/with-deadline.utils';
 import { ensureSafeUrl, RemoteHostResolutionException } from '../../../../common/utils/ssrf.utils';
-import { sniffImageType } from '../../../metadata-http-provider/http-provider.client';
+import { sniffImageType } from '../../../../common/image-content-type';
 import { buildSearchText } from '../search-text';
 import { MAX_TORRENT_FILE_BYTES } from '../../fulfillment/torrent.utils';
 import type { IndexerCredentialStore } from '../indexer-credential-store';

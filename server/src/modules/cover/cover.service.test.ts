@@ -16,6 +16,9 @@ vi.mock('dns/promises', () => ({
 
 vi.mock('undici', async (importOriginal) => ({ ...(await importOriginal<typeof import('undici')>()), fetch: vi.fn() }));
 
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
 function makeResult(url: string, previewUrl: string): CoverSearchResult {
   return {
     url,
@@ -241,12 +244,12 @@ describe('CoverService', () => {
 
     it('returns image bytes and normalized content type', async () => {
       const service = createProxyService();
-      fetchMock.mockResolvedValueOnce(makeImageResponse(Buffer.from('bytes'), 'image/jpeg; charset=utf-8'));
+      fetchMock.mockResolvedValueOnce(makeImageResponse(JPEG, 'image/jpeg; charset=utf-8'));
 
       const result = await service.proxyImage('https://covers.example.com/cover.jpg');
 
       expect(result.contentType).toBe('image/jpeg');
-      expect(result.buffer).toEqual(Buffer.from('bytes'));
+      expect(result.buffer).toEqual(JPEG);
       expect(fetchMock).toHaveBeenCalledWith(
         'https://covers.example.com/cover.jpg',
         expect.objectContaining({
@@ -263,7 +266,7 @@ describe('CoverService', () => {
       const service = createProxyService();
       const globalFetch = vi.fn();
       vi.stubGlobal('fetch', globalFetch);
-      fetchMock.mockResolvedValueOnce(makeImageResponse(Buffer.from('bytes')));
+      fetchMock.mockResolvedValueOnce(makeImageResponse(JPEG));
 
       await service.proxyImage('https://covers.example.com/cover.jpg');
 
@@ -304,6 +307,15 @@ describe('CoverService', () => {
       await expect(service.proxyImage('https://covers.example.com/cover.jpg')).rejects.toThrow('URL does not point to an image');
     });
 
+    it('refuses markup the remote host calls an image, and names any other image by its bytes', async () => {
+      const service = createProxyService();
+      fetchMock.mockResolvedValueOnce(makeImageResponse(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'image/svg+xml'));
+      await expect(service.proxyImage('https://covers.example.com/cover.svg')).rejects.toThrow('URL does not point to a supported image');
+
+      fetchMock.mockResolvedValueOnce(makeImageResponse(JPEG, 'image/svg+xml'));
+      await expect(service.proxyImage('https://covers.example.com/cover.jpg')).resolves.toMatchObject({ contentType: 'image/jpeg' });
+    });
+
     it('rejects oversized responses', async () => {
       const service = createProxyService();
       fetchMock.mockResolvedValueOnce(makeStreamResponse([new Uint8Array(COVER_PROXY_MAX_IMAGE_BYTES), new Uint8Array([1])], 'image/png'));
@@ -314,14 +326,12 @@ describe('CoverService', () => {
     it('follows redirects to a safe image host', async () => {
       const service = createProxyService();
 
-      fetchMock
-        .mockResolvedValueOnce(makeRedirectResponse('/images/cover.jpg'))
-        .mockResolvedValueOnce(makeImageResponse(Buffer.from('png-bytes'), 'image/png'));
+      fetchMock.mockResolvedValueOnce(makeRedirectResponse('/images/cover.jpg')).mockResolvedValueOnce(makeImageResponse(PNG, 'image/png'));
 
       const result = await service.proxyImage('https://covers.example.com/start');
 
       expect(result.contentType).toBe('image/png');
-      expect(result.buffer).toEqual(Buffer.from('png-bytes'));
+      expect(result.buffer).toEqual(PNG);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(fetchMock).toHaveBeenNthCalledWith(2, 'https://covers.example.com/images/cover.jpg', expect.objectContaining({ redirect: 'manual' }));
     });

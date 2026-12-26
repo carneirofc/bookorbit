@@ -3,6 +3,7 @@ import { CoverSearchResult, type CoverMedium } from '@bookorbit/types';
 import type { BookCoverSource } from '../book-cover-store/book-cover-store.repository';
 
 import type { RequestUser } from '../../common/types/request-user';
+import { sniffImageType } from '../../common/image-content-type';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { safeFetchFollowingRedirects } from '../../common/utils/safe-fetch';
 import { BookReadService } from '../book/book-read.service';
@@ -78,11 +79,13 @@ export class CoverService {
     this.logger.debug(`[cover.proxy_image] [start] urlHost=${hostForLog(url)} - cover image proxy started`);
 
     try {
-      const image = await this.fetchRemoteImage(url);
+      const buffer = await this.fetchRemoteImage(url);
+      const contentType = sniffImageType(buffer);
+      if (!contentType) throw new BadRequestException('URL does not point to a supported image');
       this.logger.debug(
-        `[cover.proxy_image] [end] urlHost=${hostForLog(url)} durationMs=${Date.now() - startedAt} bytes=${image.buffer.length} contentType=${image.contentType} - cover image proxy completed`,
+        `[cover.proxy_image] [end] urlHost=${hostForLog(url)} durationMs=${Date.now() - startedAt} bytes=${buffer.length} contentType=${contentType} - cover image proxy completed`,
       );
-      return image;
+      return { buffer, contentType };
     } catch (error) {
       this.logger.warn(
         `[cover.proxy_image] [fail] urlHost=${hostForLog(url)} durationMs=${Date.now() - startedAt} errorClass=${errorClass(error)} error="${sanitizeErrorMessage(error)}" - cover image proxy failed`,
@@ -125,7 +128,7 @@ export class CoverService {
       await this.verifyAccess(bookId, user);
       const medium = requestedMedium ?? (await this.unspecifiedWriteMedium(bookId));
       await this.bookMetadataLockService.assertFieldsUnlocked(bookId, [this.lockField(medium)]);
-      const { buffer } = await this.fetchRemoteImage(url);
+      const buffer = await this.fetchRemoteImage(url);
       await this.coverStore.saveCustom(bookId, medium, buffer);
       await this.metadataScoreService.calculateAndSave(bookId);
       this.fileWriteService.scheduleWrite(bookId, 'auto', user.id);
@@ -230,7 +233,7 @@ export class CoverService {
     return medium === 'ebook' ? 'cover' : 'audioCover';
   }
 
-  private async fetchRemoteImage(rawUrl: string): Promise<{ buffer: Buffer; contentType: string }> {
+  private async fetchRemoteImage(rawUrl: string): Promise<Buffer> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), COVER_PROXY_TIMEOUT_MS);
 
@@ -252,9 +255,8 @@ export class CoverService {
         throw new BadRequestException(`Failed to fetch image: HTTP ${response.status}`);
       }
 
-      const contentType = this.extractImageContentType(response);
-      const buffer = await this.readImageBuffer(response);
-      return { buffer, contentType };
+      this.assertDeclaredImage(response);
+      return await this.readImageBuffer(response);
     } catch (error) {
       if (error instanceof BadRequestException) throw error;
       if (error instanceof Error && error.name === 'AbortError') {
@@ -266,14 +268,13 @@ export class CoverService {
     }
   }
 
-  private extractImageContentType(response: Response): string {
+  private assertDeclaredImage(response: Response): void {
     const headerValue = response.headers.get('content-type') ?? '';
     const contentType = headerValue.split(';')[0]?.trim().toLowerCase();
     if (!contentType?.startsWith('image/')) {
       void response.body?.cancel().catch(() => undefined);
       throw new BadRequestException('URL does not point to an image');
     }
-    return contentType;
   }
 
   private async readImageBuffer(response: Response): Promise<Buffer> {
