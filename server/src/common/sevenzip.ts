@@ -34,6 +34,58 @@ export interface SevenZipModule {
   callMain(args: string[]): void;
 }
 
+type SevenZipFactory = (options: {
+  print: (line: string) => void;
+  instantiateWasm: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void) => void;
+}) => Promise<SevenZipModule>;
+
+interface SevenZipStack {
+  emscripten_stack_get_current(): number;
+  _emscripten_stack_restore(pointer: number): void;
+}
+
+let compiledWasm: WebAssembly.Module | null = null;
+
+async function loadSevenZip(factory: SevenZipFactory): Promise<SevenZipModule> {
+  const wasm = (compiledWasm ??= await WebAssembly.compile(await loadArchiveWasm('7z-wasm/7zz.wasm')));
+  let stack: SevenZipStack | undefined;
+  const sevenZip = await factory({
+    print: forwardSevenZipOutput,
+    instantiateWasm: (imports, receive) => {
+      const instance = new WebAssembly.Instance(wasm, imports);
+      stack = instance.exports as unknown as SevenZipStack;
+      receive(instance, wasm);
+    },
+  });
+  const shared: SevenZipModule = {
+    FS: sevenZip.FS,
+    callMain: (args) => {
+      try {
+        runOnFreedStack(stack!, () => sevenZip.callMain(args));
+      } catch (error) {
+        retire(shared);
+        throw error;
+      }
+    },
+  };
+  return shared;
+}
+
+function retire(module: SevenZipModule): void {
+  if (_instance !== module) return;
+  _instance = null;
+  _instancePromise = null;
+}
+
+function runOnFreedStack(stack: SevenZipStack, run: () => void): void {
+  const pointer = stack.emscripten_stack_get_current();
+  try {
+    run();
+  } finally {
+    stack._emscripten_stack_restore(pointer);
+  }
+}
+
 let _instance: SevenZipModule | null = null;
 let _instancePromise: Promise<SevenZipModule> | null = null;
 
@@ -42,10 +94,7 @@ export async function getSevenZip(): Promise<SevenZipModule> {
 
   if (!_instancePromise) {
     _instancePromise = import('7z-wasm')
-      .then(async (mod) => {
-        const factory = (mod.default ?? mod) as unknown as (opts?: object) => Promise<SevenZipModule>;
-        return factory({ print: forwardSevenZipOutput, wasmBinary: await loadArchiveWasm('7z-wasm/7zz.wasm') });
-      })
+      .then((mod) => loadSevenZip((mod.default ?? mod) as unknown as SevenZipFactory))
       .then((module) => {
         _instance = module;
         return module;
