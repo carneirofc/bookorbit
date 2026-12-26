@@ -297,6 +297,7 @@ export class UserController {
   }
 
   @Put(':id/libraries')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
@@ -323,6 +324,7 @@ export class UserController {
   }
 
   @Post(':id/unlock')
+  @InteractiveOnly()
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
     action: AuditAction.UserUnlock,
@@ -346,6 +348,7 @@ export class UserController {
   }
 
   @Put(':id/content-filters')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermission(Permission.ManageUsers)
   @Auditable({

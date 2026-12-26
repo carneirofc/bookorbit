@@ -15,6 +15,7 @@ import {
   Query,
 } from '@nestjs/common';
 
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
@@ -44,6 +45,7 @@ export class KoboUserController {
   }
 
   @Post('devices')
+  @InteractiveOnly()
   @Auditable({
     action: AuditAction.KoboDeviceRegister,
     resource: AuditResource.KoboDevice,
@@ -55,6 +57,7 @@ export class KoboUserController {
   }
 
   @Patch('devices/:id')
+  @InteractiveOnly()
   @Auditable({
     action: AuditAction.KoboDeviceRename,
     resource: AuditResource.KoboDevice,
@@ -66,6 +69,7 @@ export class KoboUserController {
   }
 
   @Delete('devices/:id')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   @Auditable({
     action: AuditAction.KoboDeviceRemove,

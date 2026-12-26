@@ -23,7 +23,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts.controller.ts",
@@ -218,7 +218,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "read"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts-admin.controller.ts",
@@ -231,7 +231,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "read"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts.controller.ts",
@@ -673,7 +673,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts-admin.controller.ts",
@@ -686,7 +686,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts.controller.ts",
@@ -803,7 +803,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts-admin.controller.ts",
@@ -816,7 +816,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/tts/tts.controller.ts",
@@ -1388,7 +1388,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/metadata-http-provider/metadata-http-provider.controller.ts",

@@ -39,13 +39,15 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const errorMeta = errorCode ? scalarMeta(rawObject?.errorMeta) : undefined;
     const retryAfterSeconds = typeof rawObject?.retryAfterSeconds === 'number' ? rawObject.retryAfterSeconds : undefined;
 
-    if (status >= (HttpStatus.INTERNAL_SERVER_ERROR as number)) {
+    if (status >= (HttpStatus.INTERNAL_SERVER_ERROR as number) && retryAfterSeconds === undefined) {
       this.logger.error(exception);
     }
 
     if (reply.sent) {
       return;
     }
+
+    if (retryAfterSeconds !== undefined) reply.header('Retry-After', String(retryAfterSeconds));
 
     reply.status(status).send({
       statusCode: status,

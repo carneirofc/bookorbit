@@ -153,7 +153,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "read"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/metadata-preferences/provider-config.controller.ts",
@@ -166,7 +166,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/metadata-preferences/provider-link-settings.controller.ts",
@@ -257,7 +257,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/opds/opds-user.controller.ts",
@@ -270,7 +270,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/opds/opds-user.controller.ts",
@@ -283,7 +283,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/opds/opds.controller.ts",

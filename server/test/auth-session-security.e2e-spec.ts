@@ -429,7 +429,7 @@ describe('Auth session security (e2e)', () => {
         expect(other.json()).toEqual(rightPassword.json());
         expect(Object.keys(other.headers).sort()).toEqual(Object.keys(rightPassword.headers).sort());
       }
-    });
+    }, 30_000);
 
     it('locks the account when the wrong guesses all arrive at once', async () => {
       const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });

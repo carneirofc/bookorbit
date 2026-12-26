@@ -243,6 +243,11 @@ describe('KoreaderController', () => {
     expect(reply.send).toHaveBeenCalledWith(Buffer.from('fake-zip-content'));
   });
 
+  it('allows five connection tests a minute, since each one checks a password', () => {
+    expect(Reflect.getMetadata('THROTTLER:LIMITdefault', KoreaderController.prototype.testConnection)).toBe(5);
+    expect(Reflect.getMetadata('THROTTLER:TTLdefault', KoreaderController.prototype.testConnection)).toBe(60_000);
+  });
+
   it('forwards test-connection requests and reports the plugin server URL', async () => {
     const { controller, koreaderService } = makeController();
     const user = { id: 7 } as never;

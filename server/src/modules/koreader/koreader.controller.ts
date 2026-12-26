@@ -14,9 +14,11 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import type { FastifyReply } from 'fastify';
 
 import { Permission } from '@bookorbit/types';
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -83,6 +85,7 @@ export class KoreaderController {
 
   @RequirePermission(Permission.KoreaderSync)
   @Post('credentials')
+  @InteractiveOnly()
   async createCredentials(@CurrentUser() user: RequestUser, @Body() dto: CreateKoreaderUserDto) {
     await this.koreaderService.createCredentials(user.id, dto.username, dto.password, dto.readAloudDelivery);
     return { success: true };
@@ -90,6 +93,7 @@ export class KoreaderController {
 
   @RequirePermission(Permission.KoreaderSync)
   @Patch('credentials')
+  @InteractiveOnly()
   async updateCredentials(@CurrentUser() user: RequestUser, @Body() dto: UpdateKoreaderUserDto) {
     await this.koreaderService.updateCredentials(user.id, dto);
     return { success: true };
@@ -97,6 +101,7 @@ export class KoreaderController {
 
   @RequirePermission(Permission.KoreaderSync)
   @Delete('credentials')
+  @InteractiveOnly()
   async deleteCredentials(@CurrentUser() user: RequestUser) {
     await this.koreaderService.deleteCredentials(user.id);
     return { success: true };
@@ -246,6 +251,7 @@ export class KoreaderController {
 
   @RequirePermission(Permission.KoreaderSync)
   @Get('plugin-package')
+  @InteractiveOnly()
   async downloadPluginPackage(@CurrentUser() user: RequestUser, @Query() query: DownloadPluginPackageDto, @Res() reply: FastifyReply) {
     const zip = await this.packageService.buildPluginPackage(user.id, query.origin);
     reply
@@ -256,7 +262,9 @@ export class KoreaderController {
   }
 
   @RequirePermission(Permission.KoreaderSync)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('test-connection')
+  @InteractiveOnly()
   async testConnection(@CurrentUser() user: RequestUser, @Body() dto: TestConnectionDto) {
     const success = await this.koreaderService.testConnection(user.id, dto.username, dto.password);
     return { success, username: dto.username, serverUrl: '/api/v1/koreader' };

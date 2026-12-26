@@ -62,7 +62,7 @@ describe('KoreaderAuthFailureLimiter', () => {
     for (let i = 0; i < KOREADER_AUTH_MAX_PAIR_FAILURES - 1; i++) {
       limiter.recordFailure('10.0.0.1', 'alice');
     }
-    limiter.clearSuccess('10.0.0.1', 'alice');
+    limiter.recordSuccess('10.0.0.1', 'alice');
 
     // Pair failures restarted at zero after success.
     for (let i = 0; i < KOREADER_AUTH_MAX_PAIR_FAILURES - 1; i++) {

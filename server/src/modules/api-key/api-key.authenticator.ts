@@ -72,7 +72,11 @@ export class ApiKeyAuthenticator {
     private readonly limiter: ApiKeyFailureLimiter,
   ) {}
 
-  async authenticate(token: string, address: string | null): Promise<RequestUser> {
+  authenticate(token: string, address: string | null): Promise<RequestUser> {
+    return this.limiter.inTurn(address, () => this.check(token, address));
+  }
+
+  private async check(token: string, address: string | null): Promise<RequestUser> {
     this.limiter.assertNotBlocked(address);
     try {
       return await this.verify(token, address);

@@ -1,6 +1,7 @@
 import { Permission } from '@bookorbit/types';
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post } from '@nestjs/common';
 
+import { AllowApiKey, InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import type { RequestUser } from '../../common/types/request-user';
@@ -10,10 +11,12 @@ import { OpdsUserService } from './opds-user.service';
 
 @Controller('opds-users')
 @RequirePermission(Permission.OpdsAccess)
+@InteractiveOnly()
 export class OpdsUserController {
   constructor(private readonly opdsUserService: OpdsUserService) {}
 
   @Get()
+  @AllowApiKey()
   findAll(@CurrentUser() user: RequestUser) {
     return this.opdsUserService.findAllForUser(user.id);
   }

@@ -55,11 +55,13 @@ export class AppSettingsController {
   ) {}
 
   @Get()
+  @InteractiveOnly()
   listSettings() {
     return this.appSettingsService.listSettings();
   }
 
   @Patch(':key')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @Auditable({
     action: AuditAction.AppSettingsUpdate,
@@ -136,6 +138,7 @@ export class AppSettingsController {
   }
 
   @Put('api-keys')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @Auditable({ action: AuditAction.AppSettingsUpdate, resource: AuditResource.AppSettings, description: 'Updated API key settings' })
   updateApiKeySettings(@Body() dto: UpdateApiKeySettingsDto) {
@@ -182,6 +185,7 @@ export class AppSettingsController {
   }
 
   @Put('default-library-access')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
@@ -210,6 +214,7 @@ export class AppSettingsController {
   }
 
   @Get('oidc/providers')
+  @InteractiveOnly()
   async listOidcProviders(@CurrentUser() user: RequestUser) {
     assertSuperuser(user);
     const providers = await this.oidcProviderService.findAll();
@@ -217,6 +222,7 @@ export class AppSettingsController {
   }
 
   @Get('oidc/providers/:slug')
+  @InteractiveOnly()
   async getOidcProvider(@CurrentUser() user: RequestUser, @Param('slug') slug: string) {
     assertSuperuser(user);
     const provider = await this.oidcProviderService.findBySlugOrFail(slug);
@@ -224,6 +230,7 @@ export class AppSettingsController {
   }
 
   @Post('oidc/providers')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.CREATED)
   @Auditable({
     action: AuditAction.AppSettingsUpdate,
@@ -239,6 +246,7 @@ export class AppSettingsController {
   }
 
   @Put('oidc/providers/:slug')
+  @InteractiveOnly()
   @Auditable({
     action: AuditAction.AppSettingsUpdate,
     resource: AuditResource.AppSettings,
@@ -250,6 +258,7 @@ export class AppSettingsController {
   }
 
   @Delete('oidc/providers/:slug')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   @Auditable({
     action: AuditAction.AppSettingsUpdate,
@@ -262,6 +271,7 @@ export class AppSettingsController {
   }
 
   @Post('oidc/providers/:slug/test')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   async testOidcProviderConnection(@CurrentUser() user: RequestUser, @Param('slug') slug: string, @Query('issuerUri') issuerUri?: string) {
     assertSuperuser(user);
@@ -270,6 +280,7 @@ export class AppSettingsController {
   }
 
   @Put('oidc/providers/reorder')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @Auditable({ action: AuditAction.AppSettingsUpdate, resource: AuditResource.AppSettings, description: 'Reordered OIDC providers' })
   reorderOidcProviders(@CurrentUser() user: RequestUser, @Body() body: { slugs: string[] }) {
@@ -280,12 +291,14 @@ export class AppSettingsController {
   // --- Provider-scoped group mappings ---
 
   @Get('oidc/providers/:slug/group-mappings')
+  @InteractiveOnly()
   listProviderGroupMappings(@CurrentUser() user: RequestUser, @Param('slug') slug: string) {
     assertSuperuser(user);
     return this.oidcProviderService.listGroupMappings(slug);
   }
 
   @Post('oidc/providers/:slug/group-mappings')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.CREATED)
   createProviderGroupMapping(@CurrentUser() user: RequestUser, @Param('slug') slug: string, @Body() dto: CreateGroupMappingDto) {
     assertSuperuser(user);
@@ -293,6 +306,7 @@ export class AppSettingsController {
   }
 
   @Put('oidc/providers/:slug/group-mappings/:id')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   updateProviderGroupMapping(
     @CurrentUser() user: RequestUser,
@@ -305,6 +319,7 @@ export class AppSettingsController {
   }
 
   @Delete('oidc/providers/:slug/group-mappings/:id')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   deleteProviderGroupMapping(@CurrentUser() user: RequestUser, @Param('slug') slug: string, @Param('id', ParseIntPipe) id: number) {
     assertSuperuser(user);

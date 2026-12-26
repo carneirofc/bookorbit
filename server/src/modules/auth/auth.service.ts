@@ -33,7 +33,7 @@ import * as schema from '../../db/schema';
 import { AUDIT_EVENT, AuditEventsService } from '../audit/audit-events.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import { checkPassword } from '../../common/utils/password-check.utils';
+import { checkPassword, hashPassword } from '../../common/utils/password-check.utils';
 import { resolveUserAvatarUrl } from '../../common/utils/user-avatar-url';
 import { SystemMailService } from '../email/system-mail.service';
 import { UserService } from '../user/user.service';
@@ -114,7 +114,7 @@ export class AuthService {
     }
 
     const defaultLibraryIds = await this.appSettings.getDefaultLibraryAccessLibraryIds();
-    const passwordHash = await hash(dto.password, 12);
+    const passwordHash = await hashPassword(dto.password);
     try {
       return await this.registerInTransaction(dto, passwordHash, defaultLibraryIds);
     } catch (error) {
@@ -542,7 +542,7 @@ export class AuthService {
       throw new BadRequestException('Invalid or expired reset token');
     }
 
-    const passwordHash = await hash(dto.newPassword, 12);
+    const passwordHash = await hashPassword(dto.newPassword);
 
     await this.db.transaction(async (tx) => {
       await tx

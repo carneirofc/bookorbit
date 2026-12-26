@@ -159,6 +159,20 @@ describe('ApiKeyAuthenticator', () => {
     expect(repo.findByHash).not.toHaveBeenCalled();
   });
 
+  it('stops looking up bad keys that arrive together once the limit is reached', async () => {
+    const { authenticator, repo } = setup(null);
+    const results = await Promise.allSettled(Array.from({ length: 40 }, () => authenticator.authenticate(token, '10.9.9.8')));
+
+    expect(repo.findByHash).toHaveBeenCalledTimes(30);
+    for (const result of results.slice(30)) expect(result).toMatchObject({ status: 'rejected', reason: { status: 429 } });
+  });
+
+  it('serves a script that sends many requests at once with a good key', async () => {
+    const { authenticator } = setup();
+    const users = await Promise.all(Array.from({ length: 40 }, () => authenticator.authenticate(token, '10.9.9.7')));
+    expect(users.every((user) => user.id === 5)).toBe(true);
+  });
+
   it('does not fail the request when recording the last use fails', async () => {
     const { authenticator, repo } = setup();
     repo.touchLastUsed.mockRejectedValue(new Error('db down'));
