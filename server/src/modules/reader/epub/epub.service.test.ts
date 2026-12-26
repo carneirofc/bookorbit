@@ -1,6 +1,10 @@
 vi.mock('fs/promises', () => ({ stat: vi.fn() }));
 vi.mock('unzipper', () => ({ Open: { file: vi.fn() } }));
 vi.mock('./epub-zip-entry-stream', () => ({ openEpubZipEntryRange: vi.fn() }));
+vi.mock('./epub-media-overlay', async (importActual) => {
+  const actual = await importActual<typeof import('./epub-media-overlay')>();
+  return { ...actual, buildEpubMediaOverlayPlaylist: vi.fn(actual.buildEpubMediaOverlayPlaylist) };
+});
 
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -10,6 +14,7 @@ import * as unzipper from 'unzipper';
 
 import { MARKUP_MAX_TAGS, PACKAGE_DOCUMENT_MAX_BYTES, ZipEntryLimitError } from '../../../common/zip-entry-buffer';
 import { EpubService, chapterTitleForHref } from './epub.service';
+import { buildEpubMediaOverlayPlaylist } from './epub-media-overlay';
 import { openEpubZipEntryRange } from './epub-zip-entry-stream';
 import { BookReadService } from '../../book/book-read.service';
 import { LibraryService } from '../../library/library.service';
@@ -541,6 +546,28 @@ describe('EpubService', () => {
 
     expect(mockOpenFile.mock.calls.length - opensForFirst).toBe(1);
     expect(await readStream(second.body as Readable)).toEqual(Buffer.from('23'));
+  });
+
+  it('lets go of the playlists used longest ago once they hold too many clips together', async () => {
+    const buildPlaylist = vi.mocked(buildEpubMediaOverlayPlaylist);
+    buildPlaylist.mockResolvedValue({ items: Array.from({ length: 250_000 }) } as Awaited<ReturnType<typeof buildEpubMediaOverlayPlaylist>>);
+    mockOpenFile.mockImplementation(() => Promise.resolve(makeMediaOverlayArchive() as any));
+    bookReadService.findPrimaryFilesByBookIds.mockImplementation(([bookId]: number[]) =>
+      Promise.resolve([{ id: bookId, format: 'epub', absolutePath: `/books/${bookId}.epub`, sizeBytes: null }]),
+    );
+    const open = async (bookId: number) => {
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.getMediaOverlayPlaylist(bookId, undefined, user);
+      return buildPlaylist.mock.calls.length;
+    };
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      expect([await open(1), await open(2), await open(1), await open(3)]).toEqual([1, 2, 2, 3]);
+      expect([await open(3), await open(1), await open(2)]).toEqual([3, 3, 4]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('answers a range past the end with 416 and ignores a header it cannot read', async () => {

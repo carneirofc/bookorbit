@@ -12,6 +12,7 @@ import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } fr
 import { parseEpubNavigation } from '../../../common/utils/epub-xhtml.utils';
 import { buildEpubMediaOverlayPlaylist, cleanEpubZipPath, findEpubZipEntry } from './epub-media-overlay';
 import { parseEpubPackage } from './epub-package';
+import { playlistsPastBudget } from './epub-playlist-budget';
 import { openEpubZipEntryRange } from './epub-zip-entry-stream';
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -60,6 +61,7 @@ interface CacheEntry {
   lastAccessed: number;
   /** Narration playlists built from this copy of the file, by `bookId:fileId`. */
   playlists?: Map<string, Promise<EpubMediaOverlayPlaylist>>;
+  playlistClips?: number;
 }
 
 interface EpubFileResolution {
@@ -368,9 +370,18 @@ export class EpubService {
     const built = buildEpubMediaOverlayPlaylist(absolutePath, entry.info, bookId, fileId);
     playlists.set(key, built);
     // A failure is not kept, so the next request tries again.
-    built.catch(() => {
-      if (playlists.get(key) === built) playlists.delete(key);
-    });
+    built.then(
+      ({ items }) => {
+        entry.playlistClips = (entry.playlistClips ?? 0) + items.length;
+        for (const past of playlistsPastBudget(this.cache.values(), ({ playlistClips }) => playlistClips ?? 0)) {
+          past.playlists = undefined;
+          past.playlistClips = 0;
+        }
+      },
+      () => {
+        if (playlists.get(key) === built) playlists.delete(key);
+      },
+    );
     return built;
   }
 

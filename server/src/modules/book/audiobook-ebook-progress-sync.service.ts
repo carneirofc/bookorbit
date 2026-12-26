@@ -18,6 +18,7 @@ import {
   type AudioTimeline,
   type MappedAudioTimeline,
 } from '../reader/epub/epub-media-overlay-timeline';
+import { playlistsPastBudget } from '../reader/epub/epub-playlist-budget';
 import { BookRepository } from './book.repository';
 import { type AudioSyncFile, type ReadAloudSyncFile, resolveReadAloudSourceTimeline } from './read-aloud-source-timeline';
 
@@ -33,6 +34,7 @@ type SyncFilesResult = NonNullable<Awaited<ReturnType<BookRepository['findAudioE
 type SyncFile = SyncFilesResult['files'][number];
 
 type PlaylistCacheEntry = {
+  fileId: number;
   absolutePath: string;
   mtimeMs: number;
   size: number;
@@ -746,12 +748,14 @@ export class AudiobookEbookProgressSyncService {
     }
 
     const playlist = await buildEpubMediaOverlayPlaylistFromFile(file.absolutePath, bookId, file.id);
-    this.playlistCache.set(file.id, { absolutePath: file.absolutePath, mtimeMs, size, playlist, lastAccessed: Date.now() });
+    this.playlistCache.set(file.id, { fileId: file.id, absolutePath: file.absolutePath, mtimeMs, size, playlist, lastAccessed: Date.now() });
     this.evictPlaylistCache();
     return playlist;
   }
 
   private evictPlaylistCache(): void {
+    for (const { fileId } of playlistsPastBudget(this.playlistCache.values(), ({ playlist }) => playlist.items.length))
+      this.playlistCache.delete(fileId);
     if (this.playlistCache.size <= PLAYLIST_CACHE_MAX) return;
     const oldest = [...this.playlistCache.entries()].sort((a, b) => a[1].lastAccessed - b[1].lastAccessed)[0];
     if (oldest) this.playlistCache.delete(oldest[0]);

@@ -203,6 +203,39 @@ describe('AudiobookEbookProgressSyncService', () => {
     expect(bookRepo.upsertAudioProgress).toHaveBeenCalledWith(7, 5, 11, 50, 50, SOURCE_TIME);
   });
 
+  it('lets go of the playlists used longest ago once they hold too many clips together', async () => {
+    const { service, bookRepo } = makeFixture();
+    const playlist = makePlaylist();
+    mockBuildPlaylist.mockResolvedValue({
+      ...playlist,
+      items: [...playlist.items, ...Array<(typeof playlist.items)[0]>(250_000).fill(playlist.items[1]!)],
+    });
+    bookRepo.findAudioEbookProgressSyncFiles.mockImplementation((bookId: number) => {
+      const book = makeFiles();
+      return Promise.resolve({ ...book, files: book.files.map((file) => ({ ...file, id: file.id + bookId * 100 })) });
+    });
+    const sync = async (bookId: number) => {
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.syncFromAudioProgress({
+        userId: 7,
+        bookId,
+        currentFileId: 10 + bookId * 100,
+        positionSeconds: 75,
+        percentage: 75,
+        syncKobo: false,
+      });
+      return mockBuildPlaylist.mock.calls.length;
+    };
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      expect([await sync(1), await sync(2), await sync(1), await sync(3)]).toEqual([1, 2, 2, 3]);
+      expect([await sync(3), await sync(1), await sync(2)]).toEqual([3, 3, 4]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('maps accepted audiobook progress to both the normal and read-along EPUB', async () => {
     const { service, bookRepo, positionConverter } = makeFixture();
 
