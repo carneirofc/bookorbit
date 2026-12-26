@@ -1,3 +1,4 @@
+import { UnprocessableEntityException } from '@nestjs/common';
 import * as unzipper from 'unzipper';
 import { XMLParser } from 'fast-xml-parser';
 import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../common/zip-entry-buffer';
@@ -305,19 +306,16 @@ function flattenTocLabels(toc: EpubTocItem | null): Map<string, string> {
   return labels;
 }
 
-async function parseSmilItems(
-  zip: unzipper.CentralDirectory,
-  smilHref: string,
-): Promise<
-  Array<{
-    textHref: string;
-    textFragment: string | null;
-    audioHref: string;
-    clipBeginSeconds: number;
-    clipEndSeconds: number | null;
-    durationSeconds: number | null;
-  }>
-> {
+interface SmilItem {
+  textHref: string;
+  textFragment: string | null;
+  audioHref: string;
+  clipBeginSeconds: number;
+  clipEndSeconds: number | null;
+  durationSeconds: number | null;
+}
+
+async function parseSmilItems(zip: unzipper.CentralDirectory, smilHref: string): Promise<SmilItem[]> {
   const entry = findEpubZipEntry(zip.files, smilHref);
   if (!entry) return [];
   const smilDir = zipDir(smilHref);
@@ -344,6 +342,8 @@ async function parseSmilItems(
     .filter((item): item is NonNullable<typeof item> => item != null);
 }
 
+export const MAX_NARRATION_CLIPS = 300_000;
+
 export async function buildEpubMediaOverlayPlaylist(
   epubPath: string,
   info: EpubBookInfo,
@@ -358,6 +358,7 @@ export async function buildEpubMediaOverlayPlaylist(
   const items: EpubMediaOverlayPlaylistItem[] = [];
   const sections: EpubMediaOverlayPlaylistSection[] = [];
   const audioHrefs = new Set<string>();
+  const overlayClips = new Map<string, SmilItem[]>();
   let totalKnownDuration = 0;
   let hasUnknownDuration = false;
   let clockSeconds = 0;
@@ -376,7 +377,11 @@ export async function buildEpubMediaOverlayPlaylist(
     const sectionStart = clockSeconds;
     let knownSectionSeconds = 0;
     let sectionHasUnknownClip = false;
-    const smilItems = await parseSmilItems(zip, overlay.href);
+    const smilItems = overlayClips.get(overlay.href) ?? (await parseSmilItems(zip, overlay.href));
+    overlayClips.set(overlay.href, smilItems);
+    if (items.length + smilItems.length > MAX_NARRATION_CLIPS) {
+      throw new UnprocessableEntityException(`This book has more than ${MAX_NARRATION_CLIPS} narration clips`);
+    }
     for (const smilItem of smilItems) {
       const audioManifest = manifestByHref.get(smilItem.audioHref);
       audioHrefs.add(smilItem.audioHref);
