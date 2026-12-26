@@ -29,7 +29,7 @@ export function normalizePath(p: string): string {
   return resolved.join('/');
 }
 
-// The chapter HTML is untrusted and uncapped. The `<tag ...>` + lazy-body regexes these helpers
+// The chapter HTML is untrusted. The `<tag ...>` + lazy-body regexes these helpers
 // replaced rescan to the end of the input from every unterminated opener, which is quadratic:
 // ~140 KB of `<script` blocked the event loop for seconds. Each helper below makes one forward pass.
 function openTag(name: string): RegExp {
@@ -133,7 +133,7 @@ export function htmlToBlocks(html: string): string[] {
  * "hi", and "5 &lt; 6" would lose its operator.
  */
 function blockText(chunk: string): string {
-  return load(chunk, undefined, false).root().text().replace(/\s+/g, ' ').trim();
+  return load(`<body>${chunk}`).root().text().replace(/\s+/g, ' ').trim();
 }
 
 function decodeHref(href: string): string {
