@@ -190,6 +190,15 @@ export class OidcService {
     if (disc.userinfoEndpoint) {
       userInfoClaims = await this.tokenClient.fetchUserInfo(disc.userinfoEndpoint, tokens.accessToken);
     }
+    if (userInfoClaims.sub !== undefined && userInfoClaims.sub !== idTokenClaims.sub) {
+      this.logger.warn(
+        `[auth.oidc_callback] [fail] providerId=${provider.id} errorClass=UnauthorizedException error="userinfo and ID token name different subjects" - OIDC callback failed`,
+      );
+      throw new UnauthorizedException({
+        message: 'Could not complete sign-in with your provider. Please try again or contact your administrator.',
+        errorCode: OidcErrorCode.TOKEN_EXCHANGE_FAILED,
+      });
+    }
 
     const claims = this.claimExtractor.extract(idTokenClaims as Record<string, unknown>, userInfoClaims, claimMapping);
     if (!claims.subject) {
@@ -275,7 +284,7 @@ export class OidcService {
 
     if (!user && autoProvision.allowLocalLinking) {
       const byUsername = await this.userService.findByUsernameExact(claims.username);
-      if (byUsername) {
+      if (byUsername && !byUsername.isSuperuser && byUsername.provisioningMethod !== 'shared') {
         let linkConflict: unknown;
         try {
           await this.identityRepo.create({
