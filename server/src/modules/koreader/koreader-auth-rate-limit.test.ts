@@ -193,6 +193,22 @@ describe('KOReader auth rate limiting over Fastify HTTP', () => {
     }
   });
 
+  it('holds the limit when wrong keys arrive together from one address', async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        app.inject({
+          method: 'GET',
+          url: '/api/v1/koreader/users/auth',
+          headers: { 'x-auth-user': 'alice', 'x-auth-key': `wrong-key-${i}`, 'x-forwarded-for': '198.51.100.31' },
+          remoteAddress: '127.0.0.1',
+        }),
+      ),
+    );
+
+    expect(responses.map((response) => response.statusCode).sort()).toEqual([401, 401, 401, 401, 401, 429, 429, 429, 429, 429]);
+    expect(mockRepo.findKoreaderUserByUsername).toHaveBeenCalledTimes(5);
+  });
+
   it('answers unknown, active, and sync-disabled usernames identically on wrong passwords', async () => {
     const responses = await Promise.all([
       app.inject({

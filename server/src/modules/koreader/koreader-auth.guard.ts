@@ -57,22 +57,20 @@ export class KoreaderAuthGuard implements CanActivate {
     }
 
     const clientIp = request.ip ?? null;
-    const retryAfterSeconds = this.failureLimiter.blockedRetryAfterSeconds(clientIp, username);
-    if (retryAfterSeconds !== null) {
-      reply?.header?.('Retry-After', String(retryAfterSeconds));
-      throw new HttpException({ message: 'Too many failed KOReader authentication attempts', retryAfterSeconds }, HttpStatus.TOO_MANY_REQUESTS);
-    }
-
-    const koreaderUser = await this.repo.findKoreaderUserByUsername(username);
-    const isValid = koreaderUser ? await this.verifyPassword(key, koreaderUser.passwordHash, koreaderUser.passwordMd5) : this.verifyUnknownUser(key);
-
-    if (!koreaderUser || !isValid) {
+    const koreaderUser = await this.failureLimiter.inTurn(clientIp, async () => {
+      this.assertNotBlocked(clientIp, username, reply);
+      const found = await this.repo.findKoreaderUserByUsername(username);
+      const isValid = found ? await this.verifyPassword(key, found.passwordHash, found.passwordMd5) : this.verifyUnknownUser(key);
+      if (found && isValid) {
+        this.failureLimiter.recordSuccess(clientIp, username);
+        return found;
+      }
       this.failureLimiter.recordFailure(clientIp, username);
       this.logger.warn(
-        `[koreader.auth] [fail] username="${sanitizeLogValue(username)}" ip="${sanitizeLogValue(clientIp ?? 'unknown')}" reason=${koreaderUser ? 'invalid_credentials' : 'unknown_user'} - KOReader authentication failed`,
+        `[koreader.auth] [fail] username="${sanitizeLogValue(username)}" ip="${sanitizeLogValue(clientIp ?? 'unknown')}" reason=${found ? 'invalid_credentials' : 'unknown_user'} - KOReader authentication failed`,
       );
       throw new UnauthorizedException('Invalid credentials');
-    }
+    });
 
     // Checked only after credential verification so unauthenticated callers cannot probe which
     // usernames exist or have sync disabled.
@@ -89,13 +87,18 @@ export class KoreaderAuthGuard implements CanActivate {
       throw new UnauthorizedException('KOReader sync permission revoked');
     }
 
-    this.failureLimiter.clearSuccess(clientIp, username);
-
     const requestRecord = request as unknown as Record<string, unknown>;
     requestRecord.koreaderUserId = koreaderUser.userId;
     requestRecord.user = user satisfies RequestUser;
 
     return true;
+  }
+
+  private assertNotBlocked(clientIp: string | null, username: string, reply: FastifyReply | undefined): void {
+    const retryAfterSeconds = this.failureLimiter.blockedRetryAfterSeconds(clientIp, username);
+    if (retryAfterSeconds === null) return;
+    reply?.header?.('Retry-After', String(retryAfterSeconds));
+    throw new HttpException({ message: 'Too many failed KOReader authentication attempts', retryAfterSeconds }, HttpStatus.TOO_MANY_REQUESTS);
   }
 
   private async verifyPassword(incoming: string, bcryptHash: string, md5Hash: string | null): Promise<boolean> {
