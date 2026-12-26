@@ -18,11 +18,11 @@ import { ConfigService } from '@nestjs/config';
 import { hash } from 'bcryptjs';
 import { createHash, timingSafeEqual } from 'crypto';
 import '@fastify/cookie';
-import { and, count, eq, gt, isNull, sql } from 'drizzle-orm';
+import { and, count, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
-import { AuditAction, AuthenticationMethod, LoginErrorCode, Permission } from '@bookorbit/types';
+import { AuditAction, AuthenticationMethod, Permission } from '@bookorbit/types';
 import type { AuthenticationMethod as AuthenticationMethodValue, AuthClientOptions, NativeCredentials, LoginOptionsResponse } from '@bookorbit/types';
 
 import { APP_SETTING_KEYS } from '../../common/constants/app-settings.constants';
@@ -258,13 +258,10 @@ export class AuthService {
 
     const isLockedOut = Boolean(user?.lockedUntil && user.lockedUntil > now);
 
-    // The lockout is reported only to someone who supplied the correct password, so an attacker
-    // probing usernames still gets the generic failure and learns nothing about which accounts exist.
     const passwordHash = user?.passwordHash ?? DUMMY_HASH;
-    const isPasswordValid = await checkPassword(dto.password, passwordHash);
-    if (!user || !user.active || !isPasswordValid) {
-      const newlyLockedUntil =
-        user && user.active && !isLockedOut ? await this.recordFailedLoginAttempt(user.id, user.failedLoginAttempts ?? 0, now) : null;
+    const isPasswordValid = (await checkPassword(dto.password, passwordHash)) && !isLockedOut;
+    if (!user || !user.active || !isPasswordValid || !(await this.clearFailedLoginAttempts(user.id, now))) {
+      const newlyLockedUntil = user?.active && !isPasswordValid ? await this.recordFailedLoginAttempt(user.id, now) : null;
       const lockedUntil = newlyLockedUntil ?? (isLockedOut ? (user?.lockedUntil ?? null) : null);
       this.logger.warn(
         `[auth.login] [fail]${user ? ` userId=${user.id}` : ''} username=${dto.username} ip=${ip ?? 'unknown'} errorClass=UnauthorizedException error="${lockedUntil ? 'account locked' : 'invalid credentials'}" - login failed`,
@@ -280,30 +277,6 @@ export class AuthService {
           : { attemptedUsername: dto.username },
       });
       throw new UnauthorizedException('Invalid credentials');
-    }
-
-    if (isLockedOut && user.lockedUntil) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((user.lockedUntil.getTime() - now.getTime()) / 1000));
-      this.logger.warn(
-        `[auth.login] [fail] userId=${user.id} username=${dto.username} ip=${ip ?? 'unknown'} errorClass=UnauthorizedException error="account locked" - login failed`,
-      );
-      this.auditEvents.emit(AUDIT_EVENT, {
-        userId: user.id,
-        actorUsername: user.username,
-        action: AuditAction.AuthLoginFailed,
-        description: `Failed login attempt for username '${dto.username}'`,
-        ip,
-        meta: { attemptedUsername: dto.username, lockout: true, lockedUntil: user.lockedUntil.toISOString() },
-      });
-      throw new UnauthorizedException({
-        message: 'Account temporarily locked after too many failed sign-in attempts',
-        errorCode: LoginErrorCode.ACCOUNT_LOCKED,
-        retryAfterSeconds,
-      });
-    }
-
-    if ((user.failedLoginAttempts ?? 0) > 0 || user.lockedUntil) {
-      await this.db.update(schema.users).set({ failedLoginAttempts: 0, lockedUntil: null }).where(eq(schema.users.id, user.id));
     }
 
     const fullUser = await this.userService.findByIdWithPermissions(user.id);
@@ -684,19 +657,34 @@ export class AuthService {
     }
   }
 
-  private async recordFailedLoginAttempt(userId: number, currentFailedAttempts: number, now: Date): Promise<Date | null> {
-    const nextFailedAttempts = currentFailedAttempts + 1;
-    const lockedUntil = nextFailedAttempts >= LOGIN_LOCKOUT_THRESHOLD ? new Date(now.getTime() + LOGIN_LOCKOUT_DURATION_MS) : null;
+  private unlockedAccount(userId: number, now: Date) {
+    return and(eq(schema.users.id, userId), or(isNull(schema.users.lockedUntil), lte(schema.users.lockedUntil, now)));
+  }
 
-    await this.db
+  private async recordFailedLoginAttempt(userId: number, now: Date): Promise<Date | null> {
+    const attempts = sql`${schema.users.failedLoginAttempts} + 1`;
+    const reachesThreshold = sql`${attempts} >= ${LOGIN_LOCKOUT_THRESHOLD}`;
+    const lockEnd = new Date(now.getTime() + LOGIN_LOCKOUT_DURATION_MS).toISOString();
+
+    const [locked] = await this.db
       .update(schema.users)
       .set({
-        failedLoginAttempts: lockedUntil ? 0 : nextFailedAttempts,
-        lockedUntil,
+        failedLoginAttempts: sql`case when ${reachesThreshold} then 0 else ${attempts} end`,
+        lockedUntil: sql`case when ${reachesThreshold} then ${lockEnd}::timestamptz end`,
       })
-      .where(eq(schema.users.id, userId));
+      .where(this.unlockedAccount(userId, now))
+      .returning({ lockedUntil: schema.users.lockedUntil });
 
-    return lockedUntil;
+    return locked?.lockedUntil ?? null;
+  }
+
+  private async clearFailedLoginAttempts(userId: number, now: Date): Promise<boolean> {
+    const cleared = await this.db
+      .update(schema.users)
+      .set({ failedLoginAttempts: 0, lockedUntil: null, updatedAt: sql`${schema.users.updatedAt}` })
+      .where(this.unlockedAccount(userId, now));
+
+    return cleared.rowCount === 1;
   }
 
   private setRefreshCookie(reply: FastifyReply, rawToken: string, expiresAt: Date) {

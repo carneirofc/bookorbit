@@ -412,30 +412,65 @@ describe('Auth session security (e2e)', () => {
       expect(locked?.lockedUntil).toBeInstanceOf(Date);
     }
 
-    it('tells the owner of a correct password that the account is locked, with a retry window', async () => {
-      const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
-      await lockAccount(credentials);
+    it('answers a locked account the same way whether or not the password is right', async () => {
+      const locked = await createLocalUser(context.db, { password: 'LockoutPass123' });
+      const unlocked = await createLocalUser(context.db, { password: 'LockoutPass123' });
+      await lockAccount(locked);
 
-      const response = await attemptLogin(credentials.username, credentials.password);
+      const rightPassword = await attemptLogin(locked.username, locked.password);
+      const wrongPassword = await attemptLogin(locked.username, 'StillWrong123');
+      const wrongPasswordWithoutLock = await attemptLogin(unlocked.username, 'StillWrong123');
 
-      expect(response.statusCode).toBe(401);
-      const body = response.json() as { errorCode?: string; retryAfterSeconds?: number };
-      expect(body.errorCode).toBe('account_locked');
-      expect(body.retryAfterSeconds).toBeGreaterThan(0);
-      expect(body.retryAfterSeconds).toBeLessThanOrEqual(15 * 60);
-      expect(getSetCookieLines(response.headers)).toHaveLength(0);
+      expect(rightPassword.statusCode).toBe(401);
+      expect(rightPassword.json()).toMatchObject({ message: 'Invalid credentials' });
+      expect(getSetCookieLines(rightPassword.headers)).toHaveLength(0);
+      for (const other of [wrongPassword, wrongPasswordWithoutLock]) {
+        expect(other.statusCode).toBe(rightPassword.statusCode);
+        expect(other.json()).toEqual(rightPassword.json());
+        expect(Object.keys(other.headers).sort()).toEqual(Object.keys(rightPassword.headers).sort());
+      }
     });
 
-    it('does not reveal the lockout to someone who does not know the password', async () => {
+    it('locks the account when the wrong guesses all arrive at once', async () => {
+      const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
+
+      const responses = await Promise.all(Array.from({ length: 10 }, () => attemptLogin(credentials.username, 'DefinitelyWrong123')));
+
+      expect(responses.map((response) => response.statusCode)).toEqual(Array(10).fill(401));
+      const user = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
+      expect(user?.lockedUntil?.getTime()).toBeGreaterThan(Date.now() + 14 * 60_000);
+      expect(user?.failedLoginAttempts).toBe(0);
+    }, 30_000);
+
+    it('refuses the right password at the end of a burst that has already locked the account', async () => {
+      const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
+
+      const responses = await Promise.all(
+        [...Array<string>(9).fill('DefinitelyWrong123'), credentials.password].map((password) => attemptLogin(credentials.username, password)),
+      );
+
+      expect(responses.map((response) => response.statusCode)).toEqual(Array(10).fill(401));
+      expect(responses[9].json()).toEqual(responses[0].json());
+      expect(getSetCookieLines(responses[9].headers)).toHaveLength(0);
+      expect(await activeSessionCount(context.db, credentials.userId)).toBe(0);
+      const user = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
+      expect(user?.lockedUntil).toBeInstanceOf(Date);
+    }, 30_000);
+
+    it('gives the full five attempts again once a lock has run out', async () => {
       const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
       await lockAccount(credentials);
+      await context.db
+        .update(schema.users)
+        .set({ lockedUntil: new Date(Date.now() - 1000) })
+        .where(eq(schema.users.id, credentials.userId));
 
-      const response = await attemptLogin(credentials.username, 'StillWrong123');
+      expect((await attemptLogin(credentials.username, 'DefinitelyWrong123')).statusCode).toBe(401);
+      expect((await attemptLogin(credentials.username, credentials.password)).statusCode).toBe(200);
 
-      expect(response.statusCode).toBe(401);
-      expect(response.json()).not.toHaveProperty('errorCode');
-      expect(response.json()).not.toHaveProperty('retryAfterSeconds');
-    });
+      const user = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
+      expect(user).toMatchObject({ failedLoginAttempts: 0, lockedUntil: null });
+    }, 30_000);
 
     it('lets a completed password reset unlock the account immediately', async () => {
       const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
