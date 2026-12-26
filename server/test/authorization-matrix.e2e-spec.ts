@@ -2088,6 +2088,74 @@ describe('Authorization matrix (e2e)', () => {
       expect(await readdir(dirname(bookPath))).toContain(filename);
     });
 
+    it('answers not found on editor routes for a book the content restrictions of an editor hide', async () => {
+      const { libraryId, folderPath } = await createLibraryWithFolder(ctx, { mode: 'book_per_folder' });
+      const bookPath = await createEpubFixture(join(folderPath, 'restricted-book'), 'original.epub', { title: 'Restricted Editor Fixture' });
+      await triggerAndWaitForLibraryScan(ctx, libraryId);
+      const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, bookPath);
+      const [tag] = await ctx.db
+        .insert(schema.tags)
+        .values({ name: `restricted-${randomUUID()}` })
+        .returning({ id: schema.tags.id });
+      await ctx.db.insert(schema.bookTags).values({ bookId, tagId: tag!.id });
+      const editor = await createUserAndLogin(ctx, { permissions: [Permission.LibraryUpload, Permission.LibraryEditMetadata] });
+      await grantLibraryAccess(ctx, editor.userId, libraryId, 'editor');
+
+      const content = Buffer.from(buildFb2Fixture({ title: 'Restricted Attachment' }));
+      const { body, boundary } = buildMultipartBody('attachment.fb2', content, 'application/octet-stream');
+      const headers = authHeader(editor.accessToken);
+      const multipartHeaders = { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': String(body.length) };
+      const createSession = (target: number) =>
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/uploads',
+          headers,
+          payload: {
+            target: { kind: 'existing_book', bookId: target },
+            filename: 'attachment.fb2',
+            sizeBytes: content.length,
+            idempotencyKey: randomUUID(),
+          },
+        });
+      const { id: stagedId } = (await createSession(bookId)).json<UploadSessionResponse>();
+      const chunk = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/uploads/${stagedId}/chunks`,
+        headers: { ...multipartHeaders, 'upload-offset': '0' },
+        payload: body,
+      });
+      expect(chunk.statusCode).toBe(201);
+
+      const restricted = await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/v1/users/${editor.userId}/content-filters`,
+        headers: authHeader(ctx.adminToken),
+        payload: { excludeTagIds: [tag!.id] },
+      });
+      expect(restricted.statusCode, restricted.body).toBe(204);
+
+      const unknownBookId = 2_000_000_000;
+      const attempts = (id: number) => [
+        ctx.app.inject({ method: 'POST', url: `/api/v1/books/${id}/files`, headers: multipartHeaders, payload: body }),
+        ctx.app.inject({ method: 'PUT', url: `/api/v1/books/${id}/files/${bookFileId}`, headers: multipartHeaders, payload: body }),
+        ctx.app.inject({ method: 'POST', url: `/api/v1/books/${id}/rename-files`, headers }),
+        ctx.app.inject({ method: 'POST', url: `/api/v1/books/${id}/refresh-metadata`, headers }),
+        ctx.app.inject({ method: 'DELETE', url: `/api/v1/books/${id}/cover`, headers }),
+        createSession(id),
+      ];
+      const notFound = (id: number) => ({ status: 404, message: `Book ${id} not found` });
+      for (const id of [bookId, unknownBookId]) {
+        const answers = (await Promise.all(attempts(id))).map((answer) => ({
+          status: answer.statusCode,
+          message: answer.json<{ message: string }>().message,
+        }));
+        expect(answers).toEqual(answers.map(() => notFound(id)));
+      }
+      const completed = await ctx.app.inject({ method: 'POST', url: `/api/v1/uploads/${stagedId}/complete`, headers });
+      expectError(completed, 404, `Book ${bookId} not found`);
+      expect(await readdir(dirname(bookPath))).toEqual(['original.epub']);
+    });
+
     it('requires Editor access for replacing a book file and leaves the file bytes unchanged for a viewer', async () => {
       const { libraryId, folderPath } = await createLibraryWithFolder(ctx);
       const bookPath = await createEpubFixture(folderPath, `replace-${randomUUID()}.epub`, { title: 'Original Replace Fixture' });
