@@ -1,6 +1,7 @@
 import { Permission, AuditAction, AuditResource } from '@bookorbit/types';
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post, Put } from '@nestjs/common';
 
+import { AllowApiKey, InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
@@ -10,16 +11,19 @@ import { UpdateEmailProviderDto } from './dto/update-email-provider.dto';
 import { EmailProviderService } from './email-provider.service';
 
 @Controller('email/providers')
+@InteractiveOnly()
 export class EmailProviderController {
   constructor(private readonly service: EmailProviderService) {}
 
   @Get()
+  @AllowApiKey()
   @RequirePermission(Permission.EmailSend)
   findAll(@CurrentUser() user: RequestUser) {
     return this.service.findAll(user);
   }
 
   @Get(':id')
+  @AllowApiKey()
   @RequirePermission(Permission.EmailSend)
   findOne(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: RequestUser) {
     return this.service.findOne(id, user);
@@ -63,6 +67,7 @@ export class EmailProviderController {
   }
 
   @Patch(':id/default')
+  @AllowApiKey()
   @RequirePermission(Permission.EmailSend)
   @Auditable({
     action: AuditAction.EmailProviderSetDefault,

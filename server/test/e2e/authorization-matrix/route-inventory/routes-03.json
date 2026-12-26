@@ -335,7 +335,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-provider.controller.ts",
@@ -348,7 +348,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-provider.controller.ts",
@@ -361,7 +361,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-provider.controller.ts",
@@ -387,7 +387,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-provider.controller.ts",
@@ -400,7 +400,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-provider.controller.ts",
@@ -413,7 +413,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-provider.controller.ts",
@@ -426,7 +426,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/email/email-recipient-group.controller.ts",

@@ -56,6 +56,7 @@ Some routes are for a person at the keyboard and refuse every key with `403` and
 - creating, listing, renaming, regenerating, and revoking API keys, including an administrator's view of someone else's keys;
 - changing a password, listing or ending sessions, and editing one's own profile;
 - creating a user, editing another person's account, changing their permissions or superuser status, or resetting their password;
+- adding, changing, sharing, testing, or removing a mail server, and choosing the one for system mail, because password reset links go through it. A key can still list the mail servers and send books;
 - App Attest registration and every route that requires an App Attest assertion from the iOS or Android app (see [App attestation](APP_ATTESTATION.md));
 - the Jobs page's list and actions under `/api/v1/jobs`.
 

@@ -1,0 +1,57 @@
+import type { ExecutionContext } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+
+import { EmailProviderController } from '../../modules/email/email-provider.controller';
+import type { ApiKeyCredential } from '../types/request-user';
+import { ApiKeyPolicyGuard } from './api-key-policy.guard';
+
+type ControllerClass = abstract new (...args: never[]) => object;
+type RouteTable = Array<[reason: string, controller: ControllerClass, handlers: string[]]>;
+
+const writeKey: ApiKeyCredential = {
+  kind: 'api_key',
+  keyId: 1,
+  keyName: 'Administrator key',
+  audience: 'api',
+  access: 'write',
+  libraryIds: null,
+  ownerIsSuperuser: true,
+};
+
+const CLOSED: RouteTable = [
+  [
+    'the mail server that carries password reset links',
+    EmailProviderController,
+    ['create', 'update', 'remove', 'toggleShared', 'testConnection', 'setSystemProvider', 'clearSystemProvider'],
+  ],
+];
+
+const OPEN: RouteTable = [['choosing a mail server to send a book with', EmailProviderController, ['findAll', 'findOne', 'setDefault']]];
+
+const byRoute = (table: RouteTable) =>
+  table.flatMap(([reason, controller, handlers]) =>
+    handlers.map((handler) => ({ reason, controller, handler, route: `${controller.name}.${handler}` })),
+  );
+
+describe('routes closed to API keys', () => {
+  const guard = new ApiKeyPolicyGuard(new Reflector());
+
+  function callWithKey(controller: ControllerClass, handler: string): boolean {
+    const method = (controller.prototype as Record<string, unknown>)[handler];
+    expect(method, `${controller.name}.${handler}`).toBeTypeOf('function');
+    return guard.canActivate({
+      getType: () => 'http',
+      getClass: () => controller,
+      getHandler: () => method,
+      switchToHttp: () => ({ getRequest: () => ({ method: 'POST', user: { id: 1, credential: writeKey } }) }),
+    } as unknown as ExecutionContext);
+  }
+
+  it.each(byRoute(CLOSED))('refuses $route, which reaches $reason', ({ controller, handler }) => {
+    expect(() => callWithKey(controller, handler)).toThrow('API keys cannot use this route');
+  });
+
+  it.each(byRoute(OPEN))('still serves $route, for $reason', ({ controller, handler }) => {
+    expect(callWithKey(controller, handler)).toBe(true);
+  });
+});
