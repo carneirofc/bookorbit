@@ -20,6 +20,7 @@ function resetEnv(): void {
   delete process.env.JWT_SECRET;
   delete process.env.JWT_EXPIRES_IN;
   delete process.env.JWT_REFRESH_EXPIRES_IN;
+  delete process.env.AUTH_SESSION_MAX_AGE;
   delete process.env.SETUP_BOOTSTRAP_TOKEN;
   delete process.env.DISABLE_LOCAL_AUTH;
   delete process.env.APP_DATA_PATH;
@@ -136,6 +137,17 @@ describe('config', () => {
       process.env.DISABLE_LOCAL_AUTH = value;
       expect(authConfig().passwordLoginEnabled).toBe(true);
     }
+  });
+
+  it('limits the age of a session only when AUTH_SESSION_MAX_AGE is set', () => {
+    for (const value of ['', ' ']) {
+      process.env.AUTH_SESSION_MAX_AGE = value;
+      expect(authConfig().sessionMaxAgeMs).toBeUndefined();
+    }
+    process.env.AUTH_SESSION_MAX_AGE = ' 30d ';
+    expect(authConfig().sessionMaxAgeMs).toBe(30 * 86_400_000);
+    process.env.AUTH_SESSION_MAX_AGE = '12h';
+    expect(authConfig().sessionMaxAgeMs).toBe(12 * 3_600_000);
   });
 
   it('resolves the configured migration import root', () => {

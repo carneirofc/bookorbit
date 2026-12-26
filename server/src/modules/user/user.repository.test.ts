@@ -627,6 +627,42 @@ describe('UserRepository', () => {
     expect(tx.update).not.toHaveBeenCalled();
   });
 
+  describe('updateManagedUser and the sessions of the account', () => {
+    function managedUpdate() {
+      const lifecycleWhere = vi.fn().mockResolvedValue([
+        { id: 1, active: true, isSuperuser: true, provisioningMethod: 'local' },
+        { id: 12, active: true, isSuperuser: false, provisioningMethod: 'local' },
+      ]);
+      const userSet = vi.fn().mockReturnValue({ where: vi.fn().mockReturnValue({ returning: vi.fn().mockResolvedValue([{ id: 12 }]) }) });
+      const refreshSet = vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) });
+      const tx = {
+        execute: vi.fn().mockResolvedValue(undefined),
+        select: vi.fn().mockReturnValue({ from: vi.fn().mockReturnValue({ where: lifecycleWhere }) }),
+        update: vi.fn().mockImplementation((table) => ({ set: table === schema.users ? userSet : refreshSet })),
+      };
+      db.transaction.mockImplementation((callback) => callback(tx as never));
+      return { tx, userSet, refreshSet };
+    }
+
+    it('ends them in the same transaction when the account is suspended', async () => {
+      const { userSet, refreshSet } = managedUpdate();
+
+      await expect(repo.updateManagedUser(1, 12, { active: false })).resolves.toMatchObject({ status: 'updated' });
+
+      expect(userSet).toHaveBeenCalledWith(expect.objectContaining({ active: false, tokenVersion: expect.objectContaining({ op: 'sql' }) }));
+      expect(refreshSet).toHaveBeenCalledWith({ revokedAt: expect.any(Date) });
+    });
+
+    it.each([{ active: true }, { name: 'Renamed' }])('keeps them for %j', async (change) => {
+      const { tx, userSet } = managedUpdate();
+
+      await repo.updateManagedUser(1, 12, change);
+
+      expect(tx.update).not.toHaveBeenCalledWith(schema.refreshTokens);
+      expect(userSet.mock.calls[0]?.[0]).not.toHaveProperty('tokenVersion');
+    });
+  });
+
   it('deleteManagedUser serializes deletion and protects the last active superuser', async () => {
     const lifecycleWhere = vi.fn().mockResolvedValue([
       { id: 1, active: true, isSuperuser: true, provisioningMethod: 'local' },

@@ -8,7 +8,13 @@ vi.mock('bcryptjs', () => ({
   compare: vi.fn((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`)),
 }));
 
+import { compare } from 'bcryptjs';
+
 import { AuthService } from './auth.service';
+
+function updateResult(rowCount: number, returned: unknown[] = []) {
+  return Object.assign(Promise.resolve({ rowCount }), { returning: vi.fn().mockResolvedValue(returned) });
+}
 
 function makeDb(overrides?: Record<string, unknown>) {
   const db: Record<string, unknown> = {
@@ -28,7 +34,7 @@ function makeDb(overrides?: Record<string, unknown>) {
     from: vi.fn().mockResolvedValue([{ total: 0 }]),
     update: vi.fn().mockReturnThis(),
     set: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue({ rowCount: 1 }),
+    where: vi.fn(() => updateResult(1)),
     delete: vi.fn().mockReturnThis(),
     transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   };
@@ -112,11 +118,12 @@ function makeService(dbOverrides?: Record<string, unknown>) {
   const auth: { publicDemo: boolean; magicLinkTurnstileSiteKey?: string; magicLinkTurnstileSecretKey?: string } = {
     publicDemo: false,
   };
+  const auditEvents = { emit: vi.fn() };
   const service = new AuthService(
     userService as never,
     config as never,
     systemMailService as never,
-    { emit: vi.fn() } as never,
+    auditEvents as never,
     magicLinkRepo as never,
     appSettings as never,
     oidcProviderService as never,
@@ -140,6 +147,7 @@ function makeService(dbOverrides?: Record<string, unknown>) {
     authenticationPolicy,
     sessions,
     sessionRepo,
+    auditEvents,
   };
 }
 
@@ -441,6 +449,45 @@ describe('AuthService', () => {
     });
   });
 
+  describe('password checks', () => {
+    const compareAsync: (plain: string, hashed: string) => Promise<boolean> = compare;
+
+    function trackChecksRunningAtOnce() {
+      const tracker = { running: 0, most: 0 };
+      vi.mocked(compareAsync).mockImplementation(async (plain: string, hashed: string) => {
+        tracker.running += 1;
+        tracker.most = Math.max(tracker.most, tracker.running);
+        await new Promise((resolve) => setImmediate(resolve));
+        tracker.running -= 1;
+        return hashed === `mock-hash:${plain}`;
+      });
+      return tracker;
+    }
+
+    afterEach(() => {
+      vi.mocked(compareAsync).mockImplementation((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`));
+    });
+
+    it('checks one password at a time across concurrent sign-ins and password changes', async () => {
+      const { service, db, userService } = makeService();
+      const account = { id: 1, username: 'jdoe', active: true, provisioningMethod: 'local', passwordHash: 'mock-hash:correct', tokenVersion: 1 };
+      userService.findByUsernameIgnoreCase.mockResolvedValue(account);
+      (db.query as never as Record<string, Record<string, vi.Mock>>).users.findFirst.mockResolvedValue(account);
+      const checks = trackChecksRunningAtOnce();
+
+      const results = await Promise.allSettled(
+        Array.from({ length: 10 }, (_, index) =>
+          index % 2 === 0
+            ? service.login({ username: 'jdoe', password: 'wrong' }, makeReply())
+            : service.changePassword(1, { currentPassword: 'wrong', newPassword: 'New@1234' }, makeReply()),
+        ),
+      );
+
+      expect(results.every((result) => result.status === 'rejected')).toBe(true);
+      expect(checks.most).toBe(1);
+    });
+  });
+
   describe('login', () => {
     it('rejects a disabled password login before lookup or lockout mutation', async () => {
       const { service, db, userService, authenticationPolicy } = makeService();
@@ -482,81 +529,41 @@ describe('AuthService', () => {
       await expect(service.login({ username: 'jdoe', password: 'wrongpass' }, makeReply())).rejects.toThrow(UnauthorizedException);
     });
 
-    it('rejects login attempts while account is locked', async () => {
-      const { service, db, userService } = makeService();
-      const lockedUntil = new Date(Date.now() + 60_000);
-      userService.findByUsernameIgnoreCase.mockResolvedValue({
-        id: 1,
-        username: 'jdoe',
-        active: true,
-        passwordHash: 'mock-hash:pass',
-        tokenVersion: 1,
-        failedLoginAttempts: 0,
-        lockedUntil,
-      });
-
-      await expect(service.login({ username: 'jdoe', password: 'pass' }, makeReply())).rejects.toThrow(UnauthorizedException);
-      expect(db.update).not.toHaveBeenCalled();
-    });
-
-    it('reports the lockout with a retry time when the password is correct', async () => {
-      const { service, userService } = makeService();
-      userService.findByUsernameIgnoreCase.mockResolvedValue({
-        id: 1,
-        username: 'jdoe',
-        active: true,
-        passwordHash: 'mock-hash:pass',
-        tokenVersion: 1,
-        failedLoginAttempts: 0,
-        lockedUntil: new Date(Date.now() + 5 * 60_000),
-      });
-
-      const error = await service.login({ username: 'jdoe', password: 'pass' }, makeReply()).catch((e: unknown) => e);
-
+    async function failedLogin(service: AuthService, password: string) {
+      const error = await service.login({ username: 'jdoe', password }, makeReply()).catch((e: unknown) => e);
       expect(error).toBeInstanceOf(UnauthorizedException);
-      const response = (error as UnauthorizedException).getResponse() as { errorCode: string; retryAfterSeconds: number };
-      expect(response.errorCode).toBe(LoginErrorCode.ACCOUNT_LOCKED);
-      expect(response.retryAfterSeconds).toBeGreaterThan(4 * 60);
-      expect(response.retryAfterSeconds).toBeLessThanOrEqual(5 * 60);
+      return (error as UnauthorizedException).getResponse();
+    }
+
+    it('gives a locked account the same answer and the same work for a right and a wrong password', async () => {
+      const attempts = await Promise.all(
+        ['pass', 'wrong'].map(async (password) => {
+          const { service, db, userService, sessions } = makeService();
+          userService.findByUsernameIgnoreCase.mockResolvedValue({
+            id: 1,
+            username: 'jdoe',
+            active: true,
+            passwordHash: 'mock-hash:pass',
+            tokenVersion: 1,
+            failedLoginAttempts: 0,
+            lockedUntil: new Date(Date.now() + 5 * 60_000),
+          });
+
+          const response = await failedLogin(service, password);
+          expect(sessions.issue).not.toHaveBeenCalled();
+          return { response, updates: (db as unknown as Record<string, vi.Mock>).update.mock.calls.length };
+        }),
+      );
+
+      expect(attempts[0]).toEqual(attempts[1]);
+      expect(attempts[0].response).toEqual(new UnauthorizedException('Invalid credentials').getResponse());
+      expect(vi.mocked(compare)).toHaveBeenCalledWith('pass', 'mock-hash:pass');
     });
 
-    it('hides the lockout behind the generic failure when the password is wrong', async () => {
-      const { service, db, userService } = makeService();
-      userService.findByUsernameIgnoreCase.mockResolvedValue({
-        id: 1,
-        username: 'jdoe',
-        active: true,
-        passwordHash: 'mock-hash:correct',
-        tokenVersion: 1,
-        failedLoginAttempts: 0,
-        lockedUntil: new Date(Date.now() + 5 * 60_000),
-      });
-
-      const error = await service.login({ username: 'jdoe', password: 'wrong' }, makeReply()).catch((e: unknown) => e);
-
-      expect(error).toBeInstanceOf(UnauthorizedException);
-      expect((error as UnauthorizedException).getResponse()).not.toHaveProperty('errorCode');
-      expect(db.update).not.toHaveBeenCalled();
-    });
-
-    it('increments failed login attempts for wrong password and non-locked account', async () => {
-      const { service, db, userService } = makeService();
-      userService.findByUsernameIgnoreCase.mockResolvedValue({
-        id: 1,
-        username: 'jdoe',
-        active: true,
-        passwordHash: 'mock-hash:correct',
-        tokenVersion: 1,
-        failedLoginAttempts: 2,
-        lockedUntil: null,
-      });
-
-      await expect(service.login({ username: 'jdoe', password: 'wrong' }, makeReply())).rejects.toThrow(UnauthorizedException);
-      expect((db as unknown as Record<string, vi.Mock>).set).toHaveBeenCalledWith({ failedLoginAttempts: 3, lockedUntil: null });
-    });
-
-    it('locks account for 15 minutes after five consecutive failed attempts', async () => {
-      const { service, db, userService } = makeService();
+    it('reports the lock that a failed attempt sets to the audit log only', async () => {
+      const { service, db, userService, auditEvents } = makeService();
+      const lockedUntil = new Date(Date.now() + 15 * 60_000);
+      (db as unknown as Record<string, vi.Mock>).where.mockReturnValue(updateResult(1, [{ lockedUntil }]));
       userService.findByUsernameIgnoreCase.mockResolvedValue({
         id: 1,
         username: 'jdoe',
@@ -567,15 +574,28 @@ describe('AuthService', () => {
         lockedUntil: null,
       });
 
-      await expect(service.login({ username: 'jdoe', password: 'wrong' }, makeReply())).rejects.toThrow(UnauthorizedException);
+      await expect(failedLogin(service, 'wrong')).resolves.not.toHaveProperty('errorCode');
+      expect(auditEvents.emit).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ meta: { attemptedUsername: 'jdoe', lockout: true, lockedUntil: lockedUntil.toISOString() } }),
+      );
+    });
 
-      const setArg = (db as unknown as Record<string, vi.Mock>).set.mock.calls.at(-1)?.[0] as {
-        failedLoginAttempts: number;
-        lockedUntil: Date | null;
-      };
-      expect(setArg.failedLoginAttempts).toBe(0);
-      expect(setArg.lockedUntil).toBeInstanceOf(Date);
-      expect(setArg.lockedUntil!.getTime()).toBeGreaterThan(Date.now() + 14 * 60_000);
+    it('refuses the right password when a parallel attempt locked the account first', async () => {
+      const { service, db, userService, sessions } = makeService();
+      (db as unknown as Record<string, vi.Mock>).where.mockReturnValue(updateResult(0));
+      userService.findByUsernameIgnoreCase.mockResolvedValue({
+        id: 1,
+        username: 'jdoe',
+        active: true,
+        passwordHash: 'mock-hash:pass',
+        tokenVersion: 1,
+        failedLoginAttempts: 4,
+        lockedUntil: null,
+      });
+
+      await expect(failedLogin(service, 'pass')).resolves.toEqual(new UnauthorizedException('Invalid credentials').getResponse());
+      expect(sessions.issue).not.toHaveBeenCalled();
     });
 
     it('clears failed login state after successful authentication', async () => {
@@ -594,7 +614,9 @@ describe('AuthService', () => {
 
       await service.login({ username: 'jdoe', password: 'pass' }, reply);
 
-      expect((db as unknown as Record<string, vi.Mock>).set).toHaveBeenCalledWith({ failedLoginAttempts: 0, lockedUntil: null });
+      expect((db as unknown as Record<string, vi.Mock>).set).toHaveBeenCalledWith(
+        expect.objectContaining({ failedLoginAttempts: 0, lockedUntil: null }),
+      );
       expect((reply as unknown as { setCookie: vi.Mock }).setCookie).toHaveBeenCalled();
     });
 

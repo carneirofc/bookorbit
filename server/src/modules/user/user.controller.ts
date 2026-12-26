@@ -205,6 +205,7 @@ export class UserController {
   }
 
   @Post('shared')
+  @InteractiveOnly()
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
     action: AuditAction.UserCreate,
@@ -226,6 +227,7 @@ export class UserController {
   }
 
   @Patch(':id')
+  @InteractiveOnly()
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
     action: AuditAction.UserUpdate,

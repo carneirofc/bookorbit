@@ -342,6 +342,27 @@ describe('KoreaderAuthGuard', () => {
     expect(mockCompare).toHaveBeenCalledWith('wrong-secret', 'bcrypt-hash');
   });
 
+  it('runs one bcrypt check at a time when guesses arrive together and no md5 is stored', async () => {
+    mockRequest.headers['x-auth-user'] = 'alice';
+    mockRequest.headers['x-auth-key'] = 'wrong-secret';
+    mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUser({ passwordMd5: null }));
+    const compareAsync: (incoming: string, hashed: string) => Promise<boolean> = compare;
+    let running = 0;
+    let mostAtOnce = 0;
+    vi.mocked(compareAsync).mockImplementation(async () => {
+      running += 1;
+      mostAtOnce = Math.max(mostAtOnce, running);
+      await new Promise((resolve) => setImmediate(resolve));
+      running -= 1;
+      return false;
+    });
+
+    await Promise.allSettled(Array.from({ length: 10 }, () => guard.canActivate(mockContext as ExecutionContext)));
+
+    expect(mockCompare).toHaveBeenCalledTimes(10);
+    expect(mostAtOnce).toBe(1);
+  });
+
   it('returns 429 with Retry-After after 5 failed attempts for a (clientIp, username) pair and skips DB work', async () => {
     vi.useFakeTimers();
     mockRequest.headers['x-auth-user'] = 'alice';

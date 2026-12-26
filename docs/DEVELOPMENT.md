@@ -254,6 +254,10 @@ With Docker bridge networking, keep `HOST` unset and set `APP_PORT=127.0.0.1:300
 
 `TRUST_PROXY` lists the reverse proxies whose `X-Forwarded-For` header the server believes. It takes a comma-separated list of IP addresses, CIDR ranges and the names in the default, or `true` / `false`; numeric hop counts are rejected at startup. The default covers a proxy on the same host or a Docker network. Avoid `true`, which lets any client choose its own address. The proxy must also pass on the real client address. Otherwise all visitors share the proxy's address, the sign-in limits count them together, and one person's failed attempts can lock out others.
 
+With `NODE_ENV=production` the server answers `403` to a browser request that changes something when the page that sent it is not its own, because a page on a sibling subdomain can send the session cookie along. The server's own pages are those at the address the browser is using, at `APP_URL` and at `CLIENT_URL`. Requests with an API key or a bearer token, and apps and e-readers, which do not name a sending page, are not affected. If sign-in answers `403` with "Cross-origin request refused", the proxy changes the `Host` header and `APP_URL` is not the address in the browser: correct `APP_URL`, or let the proxy pass the original host.
+
+`AUTH_SESSION_MAX_AGE` sets how long after signing in a session ends, however often it is used: a whole number followed by `s`, `m`, `h` or `d`, such as `30d`. Signing in again starts a new session. Unset or blank, a session lasts as long as it is used at least once every `JWT_REFRESH_EXPIRES_IN`. The limit applies to existing sessions too, so setting it signs out everybody whose session is already older.
+
 ---
 
 ## Database

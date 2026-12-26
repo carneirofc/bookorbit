@@ -152,6 +152,7 @@ export class AuthController {
     return this.authService.resetPassword(dto, req.ip);
   }
 
+  @Throttle({ default: { limit: 5, ttl: ONE_MINUTE_MS } })
   @Post('change-password')
   @HttpCode(HttpStatus.NO_CONTENT)
   @AllowDefaultPassword()
@@ -211,6 +212,7 @@ export class AuthController {
     return this.oidcService.getLinkedIdentities(user.id);
   }
 
+  @Throttle({ default: { limit: 5, ttl: ONE_MINUTE_MS } })
   @Delete('oidc/identities/:providerId')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ForbidPermission(Permission.DemoRestricted, 'Demo-restricted account cannot edit account settings')

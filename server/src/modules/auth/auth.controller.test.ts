@@ -152,6 +152,8 @@ describe('AuthController', () => {
       [AuthController.prototype.login, 5, 60_000],
       [AuthController.prototype.forgotPassword, 3, 3_600_000],
       [AuthController.prototype.resetPassword, 5, 60_000],
+      [AuthController.prototype.changePassword, 5, 60_000],
+      [AuthController.prototype.oidcUnlinkIdentity, 5, 60_000],
       [AuthController.prototype.oidcGenerateState, 10, 60_000],
       [AuthController.prototype.oidcCallback, 5, 60_000],
       [AuthController.prototype.oidcGenerateLinkState, 5, 60_000],

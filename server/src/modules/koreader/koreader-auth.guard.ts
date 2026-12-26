@@ -8,7 +8,6 @@ import {
   Logger,
   UnauthorizedException,
 } from '@nestjs/common';
-import { compare } from 'bcryptjs';
 import { createHash, timingSafeEqual } from 'crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
@@ -16,6 +15,7 @@ import { Permission } from '@bookorbit/types';
 import type { RequestUser } from '../../common/types/request-user';
 import { PermissionService } from '../../common/services/permission.service';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { checkPassword } from '../../common/utils/password-check.utils';
 import { AuthService } from '../auth/auth.service';
 import { KoreaderAuthFailureLimiter } from './koreader-auth-failure-limiter';
 import { KoreaderRepository } from './koreader.repository';
@@ -107,7 +107,7 @@ export class KoreaderAuthGuard implements CanActivate {
       return this.matchesMd5(incoming, md5Hash);
     }
 
-    return compare(incoming, bcryptHash);
+    return checkPassword(incoming, bcryptHash);
   }
 
   private verifyUnknownUser(incoming: string): false {
