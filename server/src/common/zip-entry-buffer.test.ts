@@ -1,3 +1,4 @@
+import { UnprocessableEntityException } from '@nestjs/common';
 import { mkdtemp, readdir, readlink, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -75,6 +76,12 @@ describe('zip-entry-buffer', () => {
     const dense = '<b/>'.repeat(MARKUP_MAX_TAGS + 1);
 
     await expect(readZipMarkup(await openEntry(dense), dense.length)).rejects.toBeInstanceOf(ZipEntryLimitError);
+  });
+
+  it('blames the file, not the server, when a request asks for a refused entry', async () => {
+    const refusal: unknown = await readZipEntry(await openEntry(Buffer.alloc(LIMIT + 1)), LIMIT).catch((error: unknown) => error);
+
+    expect(refusal).toBeInstanceOf(UnprocessableEntityException);
   });
 
   it('accepts markup up to the tag limit', async () => {

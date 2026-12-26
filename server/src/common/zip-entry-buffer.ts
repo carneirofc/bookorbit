@@ -1,3 +1,4 @@
+import { UnprocessableEntityException } from '@nestjs/common';
 import type { Readable } from 'stream';
 import type * as unzipper from 'unzipper';
 
@@ -15,7 +16,7 @@ export const MARKUP_MAX_TAGS = 300_000;
 
 type ZipEntry = Pick<unzipper.File, 'path' | 'uncompressedSize' | 'stream'>;
 
-export class ZipEntryLimitError extends Error {}
+export class ZipEntryLimitError extends UnprocessableEntityException {}
 
 export async function readZipEntry(entry: ZipEntry, maxBytes: number): Promise<Buffer> {
   if (entry.uncompressedSize > maxBytes) throw byteLimitError(entry, maxBytes);
