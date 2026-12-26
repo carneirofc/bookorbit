@@ -177,13 +177,14 @@ export class MissingResourcesService {
     const event = 'maintenance.clean_broken_covers';
     const startedAt = Date.now();
     const record = this.requireCompletedSweep(user);
-    const libraryIds = await this.libraryService.findAccessibleLibraryIds(user);
+    const visibleLibraryIds = await this.libraryService.findAccessibleLibraryIds(user);
+    const editableLibraryIds = await this.libraryService.findEditableLibraryIds(user);
+    const viewOnlyLibraryIds = visibleLibraryIds.filter((libraryId) => !editableLibraryIds.includes(libraryId));
     const requestedIds = dto.all ? record.brokenCoverBookIds.slice(0, MAX_CLEANUP_IDS) : this.requireBookIds(dto);
     const known = new Set(record.brokenCoverBookIds);
-    const candidates = await this.repo.filterBookIdsWithCoverSource(
-      requestedIds.filter((bookId) => known.has(bookId)),
-      libraryIds,
-    );
+    const reportedIds = requestedIds.filter((bookId) => known.has(bookId));
+    const candidates = await this.repo.filterBookIdsWithCoverSource(reportedIds, editableLibraryIds);
+    const viewOnlyIds = new Set(await this.repo.filterBookIdsWithCoverSource(reportedIds, viewOnlyLibraryIds));
 
     this.logger.log(
       `[${event}] [start] userId=${user.id} requested=${requestedIds.length} candidates=${candidates.length} - broken cover cleanup started`,
@@ -201,7 +202,7 @@ export class MissingResourcesService {
       for (let index = 0; index < legacyBroken.length; index += DELETE_BATCH_SIZE) {
         cleaned += await this.repo.clearCoverSource(legacyBroken.slice(index, index + DELETE_BATCH_SIZE));
       }
-      const handled = new Set(requestedIds);
+      const handled = new Set(requestedIds.filter((bookId) => !viewOnlyIds.has(bookId)));
       record.brokenCoverBookIds = record.brokenCoverBookIds.filter((bookId) => !handled.has(bookId));
       record.brokenCoverCount = Math.max(0, record.brokenCoverCount - cleaned);
       this.logger.log(
