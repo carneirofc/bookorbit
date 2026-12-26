@@ -30,13 +30,6 @@ export class OidcGroupMappingService {
       const providerMappings = await tx.query.oidcGroupMappings.findMany({
         where: eq(schema.oidcGroupMappings.providerId, providerId),
       });
-      if (providerMappings.length === 0) {
-        // No mappings for this provider - clean up any stale grants
-        await tx
-          .delete(schema.oidcPermissionGrants)
-          .where(and(eq(schema.oidcPermissionGrants.userId, userId), eq(schema.oidcPermissionGrants.providerId, providerId)));
-        return;
-      }
 
       // Desired permissions based on user's groups and this provider's mappings
       const desired = new Set(
@@ -78,8 +71,8 @@ export class OidcGroupMappingService {
       const effectiveOidcPerms = new Set(allGrants.map((g) => g.permissionName));
 
       // All OIDC-managed permission names (from all providers)
-      const allMappings = await tx.query.oidcGroupMappings.findMany();
-      const allOidcPermissions = new Set(allMappings.map((m) => m.permissionName).filter(Boolean) as string[]);
+      const allMappings = providerMappings.length > 0 ? await tx.query.oidcGroupMappings.findMany() : [];
+      const allOidcPermissions = new Set([...toRemove, ...allMappings.map((m) => m.permissionName)]);
 
       // Current user permissions
       const currentUserPerms = await tx.query.userPermissions.findMany({
@@ -114,6 +107,10 @@ export class OidcGroupMappingService {
 
   async removeProviderGrants(userId: number, providerId: number): Promise<void> {
     await this.db.transaction(async (tx) => {
+      const withdrawnGrants = await tx.query.oidcPermissionGrants.findMany({
+        where: and(eq(schema.oidcPermissionGrants.userId, userId), eq(schema.oidcPermissionGrants.providerId, providerId)),
+      });
+
       // Remove grants from this provider
       await tx
         .delete(schema.oidcPermissionGrants)
@@ -127,7 +124,7 @@ export class OidcGroupMappingService {
 
       // Get all OIDC-managed permission names
       const allMappings = await tx.query.oidcGroupMappings.findMany();
-      const allOidcPermissions = new Set(allMappings.map((m) => m.permissionName).filter(Boolean) as string[]);
+      const allOidcPermissions = new Set([...withdrawnGrants, ...allMappings].map((source) => source.permissionName));
 
       // Remove user permissions that were OIDC-managed but no longer granted
       const currentUserPerms = await tx.query.userPermissions.findMany({

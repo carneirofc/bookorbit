@@ -1,3 +1,4 @@
+import * as schema from '../../../db/schema';
 import { OidcGroupMappingService } from './oidc-group-mapping.service';
 
 function makeTx() {
@@ -95,5 +96,55 @@ describe('OidcGroupMappingService', () => {
     // Provider grants unchanged, user perms unchanged
     // insert may be called for onConflictDoNothing but no new values
     expect(db.tx.delete).not.toHaveBeenCalled();
+  });
+
+  describe('withdrawing a permission whose mapping is gone', () => {
+    const grant = { userId: 42, providerId: 1, permissionName: 'manage_users' };
+
+    beforeEach(() => {
+      db.tx.query.oidcPermissionGrants.findMany.mockResolvedValueOnce([grant]);
+      db.tx.query.userPermissions.findMany.mockResolvedValue([{ userId: 42, permissionName: 'manage_users' }]);
+    });
+
+    it('removes it when the last mapping of the provider was deleted', async () => {
+      await service.syncUserGroups(42, 1, ['admins']);
+
+      expect(db.tx.delete).toHaveBeenCalledWith(schema.oidcPermissionGrants);
+      expect(db.tx.delete).toHaveBeenCalledWith(schema.userPermissions);
+    });
+
+    it('removes it when the mapping now names another permission', async () => {
+      db.tx.query.oidcGroupMappings.findMany.mockResolvedValue([{ oidcGroupClaim: 'admins', permissionName: 'library_download', providerId: 1 }]);
+
+      await service.syncUserGroups(42, 1, ['admins']);
+
+      expect(db.tx.delete).toHaveBeenCalledWith(schema.userPermissions);
+    });
+
+    it('removes it when the identity is unlinked', async () => {
+      await service.removeProviderGrants(42, 1);
+
+      expect(db.tx.delete).toHaveBeenCalledWith(schema.userPermissions);
+    });
+
+    it('keeps it while another provider still grants it', async () => {
+      db.tx.query.oidcPermissionGrants.findMany.mockResolvedValue([{ ...grant, providerId: 2 }]);
+
+      await service.syncUserGroups(42, 1, ['admins']);
+
+      expect(db.tx.delete).toHaveBeenCalledWith(schema.oidcPermissionGrants);
+      expect(db.tx.delete).not.toHaveBeenCalledWith(schema.userPermissions);
+    });
+  });
+
+  it('leaves a permission given by hand alone when the provider has no mappings, although another provider maps it', async () => {
+    db.tx.query.oidcGroupMappings.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ oidcGroupClaim: 'admins', permissionName: 'manage_users', providerId: 2 }]);
+    db.tx.query.userPermissions.findMany.mockResolvedValue([{ userId: 42, permissionName: 'manage_users' }]);
+
+    await service.syncUserGroups(42, 1, []);
+
+    expect(db.tx.delete).not.toHaveBeenCalledWith(schema.userPermissions);
   });
 });

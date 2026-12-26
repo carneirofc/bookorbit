@@ -696,6 +696,54 @@ describe('App settings OIDC contract (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, (
       expectError(reusedState, 401, 'Your login session expired');
     });
 
+    it('withdraws a permission at the next sign-in once the mapping that granted it is deleted', async () => {
+      const suffix = randomUUID().replace(/-/g, '');
+      await putOidcConfig(ctx, buildOidcConfig());
+      const mapping = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/app-settings/oidc/providers/${DEFAULT_SLUG}/group-mappings`,
+        headers: authHeader(ctx.adminToken),
+        payload: { oidcGroupClaim: `staff-${suffix}`, permissionName: Permission.KoboSync },
+      });
+      expect(mapping.statusCode).toBe(201);
+
+      const signIn = async () => {
+        ctx.oidcTokenValidatorMock.validateIdToken.mockResolvedValueOnce({
+          sub: `oidc-mapped-subject-${suffix}`,
+          preferred_username: `oidc-mapped-${suffix}`,
+          email: `oidc-mapped-${suffix}@example.com`,
+          groups: [`staff-${suffix}`],
+        });
+        const response = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/oidc/callback',
+          payload: {
+            code: 'authorization-code-mapped',
+            codeVerifier: 'verifier-mapped',
+            redirectUri: 'http://localhost:6263/oauth2-callback',
+            nonce: 'nonce-mapped',
+            state: await issueState(ctx.app, DEFAULT_SLUG),
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        const { user } = response.json() as { user: { id: number } };
+        const permissions = await ctx.db.query.userPermissions.findMany({ where: eq(schema.userPermissions.userId, user.id) });
+        return permissions.map((row) => row.permissionName);
+      };
+
+      expect(await signIn()).toEqual([Permission.KoboSync]);
+
+      const { id } = mapping.json() as { id: number };
+      const deleted = await ctx.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/app-settings/oidc/providers/${DEFAULT_SLUG}/group-mappings/${id}`,
+        headers: authHeader(ctx.adminToken),
+      });
+      expect(deleted.statusCode).toBe(204);
+
+      expect(await signIn()).toEqual([]);
+    });
+
     it('links an existing local user and backchannel logout revokes active sessions only for the matched OIDC identity', async () => {
       const suffix = randomUUID().replace(/-/g, '');
       const linkedUser = await createLocalUser(ctx.db, {
