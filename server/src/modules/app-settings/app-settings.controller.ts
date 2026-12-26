@@ -171,8 +171,8 @@ export class AppSettingsController {
     resource: AuditResource.AppSettings,
     description: 'Updated starting permissions for admin-created accounts',
   })
-  setStartingPermissions(@Body() dto: UpdateStartingPermissionsDto) {
-    return this.appSettingsService.setStartingPermissions(dto.permissionNames);
+  setStartingPermissions(@Body() dto: UpdateStartingPermissionsDto, @CurrentUser() user: RequestUser) {
+    return this.appSettingsService.setStartingPermissions(dto.permissionNames, user);
   }
 
   @Get('default-library-access')

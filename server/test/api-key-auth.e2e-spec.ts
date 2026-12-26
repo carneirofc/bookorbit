@@ -526,9 +526,18 @@ describe('API key authentication (e2e)', () => {
 
   describe('administration', () => {
     it('lets a user manager issue, list and revoke keys for someone who may hold them, suspended included', async () => {
-      const manager = await createUser({ permissions: [Permission.ManageUsers] });
+      const manager = await createUser({ permissions: [Permission.ManageUsers, Permission.ApiKeys] });
       const target = await createUser({ permissions: [Permission.ApiKeys] });
       const outsider = await createUser();
+      const privileged = await createUser({ permissions: [Permission.ApiKeys, Permission.ManageAppSettings] });
+
+      const beyondManager = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/users/${privileged.id}/api-keys`,
+        headers: bearer(manager.token),
+        payload: { name: 'Borrowed account' },
+      });
+      expect(beyondManager.statusCode).toBe(403);
 
       const refused = await ctx.app.inject({
         method: 'POST',

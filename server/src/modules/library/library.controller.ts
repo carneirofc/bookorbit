@@ -110,8 +110,8 @@ export class LibraryController {
     getResourceId: (_, res: unknown) => (res as { id?: number })?.id,
     description: (_, res: unknown) => `Created library '${(res as { name?: string })?.name ?? 'unknown'}'`,
   })
-  create(@Body() dto: CreateLibraryDto) {
-    return this.libraryService.create(dto);
+  create(@Body() dto: CreateLibraryDto, @CurrentUser() user: RequestUser) {
+    return this.libraryService.createFor(dto, user);
   }
 
   @Patch(':id')
@@ -272,8 +272,8 @@ export class LibraryController {
     getResourceId: (req) => parseInt(req.params['libraryId'] as string, 10),
     description: (req) => `Granted library #${req.params['libraryId']} access to user #${(req.body as { userId?: number })?.userId}`,
   })
-  grantAccess(@Param('libraryId', ParseIntPipe) libraryId: number, @Body() dto: GrantLibraryAccessDto) {
-    return this.libraryService.grantAccess(libraryId, dto);
+  grantAccess(@Param('libraryId', ParseIntPipe) libraryId: number, @Body() dto: GrantLibraryAccessDto, @CurrentUser() user: RequestUser) {
+    return this.libraryService.grantAccess(libraryId, dto, user);
   }
 
   @Patch(':libraryId/access/:userId')
@@ -289,8 +289,9 @@ export class LibraryController {
     @Param('libraryId', ParseIntPipe) libraryId: number,
     @Param('userId', ParseIntPipe) userId: number,
     @Body() dto: UpdateLibraryAccessDto,
+    @CurrentUser() user: RequestUser,
   ) {
-    return this.libraryService.updateAccess(libraryId, userId, dto.accessLevel);
+    return this.libraryService.updateAccess(libraryId, userId, dto.accessLevel, user);
   }
 
   @Delete(':libraryId/access/:userId')

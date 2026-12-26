@@ -1,4 +1,4 @@
-import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 import {
@@ -7,6 +7,7 @@ import {
   DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE,
   DEFAULT_UPLOAD_PATTERN_BOOK_PER_FOLDER,
   type MetadataScoreWeights,
+  Permission,
 } from '@bookorbit/types';
 
 vi.mock('../../common/utils/ssrf.utils', () => ({
@@ -341,6 +342,24 @@ describe('AppSettingsService', () => {
 
       expect(result).toEqual({ libraryIds: [2, 4] });
       expect(repo.upsert).toHaveBeenCalledWith('default_library_access', JSON.stringify({ libraryIds: [2, 4] }));
+    });
+
+    it('lets a user manager add only starting permissions they hold, and keep the ones already set', async () => {
+      const manager = { isSuperuser: false, permissions: [Permission.ManageUsers, Permission.LibraryDownload] };
+      repo.findByKey.mockResolvedValue({ key: 'starting_permissions', value: JSON.stringify([Permission.KoboSync]) });
+
+      await expect(service.setStartingPermissions([Permission.KoboSync, Permission.ManageAppSettings], manager)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(repo.upsert).not.toHaveBeenCalled();
+
+      await expect(service.setStartingPermissions([Permission.KoboSync, Permission.LibraryDownload], manager)).resolves.toEqual([
+        Permission.KoboSync,
+        Permission.LibraryDownload,
+      ]);
+      await expect(service.setStartingPermissions([Permission.ManageAppSettings], { isSuperuser: true, permissions: [] })).resolves.toEqual([
+        Permission.ManageAppSettings,
+      ]);
     });
 
     it('rejects unknown default library IDs', async () => {

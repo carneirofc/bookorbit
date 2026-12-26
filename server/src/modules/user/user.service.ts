@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Inject, Inj
 import type { ConfigType } from '@nestjs/config';
 import { hash } from 'bcryptjs';
 import { randomBytes } from 'crypto';
-import { Permission } from '@bookorbit/types';
+import { Permission, permissionsBeyond, withRequiredPermissions } from '@bookorbit/types';
 import type { PasswordResetLink, ProvisioningMethod, UserAttentionResponse, UserLibraryGrant, UserListSummary, UserSettings } from '@bookorbit/types';
 
 import type { RequestUser } from '../../common/types/request-user';
@@ -137,8 +137,9 @@ export class UserService {
     return user;
   }
 
-  async createUser(dto: CreateUserDto) {
+  async createUser(dto: CreateUserDto, requestingUser: RequestUser) {
     this.authenticationPolicy.assertPasswordLoginEnabled();
+    await this.assertCanCreateWith(requestingUser, dto.permissionNames ?? []);
     const { resetToken, ...user } = await this.createManagedAccount(dto, false);
     return { ...user, ...this.formatResetLink(resetToken!) };
   }
@@ -187,6 +188,10 @@ export class UserService {
 
     if (target.isSuperuser && !requestingUser.isSuperuser) {
       throw new ForbiddenException('Only administrators can edit administrator accounts');
+    }
+
+    if (dto.email !== undefined && dto.email !== target.email) {
+      this.assertNotMorePrivileged(requestingUser, target, 'Only administrators can change the email of an account with permissions you do not hold');
     }
 
     if (dto.email !== undefined && dto.email !== null) {
@@ -374,6 +379,11 @@ export class UserService {
     }
 
     const permissionNames = this.uniquePermissions(dto.permissionNames);
+    const kept = new Set(target.permissions);
+    this.assertCanGrant(
+      requestingUser,
+      withRequiredPermissions(permissionNames).filter((name) => !kept.has(name)),
+    );
     await this.userRepo.setPermissions(targetUserId, permissionNames);
   }
 
@@ -413,6 +423,7 @@ export class UserService {
     if (target.isSuperuser && !requestingUser.isSuperuser) {
       throw new ForbiddenException('Only administrators can edit administrator accounts');
     }
+    this.assertNotOwnAccess(targetUserId, requestingUser, 'Only administrators can change their own library access');
 
     const normalizedLibraryIds = this.uniqueIds(libraryIds);
     await this.assertKnownLibraryIds(normalizedLibraryIds);
@@ -421,6 +432,11 @@ export class UserService {
 
   async adminResetPassword(targetUserId: number, requestingUser: RequestUser) {
     this.authenticationPolicy.assertPasswordLoginEnabled();
+    this.assertNotMorePrivileged(
+      requestingUser,
+      await this.findById(targetUserId),
+      'Only administrators can reset the password of an account with permissions you do not hold',
+    );
     const invitationMinutes = await this.appSettingsService.getInvitationLifetimeMinutes();
     const token = await this.userRepo.generateResetToken(targetUserId, (target) => {
       if (target.isSuperuser && !requestingUser.isSuperuser) {
@@ -534,6 +550,7 @@ export class UserService {
     if (target.isSuperuser) {
       throw new BadRequestException('Content filters cannot be applied to administrators');
     }
+    this.assertNotOwnAccess(targetUserId, requestingUser, 'Only administrators can change their own content filters');
     const filters = {
       includeTagIds: dto.includeTagIds ?? [],
       excludeTagIds: dto.excludeTagIds ?? [],
@@ -545,6 +562,30 @@ export class UserService {
     if (dto.seeOwnRequestedBooks !== undefined) {
       await this.userRepo.update(targetUserId, { seeOwnRequestedBooks: dto.seeOwnRequestedBooks });
     }
+  }
+
+  /** New accounts may also be given what the administrator lets every new account start with. */
+  private async assertCanCreateWith(requestingUser: RequestUser, permissionNames: Permission[]): Promise<void> {
+    if (permissionsBeyond(requestingUser, permissionNames).length === 0) return;
+    const starting = new Set(withRequiredPermissions(await this.appSettingsService.getStartingPermissions()));
+    this.assertCanGrant(
+      requestingUser,
+      withRequiredPermissions(permissionNames).filter((name) => !starting.has(name)),
+    );
+  }
+
+  private assertCanGrant(requestingUser: RequestUser, permissionNames: Permission[]): void {
+    const beyond = permissionsBeyond(requestingUser, permissionNames);
+    if (beyond.length > 0) throw new ForbiddenException(`You can only grant permissions you hold yourself. Missing: ${beyond.join(', ')}`);
+  }
+
+  /** Taking over an account hands its permissions to whoever did it, so it is held to the rule granting them is. */
+  private assertNotMorePrivileged(requestingUser: RequestUser, target: Pick<RequestUser, 'permissions'>, refusal: string): void {
+    if (permissionsBeyond(requestingUser, target.permissions).length > 0) throw new ForbiddenException(refusal);
+  }
+
+  private assertNotOwnAccess(targetUserId: number, requestingUser: RequestUser, refusal: string): void {
+    if (targetUserId === requestingUser.id && !requestingUser.isSuperuser) throw new ForbiddenException(refusal);
   }
 
   private canManageUsers(user: RequestUser): boolean {

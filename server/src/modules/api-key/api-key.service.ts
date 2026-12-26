@@ -4,6 +4,7 @@ import {
   API_KEY_GRANTABLE_PERMISSIONS,
   API_KEY_MAX_ACTIVE_PER_USER,
   Permission,
+  permissionsBeyond,
   type ApiKeyAccess,
   type ApiKeyAudience,
   type ApiKeyErrorCode,
@@ -150,6 +151,17 @@ export class ApiKeyService {
       throw new ForbiddenException("Only administrators can manage an administrator's API keys");
     }
     return target;
+  }
+
+  /**
+   * A key acts as its owner, so issuing one is held to more than seeing or revoking it: a manager
+   * gets no key for an account that holds permissions they do not.
+   */
+  async assertCanIssueKeyFor(actor: RequestUser, targetUserId: number): Promise<void> {
+    const target = await this.assertCanManageKeysOf(actor, targetUserId);
+    if (permissionsBeyond(actor, target.permissions).length > 0) {
+      throw new ForbiddenException('Only administrators can issue a key for an account with permissions you do not hold');
+    }
   }
 
   /** Deletes keys revoked or expired more than the retention period ago, in bounded batches. */

@@ -21,6 +21,8 @@ function reqUser(overrides: Partial<{ id: number; isSuperuser: boolean; permissi
   } as any;
 }
 
+const administrator = reqUser({ id: 99, isSuperuser: true });
+
 describe('UserService', () => {
   const userRepo = {
     findByUsernameExact: vi.fn(),
@@ -60,6 +62,7 @@ describe('UserService', () => {
   const appSettingsService = {
     getInvitationLifetimeMinutes: vi.fn(),
     getDefaultLibraryAccessLibraryIds: vi.fn(),
+    getStartingPermissions: vi.fn(),
   };
   const userStatistics = {
     rebuildDailyStatsForUser: vi.fn(),
@@ -90,6 +93,7 @@ describe('UserService', () => {
     appConfiguration.appUrl = 'https://app.example.com';
     appSettingsService.getInvitationLifetimeMinutes.mockResolvedValue(1440);
     appSettingsService.getDefaultLibraryAccessLibraryIds.mockResolvedValue([]);
+    appSettingsService.getStartingPermissions.mockResolvedValue([]);
 
     userRepo.createManagedAccount.mockResolvedValue({ id: 10, username: 'newuser', name: 'New User', resetToken: issuedToken });
     userRepo.create.mockResolvedValue({ id: 10, username: 'newuser', name: 'New User' });
@@ -105,7 +109,7 @@ describe('UserService', () => {
   it('createUser rejects duplicate usernames', async () => {
     userRepo.findByUsernameIgnoreCase.mockResolvedValue({ id: 2 });
 
-    await expect(service.createUser({ username: 'taken', name: 'Name', email: 'taken@example.com' } as any)).rejects.toBeInstanceOf(
+    await expect(service.createUser({ username: 'taken', name: 'Name', email: 'taken@example.com' } as any, administrator)).rejects.toBeInstanceOf(
       ConflictException,
     );
   });
@@ -144,7 +148,7 @@ describe('UserService', () => {
     userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
     userRepo.findByEmail.mockResolvedValue({ id: 3 });
 
-    await expect(service.createUser({ username: 'newuser', name: 'Name', email: 'taken@example.com' } as any)).rejects.toBeInstanceOf(
+    await expect(service.createUser({ username: 'newuser', name: 'Name', email: 'taken@example.com' } as any, administrator)).rejects.toBeInstanceOf(
       ConflictException,
     );
   });
@@ -152,13 +156,16 @@ describe('UserService', () => {
   it('createUser creates user, deduplicates permission/library lists, and returns reset URL', async () => {
     userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
 
-    const result = await service.createUser({
-      username: 'newuser',
-      name: 'New User',
-      email: 'x@y.com',
-      permissionNames: [Permission.LibraryDownload, Permission.KoboSync, Permission.LibraryDownload],
-      libraryIds: [3, 5, 3],
-    } as any);
+    const result = await service.createUser(
+      {
+        username: 'newuser',
+        name: 'New User',
+        email: 'x@y.com',
+        permissionNames: [Permission.LibraryDownload, Permission.KoboSync, Permission.LibraryDownload],
+        libraryIds: [3, 5, 3],
+      } as any,
+      administrator,
+    );
 
     expect(userRepo.createManagedAccount).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -182,16 +189,34 @@ describe('UserService', () => {
     });
   });
 
+  it('createUser lets a manager hand on only permissions they hold or the configured starting ones', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers, Permission.LibraryDownload] });
+    const account = (permissionNames: Permission[]) => ({ username: 'newuser', name: 'New User', email: 'x@y.com', permissionNames }) as any;
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
+    appSettingsService.getStartingPermissions.mockResolvedValue([Permission.KoboSync]);
+
+    await expect(service.createUser(account([Permission.LibraryDownload, Permission.ManageAppSettings]), manager)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(userRepo.createManagedAccount).not.toHaveBeenCalled();
+
+    await service.createUser(account([Permission.LibraryDownload, Permission.KoboSync, Permission.DemoRestricted]), manager);
+    expect(userRepo.createManagedAccount).toHaveBeenCalledOnce();
+  });
+
   it('createUser applies default library access when libraries are omitted', async () => {
     userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
     appSettingsService.getDefaultLibraryAccessLibraryIds.mockResolvedValue([2, 4]);
 
-    await service.createUser({
-      username: 'newuser',
-      name: 'New User',
-      email: 'x@y.com',
-      permissionNames: [],
-    } as any);
+    await service.createUser(
+      {
+        username: 'newuser',
+        name: 'New User',
+        email: 'x@y.com',
+        permissionNames: [],
+      } as any,
+      administrator,
+    );
 
     expect(userRepo.createManagedAccount).toHaveBeenCalledWith(expect.anything(), [], [2, 4], undefined, 1440);
   });
@@ -210,25 +235,31 @@ describe('UserService', () => {
     userRepo.findExistingLibraryIds.mockResolvedValue([7]);
 
     await expect(
-      service.createUser({
-        username: 'newuser',
-        name: 'New User',
-        email: 'x@y.com',
-        libraryIds: [7, 9],
-      } as any),
+      service.createUser(
+        {
+          username: 'newuser',
+          name: 'New User',
+          email: 'x@y.com',
+          libraryIds: [7, 9],
+        } as any,
+        administrator,
+      ),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('createUser skips permission/library writes when lists are empty', async () => {
     userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
 
-    const result = await service.createUser({
-      username: 'newuser',
-      name: 'New User',
-      email: 'new@example.com',
-      permissionNames: [],
-      libraryIds: [],
-    } as any);
+    const result = await service.createUser(
+      {
+        username: 'newuser',
+        name: 'New User',
+        email: 'new@example.com',
+        permissionNames: [],
+        libraryIds: [],
+      } as any,
+      administrator,
+    );
 
     expect(userRepo.createManagedAccount).toHaveBeenCalledWith(expect.anything(), [], [], undefined, 1440);
     expect(result.resetUrl).toBe('https://app.example.com/reset-password?token=reset-token');
@@ -269,6 +300,31 @@ describe('UserService', () => {
     userRepo.findByEmail.mockResolvedValue({ id: 9 });
 
     await expect(service.updateUser(2, { email: 'dup@example.com' }, reqUser({ isSuperuser: true }))).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('updateUser keeps a manager from changing the email of an account that holds more than they do', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers] });
+    userRepo.findByIdWithPermissions.mockResolvedValue({
+      id: 2,
+      isSuperuser: false,
+      email: 'old@example.com',
+      permissions: [Permission.ManageAppSettings],
+    });
+
+    await expect(service.updateUser(2, { email: 'mine@example.com' }, manager)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userRepo.updateManagedUser).not.toHaveBeenCalled();
+
+    await service.updateUser(2, { name: 'New name', email: 'old@example.com' }, manager);
+    expect(userRepo.updateManagedUser).toHaveBeenCalledOnce();
+  });
+
+  it('updateUser lets a manager change the email of an account that holds no more than they do', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers, Permission.LibraryDownload] });
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, email: null, permissions: [Permission.LibraryDownload] });
+
+    await service.updateUser(2, { email: 'new@example.com' }, manager);
+
+    expect(userRepo.updateManagedUser).toHaveBeenCalledOnce();
   });
 
   it('updateUser throws if repository update returns null after checks', async () => {
@@ -598,6 +654,21 @@ describe('UserService', () => {
     expect(userRepo.setPermissions).toHaveBeenCalledWith(2, [Permission.LibraryDownload, Permission.KoboSync]);
   });
 
+  it('setPermissions lets a manager grant only what they hold, and keep what the account already has', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers, Permission.LibraryDownload] });
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, permissions: [Permission.ManageAppSettings] });
+
+    await expect(service.setPermissions(2, { permissionNames: [Permission.ManageLibraries] }, manager)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.setPermissions(2, { permissionNames: [Permission.BookRequestSelfFulfill] }, manager)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(userRepo.setPermissions).not.toHaveBeenCalled();
+
+    const kept = [Permission.ManageAppSettings, Permission.LibraryDownload];
+    await service.setPermissions(2, { permissionNames: kept }, manager);
+    expect(userRepo.setPermissions).toHaveBeenCalledWith(2, kept);
+  });
+
   it('setSuperuser blocks non-superuser from changing superuser status', async () => {
     await expect(service.setSuperuser(2, true, reqUser())).rejects.toBeInstanceOf(ForbiddenException);
   });
@@ -696,6 +767,16 @@ describe('UserService', () => {
     await expect(service.setLibraries(2, [3], reqUser({ isSuperuser: false }))).rejects.toBeInstanceOf(ForbiddenException);
   });
 
+  it('setLibraries keeps a manager from choosing their own libraries but not an administrator', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 1, isSuperuser: false });
+
+    await expect(service.setLibraries(1, [3], reqUser({ id: 1, permissions: [Permission.ManageUsers] }))).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userRepo.replaceLibraries).not.toHaveBeenCalled();
+
+    await service.setLibraries(1, [3], reqUser({ id: 1, isSuperuser: true }));
+    expect(userRepo.replaceLibraries).toHaveBeenCalledWith(1, [3]);
+  });
+
   it('setLibraries deduplicates IDs before replacing access rows', async () => {
     userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false });
     userRepo.findExistingLibraryIds.mockResolvedValue([3, 7]);
@@ -792,6 +873,15 @@ describe('UserService', () => {
     expect(userRepo.update).toHaveBeenCalledWith(5, { seeOwnRequestedBooks: true });
   });
 
+  it('setContentFilters keeps a manager from lifting their own filters', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 1, isSuperuser: false });
+
+    await expect(service.setContentFilters(1, {} as any, reqUser({ id: 1, permissions: [Permission.ManageUsers] }))).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(contentFilterRepo.replaceFilters).not.toHaveBeenCalled();
+  });
+
   it('setContentFilters blocks callers without manage_users from updating filters', async () => {
     await expect(
       service.setContentFilters(5, {} as any, reqUser({ isSuperuser: false, permissions: [Permission.LibraryDownload] })),
@@ -825,12 +915,31 @@ describe('UserService', () => {
     });
   });
 
+  it('adminResetPassword gives a manager no link for an account that holds more than they do', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers, Permission.LibraryDownload] });
+    userRepo.findByIdWithPermissions.mockResolvedValueOnce({ id: 2, isSuperuser: false, permissions: [Permission.ManageAppSettings] });
+
+    await expect(service.adminResetPassword(2, manager)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userRepo.generateResetToken).not.toHaveBeenCalled();
+
+    userRepo.findByIdWithPermissions.mockResolvedValueOnce({ id: 2, isSuperuser: false, permissions: [Permission.LibraryDownload] });
+    await expect(service.adminResetPassword(2, manager)).resolves.toMatchObject({ resetUrl: expect.any(String) });
+  });
+
+  it('adminResetPassword throws when the target user does not exist', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue(null);
+
+    await expect(service.adminResetPassword(2, administrator)).rejects.toBeInstanceOf(NotFoundException);
+  });
+
   it('adminResetPassword forbids non-superuser reset of superuser account', async () => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, permissions: [] });
     userRepo.generateResetToken.mockImplementation((_id, lifetimeFor) => lifetimeFor({ isSuperuser: true, provisioningMethod: 'local' }));
     await expect(service.adminResetPassword(2, reqUser())).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it.each(['oidc', 'shared'])('adminResetPassword rejects %s users', async (provisioningMethod) => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, permissions: [] });
     userRepo.generateResetToken.mockImplementation((_id, lifetimeFor) => lifetimeFor({ provisioningMethod }));
     await expect(service.adminResetPassword(2, reqUser())).rejects.toBeInstanceOf(BadRequestException);
   });
@@ -839,6 +948,7 @@ describe('UserService', () => {
     [true, 1440],
     [false, 15],
   ] as const)('adminResetPassword chooses the lifetime for isDefaultPassword=%s', async (isDefaultPassword, expected) => {
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false, permissions: [] });
     userRepo.generateResetToken.mockImplementation((_id, lifetimeFor) => {
       expect(lifetimeFor({ provisioningMethod: 'local', isDefaultPassword })).toBe(expected);
       return issuedToken;

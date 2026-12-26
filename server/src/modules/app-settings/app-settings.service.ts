@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService, type ConfigType } from '@nestjs/config';
 
 import {
@@ -8,6 +8,7 @@ import {
   INVITATION_LIFETIMES_MINUTES,
   type InvitationLifetimeMinutes,
   Permission,
+  permissionsBeyond,
   withRequiredPermissions,
   RESTRICTIVE_PERMISSIONS,
   type ApiKeySettings,
@@ -39,6 +40,7 @@ import {
   MAX_AUDIT_RETENTION_DAYS,
   type OidcFullConfig,
 } from '../../common/constants/app-settings.constants';
+import type { RequestUser } from '../../common/types/request-user';
 import { ensureSafeUrl } from '../../common/utils/ssrf.utils';
 import { DEFAULT_MAX_UPLOAD_SIZE_MB, HARD_MAX_UPLOAD_SIZE_MB } from '../../common/constants/upload.constants';
 import { AppSettingsRepository } from './app-settings.repository';
@@ -340,8 +342,14 @@ export class AppSettingsService {
     return withRequiredPermissions(allowed.filter((name) => saved.includes(name)));
   }
 
-  async setStartingPermissions(names: Permission[]): Promise<Permission[]> {
+  async setStartingPermissions(names: Permission[], requester: Pick<RequestUser, 'isSuperuser' | 'permissions'>): Promise<Permission[]> {
     const permissions = withRequiredPermissions(names);
+    const current = new Set(await this.getStartingPermissions());
+    const beyond = permissionsBeyond(
+      requester,
+      permissions.filter((name) => !current.has(name)),
+    );
+    if (beyond.length > 0) throw new ForbiddenException(`You can only grant permissions you hold yourself. Missing: ${beyond.join(', ')}`);
     await this.repo.upsert(APP_SETTING_KEYS.STARTING_PERMISSIONS, JSON.stringify(permissions));
     return permissions;
   }

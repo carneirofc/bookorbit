@@ -234,7 +234,8 @@ async function handleResetPassword(userId: number) {
   try {
     const res = await api(`/api/v1/users/${userId}/reset-password`, { method: 'POST' })
     if (!res.ok) {
-      actionError.value = t('adminFeature.usersPage.errors.resetPassword')
+      const body: { message?: string } = await res.json().catch(() => ({}))
+      actionError.value = body.message ?? t('adminFeature.usersPage.errors.resetPassword')
       return
     }
     resetLink.value = await res.json()

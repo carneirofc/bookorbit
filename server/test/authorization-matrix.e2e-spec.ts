@@ -1395,6 +1395,44 @@ describe('Authorization matrix (e2e)', () => {
       expectError(updateOwnPermissions, 409, 'You cannot modify your own permissions');
     });
 
+    it('keeps a user manager from gaining access through the accounts they manage', async () => {
+      const manager = await createUserAndLogin(ctx, { permissions: [Permission.ManageUsers, Permission.ManageLibraries] });
+      const privileged = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });
+      const ordinary = await createUserAndLogin(ctx, { permissions: [] });
+      const asManager = (method: 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) =>
+        ctx.app.inject({ method, url: `/api/v1${url}`, headers: authHeader(manager.accessToken), ...(payload ? { payload } : {}) });
+      const account = (permissionNames: Permission[]) => {
+        const username = `managed-${randomUUID().slice(0, 12)}`;
+        return { username, name: 'Managed', email: `${username}@example.com`, permissionNames };
+      };
+
+      expectError(
+        await asManager('POST', '/users', account([Permission.ManageAppSettings])),
+        403,
+        'You can only grant permissions you hold yourself. Missing: manage_app_settings',
+      );
+      expect((await asManager('PUT', '/app-settings/starting-permissions', { permissionNames: [Permission.ManageAppSettings] })).statusCode).toBe(
+        403,
+      );
+      expect((await asManager('POST', '/users', account([Permission.ManageLibraries]))).statusCode).toBe(201);
+      expect((await asManager('PUT', `/users/${ordinary.userId}/permissions`, { permissionNames: [Permission.ManageAppSettings] })).statusCode).toBe(
+        403,
+      );
+      expect((await asManager('POST', `/users/${privileged.userId}/reset-password`)).statusCode).toBe(403);
+      expect((await asManager('PATCH', `/users/${privileged.userId}`, { email: `${randomUUID()}@example.com` })).statusCode).toBe(403);
+      expect((await asManager('PATCH', `/users/${privileged.userId}`, { name: 'Renamed' })).statusCode).toBe(200);
+      expect((await asManager('PATCH', `/users/${ordinary.userId}`, { email: `${randomUUID()}@example.com` })).statusCode).toBe(200);
+
+      expect((await asManager('PUT', `/users/${manager.userId}/libraries`, { libraryIds: [libraryA.libraryId] })).statusCode).toBe(403);
+      expect((await asManager('PUT', `/users/${manager.userId}/content-filters`, {})).statusCode).toBe(403);
+      expect((await asManager('POST', `/libraries/${libraryA.libraryId}/access`, { userId: manager.userId, accessLevel: 'owner' })).statusCode).toBe(
+        403,
+      );
+      expect(
+        (await asManager('POST', `/libraries/${libraryA.libraryId}/access`, { userId: ordinary.userId, accessLevel: 'viewer' })).statusCode,
+      ).toBe(201);
+    });
+
     it('enforces author mutation visibility and superuser rules', async () => {
       const hiddenAuthor = await ctx.app.inject({
         method: 'PATCH',

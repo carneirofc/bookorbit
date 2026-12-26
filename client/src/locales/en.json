@@ -6043,10 +6043,13 @@
       "lockedHint": "Too many failed sign-in attempts. Unlock from the users list.",
       "usernameFixedHint": "Usernames cannot be changed.",
       "emailHint": "Used for password resets and notifications.",
+      "emailLockedHint": "This account holds permissions you do not. Only an administrator can change its email.",
+      "ownAccessLockedHint": "Only an administrator can change your own library access and content restrictions.",
       "libraryAccessHint": "Books outside these libraries are invisible to this user.",
       "selectAll": "Select all",
       "clearAll": "Clear",
       "permissionsHint": "What this account is allowed to do. {granted} of {total} granted.",
+      "permissionsBeyondHint": "You can only grant permissions you hold yourself.",
       "groupLegend": "{group}: {granted} of {total} granted",
       "permissionNotes": {
         "editMetadataNowhere": "No effect yet: it also needs the Editor or Owner role on a library, set in Settings > Libraries > Access.",
