@@ -6,6 +6,8 @@ vi.mock('bcryptjs', () => ({
   compare: vi.fn((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`)),
 }));
 
+import { compare } from 'bcryptjs';
+
 import { DB } from '../../../db';
 import { OpdsUserService } from '../opds-user.service';
 
@@ -205,6 +207,29 @@ describe('OpdsUserService', () => {
       expect(result).not.toBeNull();
       expect(result!.opdsUser).toEqual(opdsUser);
       expect(result!.parentUser).toEqual(parentUser);
+    });
+
+    it('checks one password at a time across known and unknown names', async () => {
+      const compareAsync: (plain: string, hashed: string) => Promise<boolean> = compare;
+      let running = 0;
+      let mostAtOnce = 0;
+      const checkSlowly = async () => {
+        running += 1;
+        mostAtOnce = Math.max(mostAtOnce, running);
+        await new Promise((resolve) => setImmediate(resolve));
+        running -= 1;
+        return false;
+      };
+      const attempts = 10;
+      for (let index = 0; index < attempts; index++) {
+        vi.mocked(compareAsync).mockImplementationOnce(checkSlowly);
+        db.query.opdsUsers.findFirst.mockResolvedValueOnce(index % 2 === 0 ? undefined : { id: 1, userId: 5, passwordHash: 'mock-hash:other' });
+      }
+
+      const results = await Promise.all(Array.from({ length: attempts }, () => service.validateCredentials('reader', 'guess')));
+
+      expect(results).toEqual(Array(attempts).fill(null));
+      expect(mostAtOnce).toBe(1);
     });
   });
 });
