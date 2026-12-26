@@ -23,6 +23,8 @@ import type { KoboDeviceContext } from './guards/kobo-token.guard';
 import { KoboTokenGuard } from './guards/kobo-token.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import type { RequestUser } from '../../common/types/request-user';
+import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { redactUrlCredentials } from '../../common/utils/log-url.utils';
 import { KoboAnalyticsService } from './services/kobo-analytics.service';
 import { KoboThumbnailService, parseKoboCoverRequest, type KoboCoverRequest } from './services/kobo-thumbnail.service';
 import { KoboDownloadService } from './services/kobo-download.service';
@@ -170,7 +172,7 @@ export class KoboDeviceController {
 
   @All('*')
   async proxy(@KoboDevice() device: KoboDeviceContext, @Req() req: FastifyRequest, @Res() reply: FastifyReply) {
-    this.logger.log(`proxy: ${req.method} ${req.url}`);
+    this.logger.log(`proxy: ${req.method} ${sanitizeLogValue(redactUrlCredentials(req.url))}`);
     await this.proxyService.forward(req, reply, device.deviceToken);
   }
 
