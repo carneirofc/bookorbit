@@ -132,6 +132,21 @@ describe('IndexerManagerService', () => {
     expect(repo.recordTestResult).toHaveBeenCalledWith(3, false, 'wrong key', null);
   });
 
+  it('never sends the stored API key to another server than the one it was saved for', async () => {
+    const { service, repo, prowlarr } = makeService();
+    const elsewhere = 'http://127.0.0.1:9797';
+
+    await expect(service.update(3, { baseUrl: elsewhere })).rejects.toMatchObject({
+      response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+    });
+    expect(repo.update).not.toHaveBeenCalled();
+    expect(prowlarr.indexers).not.toHaveBeenCalled();
+
+    await service.update(3, { baseUrl: 'http://127.0.0.1:9696/prowlarr' });
+    await service.update(3, { baseUrl: elsewhere, credential: 'typed-again' });
+    expect(repo.update).toHaveBeenCalledTimes(2);
+  });
+
   it('accepts an update that changes nothing without asking the database to set no columns', async () => {
     const { service, repo } = makeService();
 

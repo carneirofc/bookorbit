@@ -7,6 +7,7 @@ import type {
   IndexerManagerTestResult,
 } from '@bookorbit/types';
 
+import { assertSecretStaysOnServer } from '../../../common/secrets/stored-secret-address';
 import { isUniqueViolation } from '../../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { PrivateAddressException, ensureSafeUrl } from '../../../common/utils/ssrf.utils';
@@ -72,6 +73,7 @@ export class IndexerManagerService {
     const baseUrl = dto.baseUrl?.trim() ?? existing.baseUrl;
     const allowPrivate = dto.allowPrivateAddress ?? existing.allowPrivateAddress;
     if (dto.baseUrl !== undefined || dto.allowPrivateAddress !== undefined) await this.assertReachableUrl(baseUrl, allowPrivate);
+    if (dto.credential === undefined) assertSecretStaysOnServer(existing.baseUrl, baseUrl);
 
     const patch: Partial<RequestIndexerManagerRow> = {};
     if (dto.name !== undefined) patch.name = dto.name.trim();

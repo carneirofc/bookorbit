@@ -12,6 +12,7 @@ import type {
 } from '@bookorbit/types';
 import { DOWNLOAD_CLIENT_CREDENTIAL_KIND, DOWNLOAD_CLIENT_DELIVERY, DOWNLOAD_CLIENT_REMOVES_COMPLETED } from '@bookorbit/types';
 
+import { assertSecretStaysOnServer } from '../../../common/secrets/stored-secret-address';
 import { isUniqueViolation } from '../../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { PrivateAddressException, ensureSafeUrl } from '../../../common/utils/ssrf.utils';
@@ -124,6 +125,7 @@ export class DownloadClientConfigService {
     if (dto.baseUrl !== undefined || dto.allowPrivateAddress !== undefined || dto.adapterType !== undefined) {
       await this.assertReachableUrl(baseUrl, allowPrivate);
     }
+    if (dto.password === undefined && existing.client.credentialsEnc !== null) assertSecretStaysOnServer(existing.client.baseUrl, baseUrl);
 
     // Only when the edit actually carries mappings. An operator toggling `enabled` on a row that
     // predates this rule must not be refused for a field the form did not send.

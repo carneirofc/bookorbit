@@ -4912,6 +4912,7 @@
           "urlPrivate": "That address is on a private or local network. Turn on \"Allow private addresses\" if the client runs there.",
           "encryptionKeyMissing": "Set BOOK_REQUEST_ENCRYPTION_KEY before saving a client credential. Generate one with: openssl rand -hex 32",
           "encryptionKeyChanged": "The stored client credential could not be read. BOOK_REQUEST_ENCRYPTION_KEY may have changed since it was saved.",
+          "credentialAddressChanged": "The saved credential is only sent to the server it was entered for. Enter it again to use it with this address, or remove it.",
           "pathNotAbsolute": "Path mappings must use absolute paths on both sides",
           "nameRequired": "Give this client a name.",
           "urlRequired": "Enter the address BookOrbit should reach this client at.",

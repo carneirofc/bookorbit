@@ -41,6 +41,7 @@ const ERROR_KEYS: Record<string, string> = {
   METADATA_PROVIDER_NOT_READY: 'settings.metadata.externalProviders.errors.notReady',
   METADATA_PROVIDER_AUTHORIZATION_UNREADABLE: 'settings.metadata.externalProviders.errors.authorizationUnreadable',
   REQUEST_ENCRYPTION_KEY_MISSING: 'settings.system.requests.errors.encryptionKeyMissing',
+  REQUEST_CREDENTIAL_ADDRESS_CHANGED: 'settings.system.requests.errors.credentialAddressChanged',
 }
 
 const STATUS_CLASSES: Record<'active' | 'ready' | 'warning', string> = {
