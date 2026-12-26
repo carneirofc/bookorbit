@@ -45,6 +45,7 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 const MAX_CACHE = 50;
+const TRAILING_PATHS_COMPARED = 8;
 const OPTIONAL_META_INF_FILES = [
   'META-INF/encryption.xml',
   'META-INF/com.apple.ibooks.display-options.xml',
@@ -272,6 +273,33 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
   return { containerPath: opfPath, rootPath, spine, manifest, optionalFiles, toc, metadata, coverPath };
 }
 
+function trailingPaths(path: string): string[] {
+  const trailing: string[] = [];
+  for (let slash = path.lastIndexOf('/'); slash > 0 && trailing.length < TRAILING_PATHS_COMPARED; slash = path.lastIndexOf('/', slash - 1)) {
+    trailing.push(path.slice(slash + 1));
+  }
+  return trailing;
+}
+
+function spineIndexLookup(spine: EpubBookInfo['spine']): (href: string) => number {
+  const byPath = new Map<string, number>();
+  const byTrailingPath = new Map<string, number>();
+  for (const [index, item] of spine.entries()) {
+    const path = normalizeZipPath(item.href);
+    if (byPath.has(path)) continue;
+    byPath.set(path, index);
+    for (const trailing of trailingPaths(path)) {
+      if (!byTrailingPath.has(trailing)) byTrailingPath.set(trailing, index);
+    }
+  }
+  return (href) => {
+    const path = normalizeZipPath(href.split('#')[0]);
+    const matches = [byPath.get(path), byTrailingPath.get(path), ...trailingPaths(path).map((trailing) => byPath.get(trailing))];
+    const found = matches.filter((index) => index !== undefined);
+    return found.length ? Math.min(...found) : -1;
+  };
+}
+
 /**
  * The contents title for the spine item holding `chapterHref`: its own entry, else the nearest entry before it in
  * reading order, as a reader shows it. Within one file only the first entry can be placed without the text offset.
@@ -279,13 +307,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
 export function chapterTitleForHref(info: Pick<EpubBookInfo, 'spine' | 'toc'>, chapterHref: string): string | null {
   const wanted = normalizeZipPath(chapterHref.split('#')[0]);
   if (!wanted) return null;
-  const spineIndexOf = (href: string) => {
-    const path = normalizeZipPath(href.split('#')[0]);
-    return info.spine.findIndex((item) => {
-      const spinePath = normalizeZipPath(item.href);
-      return spinePath === path || spinePath.endsWith(`/${path}`) || path.endsWith(`/${spinePath}`);
-    });
-  };
+  const spineIndexOf = spineIndexLookup(info.spine);
   const target = spineIndexOf(wanted);
   if (target < 0) return null;
   let best: { label: string; spineIndex: number } | null = null;

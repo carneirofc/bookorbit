@@ -774,6 +774,24 @@ describe('chapterTitleForHref', () => {
     expect(chapterTitleForHref({ spine, toc }, 'part-2.html#top')).toBe('part 2');
   });
 
+  it('matches a spine path relative to the contents, and prefers the first of two files with one name', () => {
+    const twins = ['one/text.html', 'two/text.html', 'three.html'].map((href) => ({ ...spine[0], href }));
+    const contents = { label: '', children: [{ label: 'Three', href: 'OEBPS/three.html' }] };
+
+    expect(chapterTitleForHref({ spine: twins, toc: contents }, 'OEBPS/three.html')).toBe('Three');
+    expect(chapterTitleForHref({ spine: twins, toc: { label: '', children: [{ label: 'Twin', href: 'text.html' }] } }, 'one/text.html')).toBe('Twin');
+  });
+
+  it('answers at once for a book with thousands of chapters', { timeout: 1_500 }, () => {
+    const chapters = Array.from({ length: 4_000 }, (_, index) => `OEBPS/Text/chapter-${index}.xhtml`);
+    const book = {
+      spine: chapters.map((href) => ({ ...spine[0], href })),
+      toc: { label: '', children: chapters.map((href, index) => ({ label: `Chapter ${index}`, href })) },
+    };
+
+    expect(chapterTitleForHref(book, chapters[3_999])).toBe('Chapter 3999');
+  });
+
   it('gives nothing for a file outside the spine or a book without contents', () => {
     expect(chapterTitleForHref({ spine, toc }, 'OEBPS/missing.html')).toBeNull();
     expect(chapterTitleForHref({ spine, toc: null }, 'part-1-text.html')).toBeNull();
