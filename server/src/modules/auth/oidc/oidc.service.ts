@@ -1,7 +1,6 @@
 import { OidcCallbackDto } from '../dto/oidc-callback.dto';
 import { BadRequestException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
-import { compare } from 'bcryptjs';
 import type { FastifyReply } from 'fastify';
 import { AuditAction, AuditResource, AuthenticationMethod, OidcCallbackResponse, OidcErrorCode, Permission } from '@bookorbit/types';
 import type { OidcAutoProvision, OidcClaimMapping } from '@bookorbit/types';
@@ -20,6 +19,7 @@ import { OidcStateService } from './oidc-state.service';
 import { OidcTokenClientService } from './oidc-token-client.service';
 import { OidcTokenValidatorService } from './oidc-token-validator.service';
 import { AuthenticationPolicyService } from '../../../common/services/authentication-policy.service';
+import { checkPassword } from '../../../common/utils/password-check.utils';
 import { appConfig } from '../../../config/config';
 
 function isUniqueViolation(error: unknown): boolean {
@@ -119,7 +119,7 @@ export class OidcService {
       const hash = await this.userService.findPasswordHashById(userId);
       if (!hash) throw new BadRequestException('User not found');
 
-      const valid = await compare(password, hash);
+      const valid = await checkPassword(password, hash);
       if (!valid) throw new BadRequestException('Incorrect password');
     }
 

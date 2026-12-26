@@ -1,8 +1,9 @@
 import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { compare, hash } from 'bcryptjs';
+import { hash } from 'bcryptjs';
 import { and, eq } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
+import { checkPassword } from '../../common/utils/password-check.utils';
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { CreateOpdsUserDto } from './dto/create-opds-user.dto';
@@ -103,11 +104,11 @@ export class OpdsUserService {
           where: eq(schema.opdsUsers.username, username),
         });
     if (!opdsUser) {
-      await compare(password, UNKNOWN_USER_HASH);
+      await checkPassword(password, UNKNOWN_USER_HASH);
       return null;
     }
 
-    const valid = await compare(password, opdsUser.passwordHash);
+    const valid = await checkPassword(password, opdsUser.passwordHash);
     if (!valid) return null;
 
     const parentUser = await this.db.query.users.findFirst({

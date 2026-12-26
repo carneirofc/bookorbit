@@ -8,6 +8,8 @@ vi.mock('bcryptjs', () => ({
   compare: vi.fn((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`)),
 }));
 
+import { compare } from 'bcryptjs';
+
 import { AuthService } from './auth.service';
 
 function makeDb(overrides?: Record<string, unknown>) {
@@ -438,6 +440,45 @@ describe('AuthService', () => {
         { userId: 1, libraryId: 2, accessLevel: 'viewer' },
         { userId: 1, libraryId: 4, accessLevel: 'viewer' },
       ]);
+    });
+  });
+
+  describe('password checks', () => {
+    const compareAsync: (plain: string, hashed: string) => Promise<boolean> = compare;
+
+    function trackChecksRunningAtOnce() {
+      const tracker = { running: 0, most: 0 };
+      vi.mocked(compareAsync).mockImplementation(async (plain: string, hashed: string) => {
+        tracker.running += 1;
+        tracker.most = Math.max(tracker.most, tracker.running);
+        await new Promise((resolve) => setImmediate(resolve));
+        tracker.running -= 1;
+        return hashed === `mock-hash:${plain}`;
+      });
+      return tracker;
+    }
+
+    afterEach(() => {
+      vi.mocked(compareAsync).mockImplementation((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`));
+    });
+
+    it('checks one password at a time across concurrent sign-ins and password changes', async () => {
+      const { service, db, userService } = makeService();
+      const account = { id: 1, username: 'jdoe', active: true, provisioningMethod: 'local', passwordHash: 'mock-hash:correct', tokenVersion: 1 };
+      userService.findByUsernameIgnoreCase.mockResolvedValue(account);
+      (db.query as never as Record<string, Record<string, vi.Mock>>).users.findFirst.mockResolvedValue(account);
+      const checks = trackChecksRunningAtOnce();
+
+      const results = await Promise.allSettled(
+        Array.from({ length: 10 }, (_, index) =>
+          index % 2 === 0
+            ? service.login({ username: 'jdoe', password: 'wrong' }, makeReply())
+            : service.changePassword(1, { currentPassword: 'wrong', newPassword: 'New@1234' }, makeReply()),
+        ),
+      );
+
+      expect(results.every((result) => result.status === 'rejected')).toBe(true);
+      expect(checks.most).toBe(1);
     });
   });
 

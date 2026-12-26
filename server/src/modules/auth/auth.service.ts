@@ -15,7 +15,7 @@ import {
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { ConfigService } from '@nestjs/config';
-import { compare, hash } from 'bcryptjs';
+import { hash } from 'bcryptjs';
 import { createHash, timingSafeEqual } from 'crypto';
 import '@fastify/cookie';
 import { and, count, eq, gt, isNull, sql } from 'drizzle-orm';
@@ -33,6 +33,7 @@ import * as schema from '../../db/schema';
 import { AUDIT_EVENT, AuditEventsService } from '../audit/audit-events.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { checkPassword } from '../../common/utils/password-check.utils';
 import { resolveUserAvatarUrl } from '../../common/utils/user-avatar-url';
 import { SystemMailService } from '../email/system-mail.service';
 import { UserService } from '../user/user.service';
@@ -260,7 +261,7 @@ export class AuthService {
     // The lockout is reported only to someone who supplied the correct password, so an attacker
     // probing usernames still gets the generic failure and learns nothing about which accounts exist.
     const passwordHash = user?.passwordHash ?? DUMMY_HASH;
-    const isPasswordValid = await compare(dto.password, passwordHash);
+    const isPasswordValid = await checkPassword(dto.password, passwordHash);
     if (!user || !user.active || !isPasswordValid) {
       const newlyLockedUntil =
         user && user.active && !isLockedOut ? await this.recordFailedLoginAttempt(user.id, user.failedLoginAttempts ?? 0, now) : null;
@@ -621,7 +622,7 @@ export class AuthService {
       throw new BadRequestException('Shared accounts cannot change their password');
     }
 
-    const valid = await compare(dto.currentPassword, user.passwordHash);
+    const valid = await checkPassword(dto.currentPassword, user.passwordHash);
     if (!valid) throw new UnauthorizedException('Current password is incorrect');
 
     const passwordHash = await hash(dto.newPassword, 12);
