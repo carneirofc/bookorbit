@@ -3,7 +3,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 
 import { createSevenZipTempId, getSevenZip } from '../sevenzip';
-import { extractReleaseArchive } from './release-archive';
+import { ARCHIVE_BOUNDS, extractReleaseArchive, ReleaseArchiveError } from './release-archive';
 
 /**
  * The 7z path plans against sizes read from the expanded tree rather than against its contents,
@@ -55,5 +55,49 @@ describe('extractReleaseArchive against the real 7z module', () => {
 
     expect(await readFile(join(target, 'Dune.epub'), 'utf8')).toBe('book bytes');
     expect(await readFile(join(target, 'art', 'cover.jpg'), 'utf8')).toBe('image bytes');
+  });
+
+  describe('an archive past its bounds', () => {
+    const MIB = 1024 * 1024;
+
+    async function commandsRunOn(archive: string): Promise<{ refusal: unknown; commands: string[] }> {
+      const sevenZip = await getSevenZip();
+      const commands: string[] = [];
+      const callMain = sevenZip.callMain.bind(sevenZip);
+      const run = vi.spyOn(sevenZip, 'callMain').mockImplementation((args) => {
+        commands.push(args[0]);
+        callMain(args);
+      });
+      try {
+        const refusal: unknown = await extractReleaseArchive(archive, '7z', join(workspace, 'out')).catch((error: unknown) => error);
+        return { refusal, commands };
+      } finally {
+        run.mockRestore();
+      }
+    }
+
+    it('is refused before it is expanded when it is compressed like a bomb', async () => {
+      const archive = await buildSevenZip({ 'Dune.epub': '0'.repeat(16 * MIB) });
+
+      const { refusal, commands } = await commandsRunOn(archive);
+
+      expect(refusal).toBeInstanceOf(ReleaseArchiveError);
+      expect(commands).toEqual(['l']);
+    });
+
+    it('is refused before it is expanded when its files would not fit in memory', async () => {
+      const archive = await buildSevenZip({ 'Dune.epub': 'book bytes' });
+      const bounds = ARCHIVE_BOUNDS as { maxSevenZipExpandedBytes: number };
+      const usual = bounds.maxSevenZipExpandedBytes;
+      bounds.maxSevenZipExpandedBytes = 4;
+      try {
+        const { refusal, commands } = await commandsRunOn(archive);
+
+        expect(refusal).toBeInstanceOf(ReleaseArchiveError);
+        expect(commands).toEqual(['l']);
+      } finally {
+        bounds.maxSevenZipExpandedBytes = usual;
+      }
+    });
   });
 });

@@ -5,6 +5,7 @@ import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 
 import { createSevenZipTempId, getSevenZip } from '../sevenzip';
+import { assertArchiveExpansion, listSevenZipEntries, totalSevenZipBytes } from './archive-expansion';
 import { openRarFile } from './unrar';
 
 /**
@@ -35,6 +36,7 @@ export const ARCHIVE_BOUNDS = {
    * heap on a release nobody is watching.
    */
   maxSevenZipArchiveBytes: 512 * 1024 ** 2,
+  maxSevenZipExpandedBytes: 640 * 1024 ** 2,
 } as const;
 
 export class ReleaseArchiveError extends Error {}
@@ -264,8 +266,15 @@ async function extractSevenZip(archivePath: string, targetDirectory: string, bud
     sevenZip.FS.write(fd, bytes, 0, bytes.length);
     sevenZip.FS.close(fd);
 
+    const listed = listSevenZipEntries(sevenZip, archiveName);
+    const expandedBytes = totalSevenZipBytes(listed);
+    if (expandedBytes > ARCHIVE_BOUNDS.maxSevenZipExpandedBytes) {
+      throw new ReleaseArchiveError('The archive expands to more than BookOrbit will extract');
+    }
+    assertArchiveExpansion({ entryCount: listed.length, expandedBytes, archiveBytes: size });
+
     try {
-      sevenZip.callMain(['x', archiveName, `-o${workingDirectory}/out`, '-y', '-p']);
+      sevenZip.callMain(['x', '-t7z', archiveName, `-o${workingDirectory}/out`, '-y', '-p']);
     } catch {
       throw new ReleaseArchiveError('That 7z file could not be extracted, and may be password protected');
     }
