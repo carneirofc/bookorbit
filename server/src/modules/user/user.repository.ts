@@ -499,9 +499,11 @@ export class UserRepository {
 
       const { kindleEmail, ...profile } = data;
       if (kindleEmail) await this.addKindleRecipient(tx, targetUserId, kindleEmail);
+      const now = new Date();
+      const endedSessions = data.active === false ? { tokenVersion: sql`${schema.users.tokenVersion} + 1` } : {};
       const [user] = await tx
         .update(schema.users)
-        .set({ ...profile, updatedAt: new Date() })
+        .set({ ...profile, ...endedSessions, updatedAt: now })
         .where(eq(schema.users.id, targetUserId))
         .returning({
           id: schema.users.id,
@@ -514,6 +516,12 @@ export class UserRepository {
           createdAt: schema.users.createdAt,
           updatedAt: schema.users.updatedAt,
         });
+      if (data.active === false) {
+        await tx
+          .update(schema.refreshTokens)
+          .set({ revokedAt: now })
+          .where(and(eq(schema.refreshTokens.userId, targetUserId), isNull(schema.refreshTokens.revokedAt)));
+      }
       await this.authenticationPolicy.assertUsableOidcSuperuser(tx);
       return user ? { status: 'updated', user } : { status: 'target_not_found' };
     });

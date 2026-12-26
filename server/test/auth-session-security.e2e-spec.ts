@@ -973,6 +973,38 @@ describe('Auth session security (e2e)', () => {
     }
   });
 
+  describe('suspending an account', () => {
+    it('ends its sessions for good, so none comes back when the account is active again', async () => {
+      const admin = await createLocalUser(context.db);
+      await context.db.update(schema.users).set({ isSuperuser: true }).where(eq(schema.users.id, admin.userId));
+      const adminSession = await login(context.app, admin.username, admin.password);
+      const person = await createLocalUser(context.db);
+      const session = await login(context.app, person.username, person.password);
+
+      for (const active of [false, true]) {
+        const response = await context.app.inject({
+          method: 'PATCH',
+          url: `/api/v1/users/${person.userId}`,
+          headers: { authorization: `Bearer ${adminSession.accessToken}` },
+          payload: { active },
+        });
+        expect(response.statusCode).toBe(200);
+      }
+
+      const me = await context.app.inject({ url: '/api/v1/auth/me', headers: { authorization: `Bearer ${session.accessToken}` } });
+      expect(me.statusCode).toBe(401);
+      const refreshed = await context.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: cookieHeader(session.jar) },
+      });
+      expect(refreshed.statusCode).toBe(401);
+      expect((await findRefreshTokenByRawToken(context.db, session.refreshToken))?.revokedAt).toBeInstanceOf(Date);
+
+      await login(context.app, person.username, person.password);
+    });
+  });
+
   describe('session revocation endpoint', () => {
     it('revokes target session only and enforces ownership', async () => {
       const owner = await createLocalUser(context.db, { password: 'OwnerPass123' });
