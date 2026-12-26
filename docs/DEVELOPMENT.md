@@ -513,6 +513,16 @@ All commands are run from the repository root unless noted otherwise.
 | `pnpm install`                                  | Install all workspace dependencies                   |
 | `cd server && pnpm run setup:kobo-cloudscraper` | Setup Python venv for Kobo metadata fetcher          |
 
+`server/requirements/kobo-cloudscraper.txt` lists every Python package with its checksums, and nothing else gets installed. To update it, with [uv](https://docs.astral.sh/uv/):
+
+```bash
+echo 'cloudscraper-enhanced==3.0.0' | uv pip compile --universal --python-version 3.12 --generate-hashes --no-annotate --no-header \
+  --no-emit-package js2py --no-emit-package pyjsparser --no-emit-package tzlocal --no-emit-package tzdata --no-emit-package six \
+  - -o server/requirements/kobo-cloudscraper.txt
+```
+
+The left out packages are js2py and what only js2py needs. It has a remote code execution flaw without a fix (CVE-2024-28397), and the fetcher asks for the `native` interpreter, which does not use it.
+
 ### Development
 
 | Command               | Description                                   |
