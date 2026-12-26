@@ -9,6 +9,7 @@ import { imageContentTypeFromPath } from '../../../common/image-content-type';
 import { detectComicContainerFormat } from '../../../common/comic-format-detect';
 import { createCbzZipEntryReadStream, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
 import { compareArchiveEntryNames } from '../../../common/archive-entry-sort';
+import { ReleaseArchiveError } from '../../../common/archive/release-archive';
 import { cb7PagePath, extractCb7ToDisk, removeCb7Extraction } from './cb7-disk-extraction';
 
 import type { RequestUser } from '../../../common/types/request-user';
@@ -121,6 +122,7 @@ export class CbzService implements OnModuleDestroy {
   // CB7: byte-bounded extracted folders on temporary disk storage
   private readonly sevenZPages = new Map<number, Stamped<SevenZipPages>>();
   private sevenZCacheBytes = 0;
+  private readonly sevenZExtractions = new Map<number, Stamped<Promise<SevenZipPages>>>();
   private readonly rarTempDirs = new Set<string>();
   // Resolved actual format per fileId (magic bytes override stored extension)
   private readonly resolvedFormat = new Map<number, Stamped<ComicFormat>>();
@@ -283,7 +285,20 @@ export class CbzService implements OnModuleDestroy {
       return cached.value;
     }
 
-    const extracted = await extractCb7ToDisk(filePath);
+    const running = this.sevenZExtractions.get(fileId);
+    if (running && sameStamp(running.stamp, stamp)) return running.value;
+
+    const extraction = this.extractSevenZPages(fileId, filePath, stamp).finally(() => {
+      if (this.sevenZExtractions.get(fileId)?.value === extraction) this.sevenZExtractions.delete(fileId);
+    });
+    this.sevenZExtractions.set(fileId, { stamp, value: extraction });
+    return extraction;
+  }
+
+  private async extractSevenZPages(fileId: number, filePath: string, stamp: FileStamp): Promise<SevenZipPages> {
+    const extracted = await extractCb7ToDisk(filePath, (expandedBytes) => this.evictSevenZipCache(expandedBytes)).catch((error: unknown) => {
+      throw error instanceof ReleaseArchiveError ? new UnprocessableEntityException(error.message) : error;
+    });
 
     const previous = this.sevenZPages.get(fileId);
     const value = { ...extracted, activeReaders: 0, evicted: false };
@@ -297,8 +312,9 @@ export class CbzService implements OnModuleDestroy {
     return value;
   }
 
-  private async evictSevenZipCache(): Promise<void> {
-    while (this.sevenZCacheBytes > SEVEN_Z_CACHE_MAX_BYTES && this.sevenZPages.size > 1) {
+  private async evictSevenZipCache(incomingBytes = 0): Promise<void> {
+    const keptEntries = incomingBytes > 0 ? 0 : 1;
+    while (this.sevenZCacheBytes + incomingBytes > SEVEN_Z_CACHE_MAX_BYTES && this.sevenZPages.size > keptEntries) {
       const oldest = this.sevenZPages.entries().next().value as [number, Stamped<SevenZipPages>] | undefined;
       if (!oldest) return;
       this.sevenZPages.delete(oldest[0]);

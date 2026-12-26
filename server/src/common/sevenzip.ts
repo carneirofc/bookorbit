@@ -3,6 +3,8 @@
 
 import { randomUUID } from 'crypto';
 
+import { forwardSevenZipOutput } from './sevenzip-output';
+
 export interface SevenZipFS {
   filesystems: { NODEFS: unknown };
   mount(type: unknown, opts: { root: string }, mountpoint: string): unknown;
@@ -41,7 +43,7 @@ export async function getSevenZip(): Promise<SevenZipModule> {
     _instancePromise = import('7z-wasm')
       .then((mod) => {
         const factory = (mod.default ?? mod) as unknown as (opts?: object) => Promise<SevenZipModule>;
-        return factory();
+        return factory({ print: forwardSevenZipOutput });
       })
       .then((module) => {
         _instance = module;

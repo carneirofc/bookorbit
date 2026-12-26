@@ -1,6 +1,7 @@
-import { mkdtemp, rm } from 'fs/promises';
+import { mkdtemp, rm, stat } from 'fs/promises';
 import { tmpdir } from 'os';
 import { basename, dirname, join, resolve, sep } from 'path';
+import { assertArchiveExpansion, listSevenZipEntries, totalSevenZipBytes } from '../../../common/archive/archive-expansion';
 import { createSevenZipTempId, getSevenZip } from '../../../common/sevenzip';
 import { compareComicPagePaths, listExtractedFiles, pathBasename } from './cb7-extraction';
 
@@ -27,7 +28,7 @@ export async function removeCb7Extraction(dir: string): Promise<void> {
   await rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 
-export async function extractCb7ToDisk(filePath: string): Promise<ExtractedCb7> {
+export async function extractCb7ToDisk(filePath: string, reserveBytes: (expandedBytes: number) => Promise<void>): Promise<ExtractedCb7> {
   const sevenZip = await getSevenZip();
   const outputDir = await mkdtemp(join(tmpdir(), 'bookorbit-cb7-'));
   const mountId = createSevenZipTempId('comic');
@@ -44,7 +45,13 @@ export async function extractCb7ToDisk(filePath: string): Promise<ExtractedCb7> 
     sevenZip.FS.mount(sevenZip.FS.filesystems.NODEFS, { root: outputDir }, outputMount);
     outputMounted = true;
 
-    sevenZip.callMain(['x', `${inputMount}/${basename(filePath)}`, `-o${outputMount}`, '-y']);
+    const archivePath = `${inputMount}/${basename(filePath)}`;
+    const entries = listSevenZipEntries(sevenZip, archivePath);
+    const expandedBytes = totalSevenZipBytes(entries);
+    assertArchiveExpansion({ entryCount: entries.length, expandedBytes, archiveBytes: (await stat(filePath)).size });
+    await reserveBytes(expandedBytes);
+
+    sevenZip.callMain(['x', archivePath, '-t7z', '-p', `-o${outputMount}`, '-y']);
 
     const extractedFiles = listExtractedFiles(sevenZip.FS, outputMount);
     const sizeBytes = extractedFiles.reduce((total, path) => total + sevenZip.FS.lstat(`${outputMount}/${path}`).size, 0);
