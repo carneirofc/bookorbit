@@ -44,24 +44,30 @@ interface SevenZipStack {
   _emscripten_stack_restore(pointer: number): void;
 }
 
+function hasSevenZipStack(exports: object | undefined): exports is SevenZipStack {
+  return exports !== undefined && 'emscripten_stack_get_current' in exports && '_emscripten_stack_restore' in exports;
+}
+
 let compiledWasm: WebAssembly.Module | null = null;
 
 async function loadSevenZip(factory: SevenZipFactory): Promise<SevenZipModule> {
   const wasm = (compiledWasm ??= await WebAssembly.compile(await loadArchiveWasm('7z-wasm/7zz.wasm')));
-  let stack: SevenZipStack | undefined;
+  let stack: WebAssembly.Exports | undefined;
   const sevenZip = await factory({
     print: forwardSevenZipOutput,
     instantiateWasm: (imports, receive) => {
       const instance = new WebAssembly.Instance(wasm, imports);
-      stack = instance.exports as unknown as SevenZipStack;
+      stack = instance.exports;
       receive(instance, wasm);
     },
   });
+  if (!hasSevenZipStack(stack)) throw new Error('The 7z module does not export its stack');
+  const freedStack = stack;
   const shared: SevenZipModule = {
     FS: sevenZip.FS,
     callMain: (args) => {
       try {
-        runOnFreedStack(stack!, () => sevenZip.callMain(args));
+        runOnFreedStack(freedStack, () => sevenZip.callMain(args));
       } catch (error) {
         retire(shared);
         throw error;
