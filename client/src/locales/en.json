@@ -42,7 +42,8 @@
     "undo": "Undo",
     "uploadErrors": {
       "unreadable": "The browser could not read this file. Check that it opens on this device, then drag it here.",
-      "incompleteEpub": "This folder or .zip is not a complete EPUB. If there is a book inside it, upload that book instead."
+      "incompleteEpub": "This folder or .zip is not a complete EPUB. If there is a book inside it, upload that book instead.",
+      "tooManyOpen": "You have too many unfinished uploads. Finish or cancel one, or try again in an hour."
     },
     "appStores": {
       "appStore": "Download on the App Store",
@@ -13343,6 +13344,7 @@
         "notABook": "The file is not what its name says",
         "tooLarge": "Larger than this server accepts",
         "storageFull": "The server is out of space",
+        "tooManyOpen": "You have too many unfinished uploads. Finish or cancel one, or try again in an hour.",
         "notExpected": "The request no longer expects this file",
         "expired": "The upload took too long and expired",
         "other": "Could not send this file"

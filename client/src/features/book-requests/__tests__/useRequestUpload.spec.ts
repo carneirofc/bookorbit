@@ -1,6 +1,12 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BookRequestUploadManifest, BookRequestUploadPlan, BookRequestUploadPlanFile, UploadSessionResponse } from '@bookorbit/types'
+import {
+  UploadErrorCode,
+  type BookRequestUploadManifest,
+  type BookRequestUploadPlan,
+  type BookRequestUploadPlanFile,
+  type UploadSessionResponse,
+} from '@bookorbit/types'
 import type { uploadWithSession } from '@/lib/upload-session'
 
 const { apiMock, uploadMock } = vi.hoisted(() => ({
@@ -146,6 +152,16 @@ describe('useRequestUpload', () => {
     upload.retry(REQUEST_ID)
     await vi.waitFor(() => expect(upload.stateFor(REQUEST_ID)?.files[0]?.state).toBe('done'))
     expect(uploadMock.mock.calls[2]![0].resumeKey).toBe('request-upload.90.41')
+  })
+
+  it('says when a file is refused because too many uploads are open', async () => {
+    const failure = { kind: 'server', status: 429, errorCode: UploadErrorCode.TooManyOpen, message: 'Too many', fromBookOrbit: true } as const
+    uploadMock.mockResolvedValueOnce({ ok: false, failure, sessionId: null }).mockResolvedValueOnce(SENT)
+    apiMock.mockResolvedValueOnce(json(plan)).mockResolvedValueOnce(json({ request: { id: REQUEST_ID }, upload: manifest }))
+    await upload.pick(REQUEST_ID, folder)
+    await upload.start(REQUEST_ID)
+
+    await vi.waitFor(() => expect(upload.stateFor(REQUEST_ID)?.files[0]?.error).toBe('tooManyOpen'))
   })
 
   it('reads back an upload this page lost, and sends only the files picked again that it still waits for', async () => {
