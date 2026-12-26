@@ -1943,7 +1943,14 @@ describe('Authorization matrix (e2e)', () => {
       await grantLibraryAccess(ctx, user.userId, libraryId, 'editor');
       const completed = await completeSession(await stageSession(bookTarget));
       expect(completed.statusCode).toBe(202);
-      expect(completed.json<UploadSessionResponse>()).toMatchObject({ status: 'completed', bookId });
+      const { id: completedId } = completed.json<UploadSessionResponse>();
+      await vi.waitFor(
+        async () => {
+          const session = await ctx.app.inject({ method: 'GET', url: `/api/v1/uploads/${completedId}`, headers });
+          expect(session.json<UploadSessionResponse>()).toMatchObject({ status: 'completed', bookId });
+        },
+        { timeout: 10_000, interval: 100 },
+      );
       expect(await readdir(dirname(bookPath))).toContain(filename);
     });
 

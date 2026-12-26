@@ -346,6 +346,23 @@ describe('UploadSessionService', () => {
     expect(upload.uploadForSession).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['library', { kind: 'library', libraryId: 1, folderId: 2 }],
+    ['existing book', { kind: 'existing_book', bookId: 9 }],
+  ])('refuses to complete a staged %s upload once Editor access is revoked', async (_name, target) => {
+    const content = Buffer.from('%PDF-1.7');
+    const response = await service.create({ ...createDto(), target, sizeBytes: content.length } as any, user);
+    const row = rows.get(response.id);
+    await writeFile(row.stagingPath, content);
+    rows.set(response.id, { ...row, receivedBytes: content.length });
+    library.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+
+    await expect(service.complete(response.id, user)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(rows.get(response.id)).toMatchObject({ status: 'receiving' });
+    expect(upload.uploadForSession).not.toHaveBeenCalled();
+    expect(upload.addFileToBook).not.toHaveBeenCalled();
+  });
+
   it('validates and adds a completed session to an existing book', async () => {
     const dto = { ...createDto(), sizeBytes: 9, target: { kind: 'existing_book', bookId: 9 } } as any;
     const response = await service.create(dto, user);

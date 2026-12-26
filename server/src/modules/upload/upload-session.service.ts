@@ -204,7 +204,7 @@ export class UploadSessionService implements OnApplicationBootstrap {
       let row = await this.reconcileSize(await this.owned(id, user));
       if (row.status === 'completed' || row.status === 'processing') return this.toResponse(row);
       this.assertReceiving(row);
-      if (row.targetKind === 'library' || row.targetKind === 'existing_book') this.assertLibraryUploadPermission(user);
+      await this.assertLibraryTargetAccess(row, user);
       if (row.receivedBytes !== row.sizeBytes) {
         throw uploadError.invalidSessionState(`Upload is incomplete: ${row.receivedBytes} of ${row.sizeBytes} bytes received`);
       }
@@ -221,6 +221,14 @@ export class UploadSessionService implements OnApplicationBootstrap {
       void this.processCompletedUpload(row, user);
       return this.toResponse(row);
     });
+  }
+
+  private async assertLibraryTargetAccess(row: UploadSessionRow, user: RequestUser): Promise<void> {
+    if (row.targetKind !== 'library' && row.targetKind !== 'existing_book') return;
+    this.assertLibraryUploadPermission(user);
+    const libraryId =
+      row.targetKind === 'library' ? row.targetLibraryId : row.targetBookId && (await this.repo.findBookTarget(row.targetBookId))?.libraryId;
+    if (libraryId) await this.libraryService.verifyAccessLevel(user, libraryId, 'editor');
   }
 
   private async assertChecksum(row: UploadSessionRow): Promise<void> {
