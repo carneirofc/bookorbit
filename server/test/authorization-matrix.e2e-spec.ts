@@ -1218,10 +1218,18 @@ describe('Authorization matrix (e2e)', () => {
       expectError(response, 401, 'Invalid token');
     });
 
+    const coverTokenOwner = async (userId: number) => {
+      const [owner] = await ctx.db
+        .select({ id: schema.users.id, tokenVersion: schema.users.tokenVersion })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId));
+      return owner!;
+    };
+
     it('rejects OPDS token auth on non-image routes', async () => {
       const config = ctx.app.get(ConfigService);
       const jwtSecret = config.getOrThrow<string>('auth.jwtSecret');
-      const token = createCoverToken(personas.opdsOwner.userId, jwtSecret);
+      const token = createCoverToken(await coverTokenOwner(personas.opdsOwner.userId), jwtSecret);
 
       const response = await ctx.app.inject({
         method: 'GET',
@@ -1234,7 +1242,7 @@ describe('Authorization matrix (e2e)', () => {
     it('allows OPDS token auth on image routes when token and permission are valid', async () => {
       const config = ctx.app.get(ConfigService);
       const jwtSecret = config.getOrThrow<string>('auth.jwtSecret');
-      const token = createCoverToken(personas.opdsOwner.userId, jwtSecret);
+      const token = createCoverToken(await coverTokenOwner(personas.opdsOwner.userId), jwtSecret);
 
       const response = await ctx.app.inject({
         method: 'GET',
