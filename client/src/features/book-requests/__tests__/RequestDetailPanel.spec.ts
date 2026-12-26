@@ -85,7 +85,7 @@ it.each([
   vi.mocked(api).mockImplementation(async (url) => {
     if (url === '/api/v1/libraries') return Response.json([{ id: 3, name: 'Books', folders: [{ id: 5 }], accessLevel }])
     if (url === '/api/v1/book-requests/7') return Response.json(request)
-    if (url.endsWith('/review')) return Response.json(review)
+    if (url === '/api/v1/book-request-fulfilment/7/review') return Response.json(review)
     return Response.json({})
   })
 
