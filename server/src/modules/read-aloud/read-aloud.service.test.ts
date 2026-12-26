@@ -615,6 +615,16 @@ describe('ReadAloudService.resolveProcessingContext', () => {
     },
   );
 
+  it('stops a job whose requester may by now only read the library', async () => {
+    const { service, books, jobs } = makeService();
+    books.verifyBookAccess.mockImplementation((_bookId: number, _user: unknown, level = 'viewer') =>
+      level === 'viewer' ? Promise.resolve() : Promise.reject(new ForbiddenException('Insufficient library access level')),
+    );
+
+    await expect(service.resolveProcessingContext(jobRow())).rejects.toMatchObject({ code: 'source_missing' });
+    expect(jobs.findSourceFiles).not.toHaveBeenCalled();
+  });
+
   it('lets an unexpected access-check failure through unchanged', async () => {
     const { service, books } = makeService();
     const outage = new Error('connection terminated');

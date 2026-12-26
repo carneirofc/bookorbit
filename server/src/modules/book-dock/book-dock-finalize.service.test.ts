@@ -761,7 +761,9 @@ describe('BookDockFinalizeService', () => {
 
       it('waits for a manager when the uploader cannot edit the library', async () => {
         const { service, repo, libraryService, file } = setup();
-        libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException());
+        libraryService.verifyAccessLevel.mockImplementation((_user: unknown, _libraryId: number, level: string) =>
+          level === 'viewer' ? Promise.resolve() : Promise.reject(new ForbiddenException()),
+        );
 
         await service.triggerAutoFinalize(1);
 

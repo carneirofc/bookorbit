@@ -243,7 +243,9 @@ describe('BookFileReplaceService', () => {
 
     it('checks Editor access again when the book moved to another library while the upload streamed', async () => {
       storage.streamToTemp.mockImplementation(() => {
-        bookService.verifyBookAccess.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+        bookService.verifyBookAccess.mockImplementation((_bookId: number, _user: unknown, level = 'viewer') =>
+          level === 'viewer' ? Promise.resolve() : Promise.reject(new ForbiddenException('Insufficient library access level')),
+        );
         return Promise.resolve({ tempPath: '/tmp/upload.bin', sizeBytes: 4096 });
       });
 
