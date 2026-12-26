@@ -14,6 +14,7 @@ import {
   DEFAULT_BOOK_REQUEST_AUTOMATION_SETTINGS,
   isBookRequestMediaKind,
   NotificationType,
+  Permission,
   UNSETTLED_BOOK_REQUEST_DOWNLOAD_STATUSES,
 } from '@bookorbit/types';
 import type {
@@ -40,6 +41,7 @@ import type { RequestUser } from '../../../common/types/request-user';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { parsePublishedYear } from '../../../common/utils/published-date.utils';
 import type { BookDockFileRow, BookRequestDownloadRow, BookRequestRow } from '../../../db/schema';
+import { AuthService } from '../../auth/auth.service';
 import { BookDockEventsService, BOOK_DOCK_FILE_INGESTED, type BookDockOwnedFileExitReport } from '../../book-dock/book-dock-events.service';
 import { BookDockFinalizeService } from '../../book-dock/book-dock-finalize.service';
 import { BookDockRepository } from '../../book-dock/book-dock.repository';
@@ -126,6 +128,7 @@ export class RequestVerificationService implements OnModuleInit {
     private readonly companions: RequestCompanionService,
     private readonly libraryService: LibraryService,
     private readonly validator: UploadValidatorService,
+    private readonly auth: AuthService,
   ) {}
 
   onModuleInit(): void {
@@ -232,7 +235,7 @@ export class RequestVerificationService implements OnModuleInit {
     file: BookDockFileRow,
   ): Promise<{ ok: true; bookId: number | null } | { ok: false; reason: string; code?: 'no_destination_folder' }> {
     const join = await this.companions.resolveJoin(request, file.fileName);
-    const fallback = join ? null : await this.resolvePinnedFormatFallback(request, file.fileName);
+    const fallback = join ? null : await this.resolvePinnedFormatFallback(request, download, file.fileName);
     const libraryId = join?.libraryId ?? fallback?.libraryId ?? request.targetLibraryId;
 
     // A request with no folder still has a library; take the instance default's folder when that is
@@ -293,7 +296,11 @@ export class RequestVerificationService implements OnModuleInit {
     return { ok: true, bookId: result.bookId ?? null };
   }
 
-  private async resolvePinnedFormatFallback(request: BookRequestRow, fileName: string): Promise<RequestDestination | null> {
+  private async resolvePinnedFormatFallback(
+    request: BookRequestRow,
+    download: BookRequestDownloadRow,
+    fileName: string,
+  ): Promise<RequestDestination | null> {
     const { targetBookId, companionRequestId, targetLibraryId, mediaKind } = request;
     if (targetBookId === null || companionRequestId !== null || targetLibraryId === null || !isBookRequestMediaKind(mediaKind)) return null;
 
@@ -307,12 +314,23 @@ export class RequestVerificationService implements OnModuleInit {
     const library = await this.dockRepo.findLibraryFormats(fallback.libraryId);
     if (!library || !this.validator.isAllowedByLibrary(fileName, library.allowedFormats)) return null;
 
-    if (request.selfServe) {
-      const fulfiller = request.fulfillerUserId ?? request.userId;
+    const fulfiller = request.fulfillerUserId ?? request.userId;
+    if (request.selfServe || (await this.wasChosenByFulfiller(download, fulfiller))) {
       const editors = await this.libraryService.findUserIdsWithEditorAccess(fallback.libraryId, [fulfiller]);
       if (!editors.has(fulfiller)) return null;
     }
     return fallback;
+  }
+
+  private async wasChosenByFulfiller(download: BookRequestDownloadRow, fulfillerId: number): Promise<boolean> {
+    if (download.automated) return false;
+    const uploaded = download.uploadedByUserId === fulfillerId;
+    if (!uploaded && download.uploadedByUserId !== null) return false;
+
+    const fulfiller = await this.auth.findActingUser(fulfillerId);
+    if (!fulfiller) return true;
+    if (fulfiller.isSuperuser || fulfiller.permissions.includes(Permission.ManageBookRequests)) return false;
+    return uploaded || fulfiller.permissions.includes(Permission.BookRequestSelfFulfill);
   }
 
   /**
