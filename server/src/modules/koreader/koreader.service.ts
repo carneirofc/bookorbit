@@ -14,6 +14,7 @@ import { StatsCache } from '../../common/cache/stats-cache';
 import type { RequestUser } from '../../common/types/request-user';
 import { mapWithConcurrency } from '../../common/utils/batch.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { checkPassword } from '../../common/utils/password-check.utils';
 import { resolveTimeZone } from '../../common/utils/timezone.utils';
 import { isSemverNewer } from '../../common/utils/semver.utils';
 import { KoreaderRepository, type DeviceProgressUpsert } from './koreader.repository';
@@ -195,8 +196,7 @@ export class KoreaderService {
     const row = await this.repo.findKoreaderUserByUsername(username);
     if (!row || row.userId !== userId) return false;
 
-    const { compare } = await import('bcryptjs');
-    const bcryptMatch = await compare(password, row.passwordHash);
+    const bcryptMatch = await checkPassword(password, row.passwordHash);
     if (bcryptMatch) return true;
 
     const md5 = createHash('md5').update(password).digest('hex');

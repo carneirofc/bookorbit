@@ -423,6 +423,24 @@ describe('KoreaderService', () => {
       expect(bcryptCompareMock).not.toHaveBeenCalled();
     });
 
+    it('runs one bcrypt check at a time when tests arrive together', async () => {
+      mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUserRow({ userId: 7 }));
+      let running = 0;
+      let mostAtOnce = 0;
+      bcryptCompareMock.mockImplementation(async () => {
+        running += 1;
+        mostAtOnce = Math.max(mostAtOnce, running);
+        await new Promise((resolve) => setImmediate(resolve));
+        running -= 1;
+        return false;
+      });
+
+      await Promise.all(Array.from({ length: 10 }, () => service.testConnection(7, 'reader', 'wrong-password')));
+
+      expect(bcryptCompareMock).toHaveBeenCalledTimes(10);
+      expect(mostAtOnce).toBe(1);
+    });
+
     it('falls back to md5 for legacy password validation', async () => {
       mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUserRow({ userId: 7, passwordMd5: md5Hex('legacy-secret') }));
       bcryptCompareMock.mockResolvedValue(false);
