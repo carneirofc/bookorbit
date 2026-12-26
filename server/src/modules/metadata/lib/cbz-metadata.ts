@@ -3,6 +3,7 @@ import { XMLParser } from 'fast-xml-parser';
 import { createExtractorFromData, UnrarError } from 'node-unrar-js';
 import { parseSeriesIndex } from '@bookorbit/types';
 import { extractCbzZipEntry, isSupportedCbzZipCompression, readCbzZipIndex } from '../../../common/cbz-zip-reader';
+import { assertRarExpansion, extractSevenZipEntry, listSevenZipEntries, type RarEntry } from '../../../common/archive/archive-expansion';
 import { getSevenZip } from '../../../common/sevenzip';
 import { identifyComicInfoLink, splitComicInfoWeb, type ComicInfoLinkProviderKey } from '../../../common/utils/comic-info-web.utils';
 import { parsePublishedDateKey, parsePublishedYear } from '../../../common/utils/published-date.utils';
@@ -341,7 +342,14 @@ export async function extractCbrMetadata(absolutePath: string): Promise<ParsedCb
     const ab = toArrayBuffer(buf);
 
     const extractor = await createExtractorFromData({ data: ab });
-    const { files } = extractor.extract({ files: (h) => h.name.toLowerCase() === 'comicinfo.xml' });
+    const seen: RarEntry[] = [];
+    const { files } = extractor.extract({
+      files: (header) => {
+        seen.push(header);
+        assertRarExpansion(seen, buf.length);
+        return header.name.toLowerCase() === 'comicinfo.xml' && header.unpSize <= MAX_COMIC_INFO_BYTES;
+      },
+    });
 
     let xmlBuf: Buffer | undefined;
     try {
@@ -385,7 +393,8 @@ export async function extractCb7Metadata(absolutePath: string): Promise<ParsedCb
     }
 
     // Extract only ComicInfo.xml — avoids decompressing the whole solid block.
-    sz.callMain(['e', archivePath, `-o${outDir}`, 'ComicInfo.xml', '-y']);
+    const extraction = { archivePath, archiveBytes: buf.length, outDir, entryPath: 'ComicInfo.xml', maxBytes: MAX_COMIC_INFO_BYTES };
+    extractSevenZipEntry(sz, listSevenZipEntries(sz, archivePath), extraction);
 
     let result: ParsedCbzMetadata | null = null;
     try {

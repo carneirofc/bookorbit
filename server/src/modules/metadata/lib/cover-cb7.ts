@@ -1,7 +1,13 @@
 import { readFile } from 'fs/promises';
+import { posix } from 'path';
+
+import { extractSevenZipEntry, listSevenZipEntries } from '../../../common/archive/archive-expansion';
 import { getSevenZip } from '../../../common/sevenzip';
+import { COVER_IMAGE_MAX_BYTES } from '../../../common/zip-entry-buffer';
 import { compareArchiveEntryNames, isArchiveImageFile } from './archive-image-utils';
 import { cleanupSevenZipArtifacts, createSevenZipTempId, type SevenZipInstance } from './sevenzip-vfs';
+
+const { basename } = posix;
 
 export async function extractCb7Cover(absolutePath: string): Promise<Buffer | null> {
   let sz: SevenZipInstance | null = null;
@@ -27,14 +33,15 @@ export async function extractCb7Cover(absolutePath: string): Promise<Buffer | nu
       // already exists
     }
 
-    sz.callMain(['e', archivePath, `-o${outDir}`, '-y']);
+    const entries = listSevenZipEntries(sz, archivePath);
+    const [cover] = entries
+      .filter((entry) => isArchiveImageFile(entry.path) && entry.sizeBytes <= COVER_IMAGE_MAX_BYTES)
+      .sort((a, b) => compareArchiveEntryNames(basename(a.path), basename(b.path)));
+    if (!cover) return null;
 
-    const files = sz.FS.readdir(outDir)
-      .filter((f) => f !== '.' && f !== '..' && isArchiveImageFile(f))
-      .sort(compareArchiveEntryNames);
-
-    const result = files.length > 0 ? Buffer.from(sz.FS.readFile(`${outDir}/${files[0]}`)) : null;
-    return result;
+    const extraction = { archivePath, archiveBytes: buf.length, outDir, entryPath: cover.path, maxBytes: COVER_IMAGE_MAX_BYTES };
+    extractSevenZipEntry(sz, entries, extraction);
+    return Buffer.from(sz.FS.readFile(`${outDir}/${basename(cover.path)}`));
   } catch {
     return null;
   } finally {
