@@ -7,8 +7,9 @@ import { extname, join } from 'path';
 import { createExtractorFromFile, UnrarError } from 'node-unrar-js';
 import { imageContentTypeFromPath } from '../../../common/image-content-type';
 import { detectComicContainerFormat } from '../../../common/comic-format-detect';
-import { createCbzZipEntryReadStream, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
+import { createCbzZipEntryReadStream, MAX_CBZ_ENTRY_BYTES, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
 import { compareArchiveEntryNames } from '../../../common/archive-entry-sort';
+import { assertRarExpansion, oversizedRarNames, type RarEntry } from '../../../common/archive/archive-expansion';
 import { ReleaseArchiveError } from '../../../common/archive/release-archive';
 import { cb7PagePath, extractCb7ToDisk, removeCb7Extraction } from './cb7-disk-extraction';
 
@@ -47,6 +48,18 @@ function unreadableCbrArchive(err: Error): UnprocessableEntityException {
 
 function unreadableCbrPage(err: Error): UnprocessableEntityException {
   return new UnprocessableEntityException(`CBR page is unreadable: ${err.message}`);
+}
+
+function rejectOutOfBounds(error: unknown): never {
+  throw error instanceof ReleaseArchiveError ? new UnprocessableEntityException(error.message) : error;
+}
+
+function withinArchiveBounds(assertion: () => void): void {
+  try {
+    assertion();
+  } catch (error) {
+    rejectOutOfBounds(error);
+  }
 }
 
 // ── Freshness ──────────────────────────────────────────────────────────────────
@@ -90,6 +103,7 @@ export function matchesIfNoneMatch(header: string | undefined, etag: string): bo
 
 interface RarCache {
   pages: string[];
+  oversizedPages: ReadonlySet<string>;
 }
 
 interface SevenZipPages {
@@ -217,10 +231,12 @@ export class CbzService implements OnModuleDestroy {
     if (cached && sameStamp(cached.stamp, stamp)) return cached.value;
 
     const pages: string[] = [];
+    const entries: RarEntry[] = [];
     try {
       const extractor = await createExtractorFromFile({ filepath: filePath });
       const { fileHeaders } = extractor.getFileList();
       for (const h of fileHeaders) {
+        entries.push(h);
         if (!h.flags.directory && isImage(h.name) && !isHidden(h.name)) {
           pages.push(h.name);
         }
@@ -234,8 +250,9 @@ export class CbzService implements OnModuleDestroy {
       }
     }
 
+    withinArchiveBounds(() => assertRarExpansion(entries, stamp.size));
     pages.sort(compareArchiveEntryNames);
-    const value = { pages };
+    const value = { pages, oversizedPages: oversizedRarNames(entries, MAX_CBZ_ENTRY_BYTES) };
     this.rarCache.set(fileId, { stamp, value });
     return value;
   }
@@ -296,9 +313,7 @@ export class CbzService implements OnModuleDestroy {
   }
 
   private async extractSevenZPages(fileId: number, filePath: string, stamp: FileStamp): Promise<SevenZipPages> {
-    const extracted = await extractCb7ToDisk(filePath, (expandedBytes) => this.evictSevenZipCache(expandedBytes)).catch((error: unknown) => {
-      throw error instanceof ReleaseArchiveError ? new UnprocessableEntityException(error.message) : error;
-    });
+    const extracted = await extractCb7ToDisk(filePath, (expandedBytes) => this.evictSevenZipCache(expandedBytes)).catch(rejectOutOfBounds);
 
     const previous = this.sevenZPages.get(fileId);
     const value = { ...extracted, activeReaders: 0, evicted: false };
@@ -367,10 +382,11 @@ export class CbzService implements OnModuleDestroy {
     }
 
     if (comic.format === 'cbr') {
-      const { pages } = await this.getRarCache(fileId, comic.absolutePath, comic.stamp);
+      const { pages, oversizedPages } = await this.getRarCache(fileId, comic.absolutePath, comic.stamp);
       if (pageIndex < 0 || pageIndex >= pages.length) {
         throw new NotFoundException(`Page ${pageIndex} out of range`);
       }
+      if (oversizedPages.has(pages[pageIndex])) throw new UnprocessableEntityException('CBR page expands to more than BookOrbit will extract');
       const stream = await this.extractRarPage(comic.absolutePath, pages[pageIndex]);
       return { notModified: false, etag, stream, mimeType: mimeForExt(pages[pageIndex]) };
     }
