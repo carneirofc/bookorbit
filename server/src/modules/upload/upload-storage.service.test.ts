@@ -168,6 +168,14 @@ describe('UploadStorageService', () => {
     expect(await readdir(control.tempDir)).toEqual(['source.epub']);
   });
 
+  it('stops a stream that other uploads leave without space after it started', async () => {
+    vi.mocked(spendableBytes).mockResolvedValueOnce(Number.POSITIVE_INFINITY).mockResolvedValueOnce(0);
+    const megabytes = Array.from({ length: 20 }, () => Buffer.alloc(1_024 * 1_024));
+
+    await expect(service.streamToTemp(Readable.from(megabytes))).rejects.toMatchObject({ status: 507 });
+    expect(await readdir(control.tempDir)).toEqual(['source.epub']);
+  });
+
   it('gives up a source that sends nothing for the idle timeout and removes its temporary file', async () => {
     const input = new PassThrough();
     input.write(payload);

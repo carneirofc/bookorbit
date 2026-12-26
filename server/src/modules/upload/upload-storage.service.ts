@@ -24,6 +24,8 @@ export type LinkedPlacement = 'linked' | 'copied';
 /** Errors that mean this filesystem pair cannot hard link, so a copy is the way to place the file. */
 const LINK_UNAVAILABLE_CODES = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EMLINK']);
 
+const SPACE_CHECK_INTERVAL_BYTES = 16 * 1_024 * 1_024;
+
 @Injectable()
 export class UploadStorageService {
   private readonly logger = new Logger(UploadStorageService.name);
@@ -45,7 +47,8 @@ export class UploadStorageService {
     const configuredMb = await this.appSettings.getMaxUploadSizeMb();
     const configuredBytes = Math.min(HARD_MAX_UPLOAD_BYTES, configuredMb * 1_024 * 1_024);
     const limitBytes = Math.min(configuredBytes, requestedLimitBytes ?? configuredBytes);
-    const spendable = await spendableBytes(tmpdir());
+    let spendable = await spendableBytes(tmpdir());
+    let spaceCheckedAt = 0;
     let totalBytes = 0;
     let idleTimer: NodeJS.Timeout | undefined;
     const armIdleTimer = () => {
@@ -65,7 +68,16 @@ export class UploadStorageService {
           callback(uploadError.storageFull());
           return;
         }
-        callback(null, chunk);
+        if (totalBytes - spaceCheckedAt < SPACE_CHECK_INTERVAL_BYTES) {
+          callback(null, chunk);
+          return;
+        }
+        spaceCheckedAt = totalBytes;
+        spendableBytes(tmpdir()).then((left) => {
+          spendable = totalBytes + left;
+          if (left === 0) callback(uploadError.storageFull());
+          else callback(null, chunk);
+        }, callback);
       },
     });
 
