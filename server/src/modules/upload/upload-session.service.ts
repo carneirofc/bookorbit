@@ -16,10 +16,14 @@ import { Inject } from '@nestjs/common';
 import type { UploadSessionRow } from '../../db/schema';
 import type { RequestUser } from '../../common/types/request-user';
 import { storageConfig } from '../../config/config';
+import { spendableBytes } from '../../common/utils/free-space';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import {
   HARD_MAX_UPLOAD_BYTES,
   UPLOAD_CHUNK_SIZE_BYTES,
+  UPLOAD_MAX_OPEN_FULL_SIZE_FILES_PER_USER,
+  UPLOAD_MAX_OPEN_SESSIONS_PER_USER,
+  UPLOAD_SESSION_IDLE_MS,
   UPLOAD_SESSION_RETENTION_MS,
   UPLOAD_SESSION_TTL_MS,
 } from '../../common/constants/upload.constants';
@@ -115,6 +119,28 @@ export class UploadSessionService implements OnApplicationBootstrap {
     if (target.kind === 'book_request') await this.requestReceiver().admit(target.requestFileId, filename, dto.sizeBytes, user);
     else await this.validateTarget(target, filename, user);
 
+    return this.withLock(`user:${user.id}`, async () => {
+      await this.makeRoomFor(user.id, dto.sizeBytes, maxBytes);
+      return this.openSession(dto, target, filename, user);
+    });
+  }
+
+  private async makeRoomFor(userId: number, sizeBytes: number, maxFileBytes: number): Promise<void> {
+    if (sizeBytes > (await spendableBytes(this.stagingDirectory))) throw uploadError.storageFull();
+
+    const open = await this.repo.findReceivingByUser(userId);
+    const maxOpenBytes = UPLOAD_MAX_OPEN_FULL_SIZE_FILES_PER_USER * maxFileBytes;
+    const idleBefore = Date.now() - UPLOAD_SESSION_IDLE_MS;
+    let openBytes = open.reduce((total, session) => total + session.sizeBytes, 0);
+    while (open.length >= UPLOAD_MAX_OPEN_SESSIONS_PER_USER || openBytes + sizeBytes > maxOpenBytes) {
+      const longestIdle = open.shift();
+      if (!longestIdle || longestIdle.updatedAt.getTime() > idleBefore) throw uploadError.tooManyOpen();
+      await this.cancelReceiving(longestIdle.id);
+      openBytes -= longestIdle.sizeBytes;
+    }
+  }
+
+  private async openSession(dto: CreateUploadSessionDto, target: UploadTarget, filename: string, user: RequestUser): Promise<UploadSessionResponse> {
     const id = randomUUID();
     const stagingPath = join(this.stagingDirectory, `${id}.upload`);
     const handle = await open(stagingPath, 'wx');
@@ -178,6 +204,7 @@ export class UploadSessionService implements OnApplicationBootstrap {
         if (offset !== row.receivedBytes) throw offsetMismatch(row.receivedBytes, offset);
         if (stagedChunk.sizeBytes > row.sizeBytes - row.receivedBytes) throw uploadError.tooLarge('Chunk exceeds the remaining upload size');
         if (row.receivedBytes === 0) await this.refuseUnreadableStart(row, stagedChunk);
+        if (stagedChunk.sizeBytes > (await spendableBytes(this.stagingDirectory))) throw uploadError.storageFull();
 
         try {
           await pipeline(createReadStream(stagedChunk.tempPath), createWriteStream(row.stagingPath, { flags: 'a' }));
@@ -305,14 +332,16 @@ export class UploadSessionService implements OnApplicationBootstrap {
    */
   async cancelForRequestFiles(requestFileIds: number[]): Promise<void> {
     if (requestFileIds.length === 0) return;
-    for (const row of await this.repo.findReceivingForRequestFiles(requestFileIds)) {
-      await this.withLock(row.id, async () => {
-        const current = await this.repo.findById(row.id);
-        if (!current || current.status !== 'receiving') return;
-        await this.repo.update(current.id, { status: 'cancelled', completedAt: new Date() });
-        await this.storageService.cleanup(current.stagingPath);
-      });
-    }
+    for (const row of await this.repo.findReceivingForRequestFiles(requestFileIds)) await this.cancelReceiving(row.id);
+  }
+
+  private async cancelReceiving(id: string): Promise<void> {
+    await this.withLock(id, async () => {
+      const current = await this.repo.findById(id);
+      if (!current || current.status !== 'receiving') return;
+      await this.repo.update(current.id, { status: 'cancelled', completedAt: new Date() });
+      await this.storageService.cleanup(current.stagingPath);
+    });
   }
 
   @Interval(60 * 60 * 1_000)
@@ -557,7 +586,8 @@ export class UploadSessionService implements OnApplicationBootstrap {
   }
 
   private async fail(id: string, errorCode: string, errorMessage: string): Promise<void> {
-    await this.repo.update(id, { status: 'failed', errorCode, errorMessage: errorMessage.slice(0, 2_000), completedAt: new Date() });
+    const row = await this.repo.update(id, { status: 'failed', errorCode, errorMessage: errorMessage.slice(0, 2_000), completedAt: new Date() });
+    if (row) await this.storageService.cleanup(row.stagingPath);
   }
 
   private toResponse(row: UploadSessionRow): UploadSessionResponse {

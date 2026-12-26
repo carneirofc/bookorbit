@@ -7,9 +7,12 @@ import { join } from 'path';
 import { Readable } from 'stream';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
+import { spendableBytes } from '../../common/utils/free-space';
 import { uploadError } from './upload-errors';
 import { UploadSessionService } from './upload-session.service';
 import { UploadValidatorService } from './upload-validator.service';
+
+vi.mock('../../common/utils/free-space', () => ({ spendableBytes: vi.fn() }));
 
 describe('UploadSessionService', () => {
   let root: string;
@@ -29,7 +32,13 @@ describe('UploadSessionService', () => {
     root = await mkdtemp(join(tmpdir(), 'bookorbit-upload-session-test-'));
     await mkdir(join(root, 'upload-sessions'), { recursive: true });
     rows = new Map();
+    vi.mocked(spendableBytes).mockResolvedValue(Number.POSITIVE_INFINITY);
     repo = {
+      findReceivingByUser: vi.fn((userId: number) =>
+        [...rows.values()]
+          .filter((row) => row.userId === userId && row.status === 'receiving')
+          .sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime()),
+      ),
       findByIdempotencyKey: vi.fn(
         (userId: number, key: string) => [...rows.values()].find((row) => row.userId === userId && row.idempotencyKey === key) ?? null,
       ),
@@ -194,6 +203,67 @@ describe('UploadSessionService', () => {
 
     expect(second.id).toBe(first.id);
     expect(repo.releaseIdempotencyKey).not.toHaveBeenCalled();
+  });
+
+  describe('limits on unfinished uploads', () => {
+    const MB = 1_024 * 1_024;
+    const limitReached = { status: 429, response: { errorCode: UploadErrorCode.TooManyOpen } };
+    const openSession = (key: number, sizeBytes = 10) => service.create({ ...createDto(), idempotencyKey: `upload-key-${key}`, sizeBytes }, user);
+    const leaveIdle = (id: string) => rows.set(id, { ...rows.get(id), updatedAt: new Date(Date.now() - 61 * 60_000) });
+
+    it('refuses another session once a user has 20 open, but not to another user', async () => {
+      for (let key = 0; key < 20; key++) await openSession(key);
+
+      await expect(openSession(20)).rejects.toMatchObject(limitReached);
+      await expect(service.create({ ...createDto(), idempotencyKey: 'upload-key-20' }, { ...user, id: 8 })).resolves.toBeDefined();
+    });
+
+    it('refuses a session that takes the open total past three files of the largest size', async () => {
+      for (let key = 0; key < 3; key++) await openSession(key, 500 * MB);
+
+      await expect(openSession(3, 1)).rejects.toMatchObject(limitReached);
+    });
+
+    it('holds the limit when the sessions are requested together', async () => {
+      const results = await Promise.allSettled(Array.from({ length: 30 }, (_, key) => openSession(key)));
+
+      expect(results.filter(({ status }) => status === 'fulfilled')).toHaveLength(20);
+    });
+
+    it('gives up the longest idle session to make room for a new one', async () => {
+      const sessions = await Promise.all([0, 1, 2].map((key) => openSession(key, 500 * MB)));
+      leaveIdle(sessions[1]!.id);
+      const { stagingPath } = rows.get(sessions[1]!.id);
+
+      await openSession(3, 500 * MB);
+
+      expect(sessions.map(({ id }) => rows.get(id).status)).toEqual(['receiving', 'cancelled', 'receiving']);
+      await expect(readFile(stagingPath)).rejects.toThrow('ENOENT');
+    });
+
+    it('refuses a session or a chunk the disk has no room for', async () => {
+      const response = await openSession(0);
+      vi.mocked(spendableBytes).mockResolvedValue(9);
+      const chunkPath = join(root, 'chunk');
+      await writeFile(chunkPath, '%PDF-12345');
+      storage.streamToTemp.mockResolvedValue({ tempPath: chunkPath, sizeBytes: 10 });
+
+      const storageFull = { status: 507, response: { errorCode: UploadErrorCode.StorageFull } };
+      await expect(openSession(1)).rejects.toMatchObject(storageFull);
+      await expect(service.appendChunk(response.id, 0, undefined, Readable.from('ignored'), user)).rejects.toMatchObject(storageFull);
+      expect(await readFile(rows.get(response.id).stagingPath)).toHaveLength(0);
+    });
+
+    it('frees the bytes of an upload whose import failed', async () => {
+      const response = await completableSession();
+      const { stagingPath } = rows.get(response.id);
+      upload.addFileToBook.mockRejectedValue(uploadError.duplicate('Already there'));
+
+      await service.complete(response.id, user);
+
+      await vi.waitFor(() => expect(rows.get(response.id).status).toBe('failed'));
+      await vi.waitFor(() => expect(readFile(stagingPath)).rejects.toThrow('ENOENT'));
+    });
   });
 
   it('rejects an existing_book target whose folder path is a file', async () => {

@@ -6,10 +6,13 @@ import { join } from 'path';
 import { PassThrough, Readable, Writable } from 'stream';
 import { randomUUID } from 'crypto';
 
+import { spendableBytes } from '../../common/utils/free-space';
 import { AppSettingsService } from '../app-settings/app-settings.service';
 import { UploadStorageService } from './upload-storage.service';
 
 const control = vi.hoisted(() => ({ tempDir: '' }));
+
+vi.mock('../../common/utils/free-space', () => ({ spendableBytes: vi.fn().mockResolvedValue(Number.POSITIVE_INFINITY) }));
 
 vi.mock('fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs/promises')>();
@@ -155,6 +158,13 @@ describe('UploadStorageService', () => {
       })(),
     );
     await expect(service.streamToTemp(input)).rejects.toBe(failure);
+    expect(await readdir(control.tempDir)).toEqual(['source.epub']);
+  });
+
+  it('stops a stream once it would use up the space the disk can spare', async () => {
+    vi.mocked(spendableBytes).mockResolvedValueOnce(payload.length - 1);
+    await expect(service.streamToTemp(Readable.from([payload]))).rejects.toMatchObject({ status: 507 });
+    expect(spendableBytes).toHaveBeenCalledWith(control.tempDir);
     expect(await readdir(control.tempDir)).toEqual(['source.epub']);
   });
 
