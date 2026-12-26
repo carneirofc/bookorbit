@@ -1,6 +1,8 @@
 import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
+
 export interface TokenResponse {
   accessToken: string;
   idToken: string;
@@ -50,13 +52,14 @@ export class OidcTokenClientService {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      redirect: 'error',
       signal: AbortSignal.timeout(this.tokenExchangeTimeoutMs),
     });
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       this.logger.warn(
-        `[auth.oidc_token_exchange] [fail] status=${res.status} errorClass=InternalServerErrorException error="${text || 'non-ok response'}" - token exchange failed`,
+        `[auth.oidc_token_exchange] [fail] status=${res.status} errorClass=InternalServerErrorException error="${sanitizeLogValue(text || 'non-ok response')}" - token exchange failed`,
       );
       throw new InternalServerErrorException('Token exchange with OIDC provider failed');
     }
@@ -74,12 +77,13 @@ export class OidcTokenClientService {
     try {
       const res = await fetch(userinfoEndpoint, {
         headers: { Authorization: `Bearer ${accessToken}` },
+        redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         this.logger.warn(
-          `[auth.oidc_userinfo] [fail] status=${res.status} errorClass=InternalServerErrorException error="${text || 'non-ok response'}" - userinfo fetch failed`,
+          `[auth.oidc_userinfo] [fail] status=${res.status} errorClass=InternalServerErrorException error="${sanitizeLogValue(text || 'non-ok response')}" - userinfo fetch failed`,
         );
         throw new InternalServerErrorException('Failed to fetch OIDC userinfo');
       }
@@ -90,7 +94,7 @@ export class OidcTokenClientService {
       }
       const errorClass = error instanceof Error ? error.name : 'UnknownError';
       const errorMessage = error instanceof Error ? error.message : 'unknown error';
-      this.logger.warn(`[auth.oidc_userinfo] [fail] errorClass=${errorClass} error="${errorMessage}" - userinfo fetch failed`);
+      this.logger.warn(`[auth.oidc_userinfo] [fail] errorClass=${errorClass} error="${sanitizeLogValue(errorMessage)}" - userinfo fetch failed`);
       throw new InternalServerErrorException('Failed to fetch OIDC userinfo');
     }
   }
