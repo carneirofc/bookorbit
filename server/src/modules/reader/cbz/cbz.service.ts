@@ -4,13 +4,14 @@ import { createReadStream } from 'fs';
 import { mkdtemp, rm, stat } from 'fs/promises';
 import { tmpdir } from 'os';
 import { extname, join } from 'path';
-import { createExtractorFromFile, UnrarError } from 'node-unrar-js';
+import { UnrarError } from 'node-unrar-js';
 import { imageContentTypeFromPath } from '../../../common/image-content-type';
 import { detectComicContainerFormat } from '../../../common/comic-format-detect';
 import { createCbzZipEntryReadStream, MAX_CBZ_ENTRY_BYTES, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
 import { compareArchiveEntryNames } from '../../../common/archive-entry-sort';
 import { assertRarExpansion, oversizedRarNames, type RarEntry } from '../../../common/archive/archive-expansion';
 import { ReleaseArchiveError } from '../../../common/archive/release-archive';
+import { openRarFile } from '../../../common/archive/unrar';
 import { cb7PagePath, extractCb7ToDisk, removeCb7Extraction } from './cb7-disk-extraction';
 
 import type { RequestUser } from '../../../common/types/request-user';
@@ -233,7 +234,7 @@ export class CbzService implements OnModuleDestroy {
     const pages: string[] = [];
     const entries: RarEntry[] = [];
     try {
-      const extractor = await createExtractorFromFile({ filepath: filePath });
+      const extractor = await openRarFile({ filepath: filePath });
       const { fileHeaders } = extractor.getFileList();
       for (const h of fileHeaders) {
         entries.push(h);
@@ -263,7 +264,7 @@ export class CbzService implements OnModuleDestroy {
     const extractedName = `page${extname(pageName)}`;
     let found = false;
     try {
-      const extractor = await createExtractorFromFile({ filepath: filePath, targetPath: tempDir, filenameTransform: () => extractedName });
+      const extractor = await openRarFile({ filepath: filePath, targetPath: tempDir, filenameTransform: () => extractedName });
       // Pass an array so the extractor stops after the first match and never
       // hits the malformed end-of-archive marker present in some RAR 1.5 files.
       const { files } = extractor.extract({ files: [pageName] });

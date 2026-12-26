@@ -5,6 +5,7 @@ import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 
 import { createSevenZipTempId, getSevenZip } from '../sevenzip';
+import { openRarFile } from './unrar';
 
 /**
  * Expanding a release that arrived as RAR, ZIP or 7z, into a staging directory and never into the
@@ -192,8 +193,7 @@ function meterBytes(budget: ArchiveBudget): Transform {
 }
 
 async function extractRar(archivePath: string, targetDirectory: string, budget: ArchiveBudget): Promise<void> {
-  const { createExtractorFromFile } = await import('node-unrar-js');
-  const extractor = await createExtractorFromFile({ filepath: archivePath, targetPath: targetDirectory }).catch(() => {
+  const extractor = await openRarFile({ filepath: archivePath, targetPath: targetDirectory }).catch(() => {
     throw new ReleaseArchiveError('That RAR file could not be read');
   });
 

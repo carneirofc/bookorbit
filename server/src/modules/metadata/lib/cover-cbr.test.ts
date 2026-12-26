@@ -1,5 +1,6 @@
 vi.mock('fs/promises', () => ({ readFile: vi.fn() }));
 vi.mock('node-unrar-js', () => ({ createExtractorFromData: vi.fn() }));
+vi.mock('../../../common/archive/archive-wasm', () => ({ loadArchiveWasm: () => Promise.resolve(new ArrayBuffer(0)) }));
 
 import { readFile } from 'fs/promises';
 import { createExtractorFromData } from 'node-unrar-js';

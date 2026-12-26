@@ -51,3 +51,36 @@ function fileRecord({ name, data, declaredBytes }: RarFixtureEntry): Buffer {
 export function buildRarFixture(entries: RarFixtureEntry[]): Buffer {
   return Buffer.concat([SIGNATURE, plainHeader(0x73, 11), ...entries.map(fileRecord), plainHeader(0x7b, 5, 0x4000)]);
 }
+
+const RAR5_SIGNATURE = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]);
+const RAR5_MIN_DICTIONARY_BYTES = 128 * 1024;
+const RAR5_METHOD_NORMAL = 3;
+const RAR5_UNIX_HOST = 1;
+const RAR5_REGULAR_FILE = 0x20;
+
+function varUint(value: number): Buffer {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    const low = remaining % 128;
+    remaining = Math.floor(remaining / 128);
+    bytes.push(remaining > 0 ? low | 0x80 : low);
+  } while (remaining > 0);
+  return Buffer.from(bytes);
+}
+
+function rar5Header(...fields: (number | Buffer)[]): Buffer {
+  const body = Buffer.concat(fields.map((field) => (typeof field === 'number' ? varUint(field) : field)));
+  const sized = Buffer.concat([varUint(body.length), body]);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32LE(crc32(sized));
+  return Buffer.concat([checksum, sized]);
+}
+
+export function buildRar5DictionaryFixture(name: string, dictionaryBytes: number): Buffer {
+  const compressed = Buffer.alloc(64, 0xaa);
+  const compression = (RAR5_METHOD_NORMAL << 7) | (Math.log2(dictionaryBytes / RAR5_MIN_DICTIONARY_BYTES) << 10);
+  const nameBytes = Buffer.from(name);
+  const file = rar5Header(2, 2, compressed.length, 0, 1000, RAR5_REGULAR_FILE, compression, RAR5_UNIX_HOST, nameBytes.length, nameBytes);
+  return Buffer.concat([RAR5_SIGNATURE, rar5Header(1, 0, 0), file, compressed, rar5Header(5, 0, 0)]);
+}

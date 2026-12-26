@@ -3,6 +3,7 @@
 
 import { randomUUID } from 'crypto';
 
+import { loadArchiveWasm } from './archive/archive-wasm';
 import { forwardSevenZipOutput } from './sevenzip-output';
 
 export interface SevenZipFS {
@@ -41,9 +42,9 @@ export async function getSevenZip(): Promise<SevenZipModule> {
 
   if (!_instancePromise) {
     _instancePromise = import('7z-wasm')
-      .then((mod) => {
+      .then(async (mod) => {
         const factory = (mod.default ?? mod) as unknown as (opts?: object) => Promise<SevenZipModule>;
-        return factory({ print: forwardSevenZipOutput });
+        return factory({ print: forwardSevenZipOutput, wasmBinary: await loadArchiveWasm('7z-wasm/7zz.wasm') });
       })
       .then((module) => {
         _instance = module;

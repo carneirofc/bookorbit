@@ -286,7 +286,7 @@ describe('CbzService', () => {
     expect(streamed.mimeType).toBe('image/jpeg');
     await expect(service.getPageCount(6, user)).resolves.toBe(2);
     expect(mockCreateExtractorFromFile).toHaveBeenCalledTimes(2);
-    expect(mockCreateExtractorFromFile.mock.calls[0]![0]).toEqual({ filepath: '/books/six.cbr' });
+    expect(mockCreateExtractorFromFile.mock.calls[0]![0]).toMatchObject({ filepath: '/books/six.cbr' });
     await vi.waitFor(() => expect(access(extractionDir)).rejects.toThrow());
   });
 

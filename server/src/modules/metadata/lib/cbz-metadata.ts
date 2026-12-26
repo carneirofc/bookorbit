@@ -1,9 +1,10 @@
 import { readFile } from 'fs/promises';
 import { XMLParser } from 'fast-xml-parser';
-import { createExtractorFromData, UnrarError } from 'node-unrar-js';
+import { UnrarError } from 'node-unrar-js';
 import { parseSeriesIndex } from '@bookorbit/types';
 import { extractCbzZipEntry, isSupportedCbzZipCompression, readCbzZipIndex } from '../../../common/cbz-zip-reader';
 import { assertRarExpansion, extractSevenZipEntry, listSevenZipEntries, type RarEntry } from '../../../common/archive/archive-expansion';
+import { openRarData } from '../../../common/archive/unrar';
 import { getSevenZip } from '../../../common/sevenzip';
 import { identifyComicInfoLink, splitComicInfoWeb, type ComicInfoLinkProviderKey } from '../../../common/utils/comic-info-web.utils';
 import { parsePublishedDateKey, parsePublishedYear } from '../../../common/utils/published-date.utils';
@@ -341,7 +342,7 @@ export async function extractCbrMetadata(absolutePath: string): Promise<ParsedCb
     const buf = await readFile(absolutePath);
     const ab = toArrayBuffer(buf);
 
-    const extractor = await createExtractorFromData({ data: ab });
+    const extractor = await openRarData(ab);
     const seen: RarEntry[] = [];
     const { files } = extractor.extract({
       files: (header) => {
