@@ -9,7 +9,15 @@ import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { bookFiles } from '../../db/schema';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readContentDocument, readZipMarkup } from '../../common/zip-entry-buffer';
+import { XmlNestingError } from '../../common/utils/xml-markup.utils';
+import {
+  CONTAINER_XML_MAX_BYTES,
+  CONTENT_DOCUMENT_MAX_BYTES,
+  PACKAGE_DOCUMENT_MAX_BYTES,
+  readContentDocument,
+  readZipMarkup,
+  ZipEntryLimitError,
+} from '../../common/zip-entry-buffer';
 import { ChapterDocumentCache } from './chapter-document-cache';
 import { ChapterDocument, parseChapterDocument } from './position-converter.core';
 
@@ -17,6 +25,7 @@ type Db = NodePgDatabase<typeof schema>;
 
 const EVENT = 'position_converter.epub_dom';
 const SPINE_CACHE_MAX = 24;
+const WEIGHT_READ_PER_CHAR = 4;
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -119,6 +128,20 @@ export async function loadChapterFromZip(zip: unzipper.CentralDirectory, href: s
   return parseChapterDocument(xhtml, canonicalKepub);
 }
 
+async function loadUnlessRefused(
+  zip: unzipper.CentralDirectory,
+  href: string,
+  canonicalKepub: boolean,
+): Promise<{ doc: ChapterDocument | null; weight: number }> {
+  try {
+    const doc = await loadChapterFromZip(zip, href, canonicalKepub);
+    return { doc, weight: doc?.weight ?? 0 };
+  } catch (error) {
+    if (error instanceof ZipEntryLimitError || error instanceof XmlNestingError) return { doc: null, weight: CONTENT_DOCUMENT_MAX_BYTES };
+    throw error;
+  }
+}
+
 interface SpineCacheEntry {
   absolutePath: string;
   format: string;
@@ -169,9 +192,12 @@ export class EpubDomService {
       const zip = await unzipper.Open.file(entry.absolutePath);
       const chapters: Array<{ chapterIndex: number; text: string }> = [];
       let total = 0;
+      let weight = 0;
       for (const [chapterIndex, href] of entry.spine.hrefs.entries()) {
-        if (total >= maxChars) break;
-        const doc = await loadChapterFromZip(zip, href, entry.format === 'kepub');
+        if (total >= maxChars || weight >= maxChars * WEIGHT_READ_PER_CHAR) break;
+        const read = await loadUnlessRefused(zip, href, entry.format === 'kepub');
+        weight += read.weight;
+        const { doc } = read;
         if (!doc) continue;
         chapters.push({ chapterIndex, text: doc.index.collapsed });
         total += doc.index.collapsed.length;

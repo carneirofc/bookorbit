@@ -88,6 +88,29 @@ describe('EpubDomService', () => {
     await expect(loading).rejects.toBeInstanceOf(ZipEntryLimitError);
   });
 
+  describe('reading the text of a whole book', () => {
+    const readTexts = async (path: string, maxChars?: number) =>
+      (await new EpubDomService(makeDb(path) as never).readChapterTexts(1, maxChars))?.chapters;
+
+    it.each([
+      ['too large', () => `<html><body>${'a<b/>'.repeat(150_000)}</body></html>`],
+      ['nested too deeply', () => `<html><body>${'<b>'.repeat(2_000)}text</body></html>`],
+    ])('passes over a chapter that is %s and reads the rest', async (_case, chapter) => {
+      const path = join(dir, 'one-refused.epub');
+      await buildEpub(path, { chapter: chapter() });
+
+      await expect(readTexts(path)).resolves.toEqual([{ chapterIndex: 1, text: expect.stringContaining('Second chapter text.') }]);
+    });
+
+    it('stops once it has read enough markup, even when the chapters hold no text', async () => {
+      const path = join(dir, 'repeated.epub');
+      const contentOpf = CONTENT_OPF.replace('<itemref idref="ch1"/>', '<itemref idref="ch1"/>'.repeat(50));
+      await buildEpub(path, { chapter: `<html><body>${'<b/>'.repeat(1_000)}</body></html>`, contentOpf });
+
+      expect((await readTexts(path, 100_000))!.length).toBeLessThan(10);
+    });
+  });
+
   it('reads the spine in order from a real zip', async () => {
     const zip = await unzipper.Open.file(epubPath);
     const spine = await readEpubSpine(zip);
