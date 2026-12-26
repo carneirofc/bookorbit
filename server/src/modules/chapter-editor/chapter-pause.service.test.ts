@@ -6,6 +6,7 @@ vi.mock('node:child_process', async () => {
   return { execFile: Object.assign(vi.fn(), { [promisify.custom]: mocks.run }) };
 });
 
+import { localToolEnv } from '../../common/utils/child-process-env';
 import {
   AudioToolMissingError,
   buildArgs,
@@ -375,6 +376,7 @@ describe('ChapterPauseService.readPeaks', () => {
     expect(mocks.run).toHaveBeenCalledTimes(1);
     expect(mocks.run).toHaveBeenCalledWith(FFMPEG, buildPeakArgs([PART_1, PART_2]), {
       encoding: 'buffer',
+      env: localToolEnv(),
       timeout: expect.any(Number),
       killSignal: 'SIGKILL',
       maxBuffer: 80_000 * 2 + 64 * 1024,

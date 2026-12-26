@@ -1,6 +1,8 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 
+import { localToolEnv } from '../../../common/utils/child-process-env';
+
 const execFileAsync = promisify(execFile);
 const PDFINFO_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 // A crafted PDF can make poppler spin; bound the wall-clock so it cannot hang a worker.
@@ -52,7 +54,7 @@ function cleanXmp(value: string | null): string | null {
 }
 
 async function runPdfInfo(args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('pdfinfo', args, { maxBuffer: PDFINFO_MAX_BUFFER_BYTES, timeout: PDFINFO_TIMEOUT_MS });
+  const { stdout } = await execFileAsync('pdfinfo', args, { env: localToolEnv(), maxBuffer: PDFINFO_MAX_BUFFER_BYTES, timeout: PDFINFO_TIMEOUT_MS });
   return stdout;
 }
 

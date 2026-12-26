@@ -50,6 +50,11 @@ export default tseslint.config(
           message:
             'unzipper inflates .buffer() into memory with no size limit. Read the entry through readZipEntry, readZipEntryPrefix or readZipMarkup in common/zip-entry-buffer.',
         },
+        {
+          selector: "CallExpression[callee.name=/^(spawn|execFile|execFileAsync)$/]:not(:has(Property[key.name='env']))",
+          message:
+            'A child process inherits every server secret unless it gets its own environment. Pass env: localToolEnv() or networkToolEnv() from common/utils/child-process-env.',
+        },
       ],
     },
   },

@@ -8,6 +8,7 @@ import { promisify } from 'util';
 import { Inject, Injectable, BadRequestException, Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 
+import { localToolEnv } from '../../../common/utils/child-process-env';
 import { storageConfig } from '../../../config/config';
 
 import { KepubifyBinaryService } from './kepubify-binary.service';
@@ -199,7 +200,7 @@ export class KepubConversionService {
   }
   private async runKepubify(binaryPath: string, sourcePath: string, outputPath: string, hyphenate: boolean): Promise<void> {
     const args = hyphenate ? ['--hyphenate', '--output', outputPath, sourcePath] : ['--output', outputPath, sourcePath];
-    await execFileAsync(binaryPath, args, { timeout: KEPUBIFY_TIMEOUT_MS });
+    await execFileAsync(binaryPath, args, { env: localToolEnv(), timeout: KEPUBIFY_TIMEOUT_MS });
   }
 
   private decodableHrefs(input: KepubConversionInput): Promise<DecodedHrefs> {

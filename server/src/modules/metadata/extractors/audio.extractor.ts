@@ -4,6 +4,7 @@ import { extname } from 'path';
 import { promisify } from 'util';
 import { parseSeriesIndex as parseSeriesIndexLabel, type AudiobookChapter } from '@bookorbit/types';
 import type { IAudioMetadata, IFormat, IOptions } from 'music-metadata';
+import { localToolEnv } from '../../../common/utils/child-process-env';
 import { parsePublishedDateKey, parsePublishedYear, publishedYearFromDateKey } from '../../../common/utils/published-date.utils';
 import { prepareEmbeddedCover } from '../lib/cover';
 
@@ -91,7 +92,7 @@ async function extractAudioMetadataWithFfprobe(absolutePath: string, options: { 
     const { stdout } = await execFile(
       FFPROBE_PATH,
       [...FF_PROTOCOL_ARGS, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_chapters', '-show_streams', absolutePath],
-      { timeout: FF_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: FFPROBE_OUTPUT_MAX_BUFFER_BYTES },
+      { env: localToolEnv(), timeout: FF_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: FFPROBE_OUTPUT_MAX_BUFFER_BYTES },
     );
 
     const data: FfprobeOutput = JSON.parse(stdout);
@@ -212,6 +213,7 @@ async function ffprobeLengthSeconds(absolutePath: string): Promise<number | unde
       FFPROBE_PATH,
       [...FF_PROTOCOL_ARGS, '-v', 'quiet', '-print_format', 'json', '-show_entries', 'format=duration', absolutePath],
       {
+        env: localToolEnv(),
         timeout: FF_TIMEOUT_MS,
         killSignal: 'SIGKILL',
         maxBuffer: FFPROBE_OUTPUT_MAX_BUFFER_BYTES,
@@ -346,6 +348,7 @@ async function probeAudioFileWithFfprobe(absolutePath: string): Promise<AudioFil
       FFPROBE_PATH,
       [...FF_PROTOCOL_ARGS, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_chapters', absolutePath],
       {
+        env: localToolEnv(),
         timeout: FF_TIMEOUT_MS,
         killSignal: 'SIGKILL',
         maxBuffer: FFPROBE_OUTPUT_MAX_BUFFER_BYTES,
@@ -381,6 +384,7 @@ export async function extractAudioCover(absolutePath: string): Promise<Buffer | 
   if (metadata && metadata.format.hasAudio !== false) return inProcessCoverBytes(absolutePath, metadata);
   try {
     const { stdout } = await execFile(FFPROBE_PATH, [...FF_PROTOCOL_ARGS, '-v', 'quiet', '-print_format', 'json', '-show_streams', absolutePath], {
+      env: localToolEnv(),
       timeout: FF_TIMEOUT_MS,
       killSignal: 'SIGKILL',
       maxBuffer: FFPROBE_OUTPUT_MAX_BUFFER_BYTES,
@@ -426,6 +430,7 @@ function readFirstVideoFrame(absolutePath: string): Promise<Buffer | null> {
       FFMPEG_PATH,
       [...FF_PROTOCOL_ARGS, '-y', '-i', absolutePath, '-map', '0:v', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
       {
+        env: localToolEnv(),
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: FF_TIMEOUT_MS,
         killSignal: 'SIGKILL',

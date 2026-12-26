@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, ServiceUnavailableException, UnprocessableEntityException, type OnModuleDestroy } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { spawn, type ChildProcess } from 'child_process';
+import { localToolEnv } from '../../common/utils/child-process-env';
 import { djvuConfig } from '../../config/config';
 import { DJVU_LIMITS } from './djvu-container';
 
@@ -20,7 +21,7 @@ export class DjvuProcess implements OnModuleDestroy {
     const commandArgs = limited ? ['--as=805306368', `--fsize=${DJVU_LIMITS.maxOutputBytes}`, `--cpu=${cpuSeconds}`, '--', binary, ...args] : args;
     return new Promise((resolve, reject) => {
       const started = Date.now();
-      const child = spawn(executable, commandArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(executable, commandArgs, { cwd, env: localToolEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
       this.children.add(child);
       const stdout: Buffer[] = [];
       let outputBytes = 0;

@@ -5,6 +5,8 @@ import { promisify } from 'util';
 
 import { Injectable } from '@nestjs/common';
 
+import { localToolEnv } from '../../../common/utils/child-process-env';
+
 const execFileAsync = promisify(execFile);
 const VERSION_TIMEOUT_MS = 5_000;
 
@@ -27,7 +29,7 @@ export class KepubifyBinaryService {
     if (this.cachedVersion) return this.cachedVersion;
     try {
       const binaryPath = await this.getBinaryPath();
-      const { stdout } = await execFileAsync(binaryPath, ['--version'], { timeout: VERSION_TIMEOUT_MS });
+      const { stdout } = await execFileAsync(binaryPath, ['--version'], { env: localToolEnv(), timeout: VERSION_TIMEOUT_MS });
       const version = stdout
         .trim()
         .split('\n')[0]
