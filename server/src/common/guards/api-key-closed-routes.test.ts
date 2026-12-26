@@ -2,10 +2,17 @@ import type { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 
 import { AppSettingsController } from '../../modules/app-settings/app-settings.controller';
+import { DownloadClientController } from '../../modules/book-request/download-clients/download-client.controller';
+import { IndexerManagerController } from '../../modules/book-request/indexers/indexer-manager.controller';
+import { IndexerController } from '../../modules/book-request/indexers/indexer.controller';
 import { EmailProviderController } from '../../modules/email/email-provider.controller';
 import { KoboUserController } from '../../modules/kobo/kobo-user.controller';
 import { KoreaderController } from '../../modules/koreader/koreader.controller';
+import { MetadataHttpProviderController } from '../../modules/metadata-http-provider/metadata-http-provider.controller';
+import { ProviderConfigController } from '../../modules/metadata-preferences/provider-config.controller';
+import { MigrationController } from '../../modules/migration/migration.controller';
 import { OpdsUserController } from '../../modules/opds/opds-user.controller';
+import { TtsAdminController } from '../../modules/tts/tts-admin.controller';
 import { UserController } from '../../modules/user/user.controller';
 import type { ApiKeyCredential } from '../types/request-user';
 import { ApiKeyPolicyGuard } from './api-key-policy.guard';
@@ -73,6 +80,17 @@ const CLOSED: RouteTable = [
       'setContentFilters',
     ],
   ],
+  ['metadata provider keys and cookies', ProviderConfigController, ['getConfig', 'updateConfig', 'testProvider']],
+  [
+    'speech provider keys',
+    TtsAdminController,
+    ['getAllProviders', 'addProvider', 'reorderProviders', 'updateProvider', 'deleteProvider', 'discoverVoices', 'testProvider'],
+  ],
+  ['a stored download client password', DownloadClientController, ['update']],
+  ['a stored indexer credential', IndexerController, ['update']],
+  ['a stored indexer manager key', IndexerManagerController, ['update']],
+  ['a stored metadata provider authorization', MetadataHttpProviderController, ['update']],
+  ['a stored migration database password', MigrationController, ['createSource']],
 ];
 
 const OPEN: RouteTable = [
@@ -82,6 +100,8 @@ const OPEN: RouteTable = [
   ['KOReader sync data', KoreaderController, ['getCredentials', 'getSyncStatus', 'getDevices']],
   ['Kobo devices and settings', KoboUserController, ['listDevices', 'getSettings', 'updateSettings']],
   ['listing people', UserController, ['findAll', 'findById', 'getLibraries']],
+  ['running the request sources', IndexerController, ['findAll', 'create', 'test', 'listPluginUpdates']],
+  ['running the download clients', DownloadClientController, ['findAll', 'create', 'test', 'reconcile']],
 ];
 
 const byRoute = (table: RouteTable) =>

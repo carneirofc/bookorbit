@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Post, Put } from '@nestjs/common';
 import { Permission } from '@bookorbit/types';
 
+import { InteractiveOnly } from '../../../common/decorators/api-key-policy.decorator';
 import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CreateIndexerManagerDto, UpdateIndexerManagerDto, UpdateManagedIndexerSourceDto } from './dto/indexer-manager.dto';
 import { IndexerManagerService } from './indexer-manager.service';
@@ -26,6 +27,7 @@ export class IndexerManagerController {
   }
 
   @Put(':id')
+  @InteractiveOnly()
   update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateIndexerManagerDto) {
     return this.service.update(id, dto);
   }

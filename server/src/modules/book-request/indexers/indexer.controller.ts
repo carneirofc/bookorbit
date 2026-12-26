@@ -23,6 +23,7 @@ import type {
   PluginUpdateStatus,
 } from '@bookorbit/types';
 
+import { InteractiveOnly } from '../../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Auditable } from '../../../common/decorators/auditable.decorator';
 import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
@@ -200,6 +201,7 @@ export class IndexerController {
   }
 
   @Put(':id')
+  @InteractiveOnly()
   @Auditable({
     action: AuditAction.RequestIndexerUpdate,
     resource: AuditResource.RequestIndexer,

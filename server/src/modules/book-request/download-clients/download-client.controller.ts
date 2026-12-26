@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Post, Put } from '@nestjs/common';
 import { AuditAction, AuditResource, Permission } from '@bookorbit/types';
 
+import { InteractiveOnly } from '../../../common/decorators/api-key-policy.decorator';
 import { Auditable } from '../../../common/decorators/auditable.decorator';
 import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { DownloadClientConfigService } from './download-client-config.service';
@@ -71,6 +72,7 @@ export class DownloadClientController {
   }
 
   @Put(':id')
+  @InteractiveOnly()
   @Auditable({
     action: AuditAction.DownloadClientUpdate,
     resource: AuditResource.DownloadClient,

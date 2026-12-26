@@ -999,7 +999,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/book-request/download-clients/download-client.controller.ts",
@@ -1116,7 +1116,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/book-request/indexers/indexer.controller.ts",
@@ -1298,7 +1298,7 @@
     "isPublic": false,
     "allowDefault": false,
     "useGuards": [],
-    "apiKey": "write"
+    "apiKey": "interactive"
   },
   {
     "file": "server/src/modules/book-request/indexers/indexer-manager.controller.ts",

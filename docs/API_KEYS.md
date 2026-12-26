@@ -60,6 +60,8 @@ Some routes are for a person at the keyboard and refuse every key with `403` and
 - reading or changing single sign-on providers and their group mappings;
 - reading the list of all server settings, changing one through it, and changing the API key settings, invitation lifetime, starting permissions, or default library access. File naming settings stay open;
 - creating, changing, testing, or removing an OPDS or KOReader sign-in or a Kobo device, and downloading the KOReader plugin with its sign-in inside;
+- the metadata provider and speech provider settings, which show the stored keys and cookies;
+- changing a saved download client, request indexer, indexer manager, or external metadata provider, or saving a migration source, because the stored password would follow to the new address;
 - App Attest registration and every route that requires an App Attest assertion from the iOS or Android app (see [App attestation](APP_ATTESTATION.md));
 - the Jobs page's list and actions under `/api/v1/jobs`.
 

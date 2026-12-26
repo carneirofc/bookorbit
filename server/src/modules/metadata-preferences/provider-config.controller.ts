@@ -1,6 +1,7 @@
 import { MetadataProviderKey, Permission } from '@bookorbit/types';
 import { BadRequestException, Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Put } from '@nestjs/common';
 
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { UpdateProviderConfigDto } from './dto/update-provider-config.dto';
 import { ProviderConfigService } from './provider-config.service';
@@ -14,6 +15,7 @@ function parseProviderKey(value: string): MetadataProviderKey {
 
 @Controller('metadata-preferences/providers')
 @RequirePermission(Permission.ManageMetadataConfig)
+@InteractiveOnly()
 export class ProviderConfigController {
   constructor(private readonly service: ProviderConfigService) {}
 

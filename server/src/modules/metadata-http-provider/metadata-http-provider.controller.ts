@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPip
 import { AuditAction, AuditResource, Permission } from '@bookorbit/types';
 import type { MetadataHttpProviderView } from '@bookorbit/types';
 
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -52,6 +53,7 @@ export class MetadataHttpProviderController {
   }
 
   @Patch(':id')
+  @InteractiveOnly()
   @Auditable({
     action: AuditAction.MetadataHttpProviderUpdate,
     resource: AuditResource.MetadataHttpProvider,
