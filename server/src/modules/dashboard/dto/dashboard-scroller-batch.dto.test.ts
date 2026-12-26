@@ -16,6 +16,7 @@ describe('DashboardScrollerBatchDto', () => {
       items: [
         { id: 'recent', type: 'recently-added', limit: 20 },
         { id: 'scope', type: 'smart-scope', limit: 50, smartScopeId: 7 },
+        { id: 'collection', type: 'collection', limit: 50, collectionId: 6 },
       ],
     });
 
@@ -38,10 +39,16 @@ describe('DashboardScrollerBatchDto', () => {
 
   it('rejects an invalid nested scroller type', async () => {
     const dto = plainToInstance(DashboardScrollerBatchDto, {
-      items: [{ id: 'invalid-type', type: 'continue-podcasts', limit: 20 }],
+      items: [{ id: 'invalid-type', type: 'mystery-shelf', limit: 20 }],
     });
 
     expect(constraintNames(await validate(dto))).toContain('isIn');
+  });
+
+  it.each([0, 1.5, 'six'])('rejects the collection id %s', async (collectionId) => {
+    const dto = plainToInstance(DashboardScrollerBatchDto, { items: [{ id: 'collection', type: 'collection', limit: 20, collectionId }] });
+
+    expect(await validate(dto)).not.toEqual([]);
   });
 
   it('rejects a nested limit above the shared maximum', async () => {

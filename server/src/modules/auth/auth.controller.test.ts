@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { HEADERS_METADATA } from '@nestjs/common/constants';
 import { Permission } from '@bookorbit/types';
 
 import { FORBIDDEN_PERMISSION_KEY } from '../../common/decorators/forbid-permission.decorator';
@@ -118,13 +119,13 @@ describe('AuthController', () => {
     await controller.listMagicLinks(user);
     await controller.updateMagicLink(user, 1, { isActive: false } as never);
     await controller.revokeMagicLink(user, 1);
-    await controller.loginWithMagicLink({ token: 'raw-token' } as never, reply, req);
+    await controller.loginWithMagicLink({ token: 'raw-token', turnstileToken: 'proof' }, reply, req);
 
     expect(magicLinkService.createToken).toHaveBeenCalledWith(user, { userId: 2, label: 'Demo' });
     expect(magicLinkService.listTokens).toHaveBeenCalled();
     expect(magicLinkService.setActive).toHaveBeenCalledWith(user, 1, false);
     expect(magicLinkService.revokeToken).toHaveBeenCalledWith(user, 1);
-    expect(magicLinkService.loginWithToken).toHaveBeenCalledWith('raw-token', reply, '10.0.0.1');
+    expect(magicLinkService.loginWithToken).toHaveBeenCalledWith('raw-token', reply, '10.0.0.1', 'proof');
   });
 
   it('throws ForbiddenException from listMagicLinks for non-superuser', () => {
@@ -132,6 +133,14 @@ describe('AuthController', () => {
     const user = { id: 2, isSuperuser: false, username: 'viewer' } as never;
 
     expect(() => controller.listMagicLinks(user)).toThrow();
+  });
+
+  it('has the browser drop its cache when an account is signed in or out, but not on a token refresh', () => {
+    const { login, loginWithMagicLink, oidcCallback, logout, refresh } = AuthController.prototype;
+    for (const handler of [login, loginWithMagicLink, oidcCallback, logout]) {
+      expect(Reflect.getMetadata(HEADERS_METADATA, handler)).toEqual([{ name: 'Clear-Site-Data', value: '"cache"' }]);
+    }
+    expect(Reflect.getMetadata(HEADERS_METADATA, refresh)).toBeUndefined();
   });
 
   it('defines throttling metadata only for sensitive auth endpoints', () => {

@@ -12,10 +12,13 @@ import {
   Patch,
   Post,
   Query,
+  UseInterceptors,
 } from '@nestjs/common';
 
 import { AuditAction, AuditResource } from '@bookorbit/types';
 import type { BookQuery, JumpBucketsQuery } from '@bookorbit/types';
+import { KeyReadSafe } from '../../common/decorators/api-key-policy.decorator';
+import { RequestAbortInterceptor } from '../../common/interceptors/request-abort.interceptor';
 import { MAX_OFFSET_ROWS, isOffsetWithinLimit } from '../../common/constants/pagination.constants';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
@@ -23,7 +26,6 @@ import type { RequestUser } from '../../common/types/request-user';
 import { OptionalIntQueryPipe } from '../../common/pipes/optional-int-query.pipe';
 import { BookQueryPipe, JumpBucketsQueryPipe } from '../book/pipes/book-query.pipe';
 import { CollectionBooksDto } from './dto/collection-books.dto';
-import { CollectionPodcastsDto } from './dto/collection-podcasts.dto';
 import { CreateCollectionDto } from './dto/create-collection.dto';
 import { ReorderCollectionsDto } from './dto/reorder-collections.dto';
 import { UpdateCollectionDto } from './dto/update-collection.dto';
@@ -85,12 +87,6 @@ export class CollectionController {
   @Post('membership')
   findAllWithMembership(@Body() dto: CollectionBooksDto, @CurrentUser() user: RequestUser) {
     return this.collectionService.findAllWithSelectionMembership(dto, user);
-  }
-
-  /** Podcast collections for the add-to-collection sheet, flagged with existing membership. */
-  @Get('podcast-membership')
-  findPodcastMembership(@Query('podcastId', ParseIntPipe) podcastId: number, @CurrentUser() user: RequestUser) {
-    return this.collectionService.findAllWithPodcastMembership(user, podcastId);
   }
 
   @Get(':id')
@@ -165,6 +161,7 @@ export class CollectionController {
   }
 
   @Get(':id/books')
+  @UseInterceptors(RequestAbortInterceptor)
   getBooks(
     @Param('id', ParseIntPipe) id: number,
     @CurrentUser() user: RequestUser,
@@ -178,35 +175,15 @@ export class CollectionController {
     return this.collectionService.getBooks(id, user, page, size, collapseSeries, q);
   }
 
-  /** Podcast collections group shows, so membership is by show id rather than a book selection. */
-  @Get(':id/podcasts')
-  getPodcasts(
-    @Param('id', ParseIntPipe) id: number,
-    @CurrentUser() user: RequestUser,
-    @Query('page', new OptionalIntQueryPipe(0)) page: number,
-    @Query('size', new OptionalIntQueryPipe(50)) size: number,
-  ) {
-    this.validateSizeQuery(size);
-    this.validatePageQuery(page, size);
-    return this.collectionService.getPodcasts(id, user, page, size);
-  }
-
-  @Post(':id/podcasts')
-  addPodcasts(@Param('id', ParseIntPipe) id: number, @Body() dto: CollectionPodcastsDto, @CurrentUser() user: RequestUser) {
-    return this.collectionService.addPodcasts(id, dto, user);
-  }
-
-  @Delete(':id/podcasts')
-  removePodcasts(@Param('id', ParseIntPipe) id: number, @Body() dto: CollectionPodcastsDto, @CurrentUser() user: RequestUser) {
-    return this.collectionService.removePodcasts(id, dto, user);
-  }
-
   @Post(':id/books/query')
+  @UseInterceptors(RequestAbortInterceptor)
+  @KeyReadSafe()
   queryBooks(@Param('id', ParseIntPipe) id: number, @Body(BookQueryPipe) query: BookQuery, @CurrentUser() user: RequestUser) {
     return this.collectionService.queryBooks(id, user, query);
   }
 
   @Post(':id/books/jump-buckets')
+  @KeyReadSafe()
   queryJumpBuckets(@Param('id', ParseIntPipe) id: number, @Body(JumpBucketsQueryPipe) query: JumpBucketsQuery, @CurrentUser() user: RequestUser) {
     return this.collectionService.queryJumpBuckets(id, user, query);
   }

@@ -2,10 +2,15 @@ import { BadRequestException } from '@nestjs/common';
 import { z } from 'zod';
 
 import {
-  COMMUNITY_RATING_PROVIDER_KEYS,
+  AUTHOR_GENDERS,
+  isMetadataProviderKeySyntax,
   CUSTOM_FIELD_OPERATORS,
   FIELD_OPERATORS,
   RULE_OPERATORS,
+  isCawpileRuleField,
+  isCawpileScoreRuleValue,
+  isCawpileSlotRuleValue,
+  isCawpileVariant,
   isCustomRuleField,
   isRuleField,
   type CommunityRatingProvider,
@@ -16,9 +21,13 @@ import {
 } from '@bookorbit/types';
 import { isDateKey } from '../../../common/utils/timezone.utils';
 
-const COMMUNITY_RATING_PROVIDER_VALUES = ['any', ...COMMUNITY_RATING_PROVIDER_KEYS] as const;
-
 const DATE_VALUE_FIELDS = new Set<StaticRuleField>(['addedAt', 'startedAt', 'finishedAt', 'publishedDate']);
+const AUTHOR_GENDER_SET = new Set<string>(AUTHOR_GENDERS);
+const NAME_LIST_FIELD_MESSAGES = new Map<string, string>([
+  ['storyArc', 'Story arc rules require a list of names'],
+  ['narrator', 'Narrator rules require a list of names'],
+]);
+const NAME_LIST_OPERATORS = new Set<RuleOperator>(['includesAny', 'includesAll', 'excludesAll']);
 const DATE_VALUE_OPERATORS = new Set<RuleOperator>(['before', 'after', 'between']);
 const RELATIVE_DATE_OPERATORS = new Set<RuleOperator>(['moreThanAgo']);
 const CUSTOM_NUMERIC_OPERATORS = new Set<RuleOperator>(['gt', 'gte', 'lt', 'lte']);
@@ -86,6 +95,25 @@ function checkCustomFieldValue(rule: UnvalidatedRule, ctx: z.RefinementCtx): voi
   }
 }
 
+/** CAWPILE rules compare numbers or a kind only: the base schema's strings and lists never reach the query. */
+function checkCawpileValue(rule: UnvalidatedRule, ctx: z.RefinementCtx): void {
+  const { field, operator, value, valueTo } = rule;
+  if (operator === 'isEmpty' || operator === 'isNotEmpty') return;
+  if (field === 'cawpileKind') {
+    if (!isCawpileVariant(value)) {
+      ctx.addIssue({ code: 'custom', message: "CAWPILE kind rules require 'fiction' or 'nonfiction'", path: ['value'] });
+    }
+    return;
+  }
+  const score = field === 'cawpileScore';
+  const isValid = score ? isCawpileScoreRuleValue : isCawpileSlotRuleValue;
+  const message = score
+    ? 'CAWPILE score rules require a number from 1 to 10 with at most one decimal place'
+    : 'CAWPILE slot rules require a whole number from 1 to 10';
+  if (!isValid(value)) ctx.addIssue({ code: 'custom', message, path: ['value'] });
+  if (operator === 'between' && !isValid(valueTo)) ctx.addIssue({ code: 'custom', message, path: ['valueTo'] });
+}
+
 const ruleSchema: z.ZodType<Rule> = z
   .object({
     type: z.literal('rule'),
@@ -93,7 +121,14 @@ const ruleSchema: z.ZodType<Rule> = z
     operator: z.enum(RULE_OPERATORS as unknown as [string, ...string[]]),
     value: z.union([z.string(), z.number(), z.array(z.string().min(1)).min(1).max(20), z.array(z.number()).min(1).max(20)]).optional(),
     valueTo: z.union([z.string(), z.number()]).optional(),
-    provider: z.enum(COMMUNITY_RATING_PROVIDER_VALUES as unknown as [CommunityRatingProvider, ...CommunityRatingProvider[]]).optional(),
+    // Any provider's ratings can be filtered on, including an external provider's; the built-in list
+    // only seeds the picker.
+    provider: z
+      .string()
+      .refine((value): value is CommunityRatingProvider => value === 'any' || isMetadataProviderKeySyntax(value), {
+        message: 'Unknown rating provider',
+      })
+      .optional(),
   })
   .superRefine((rule, ctx) => {
     const custom = isCustomRuleField(rule.field);
@@ -113,6 +148,21 @@ const ruleSchema: z.ZodType<Rule> = z
     if (custom) {
       checkCustomFieldValue(rule, ctx);
       return;
+    }
+    if (isCawpileRuleField(rule.field)) {
+      checkCawpileValue(rule, ctx);
+      return;
+    }
+    const nameListMessage = NAME_LIST_FIELD_MESSAGES.get(rule.field);
+    if (nameListMessage && NAME_LIST_OPERATORS.has(rule.operator as RuleOperator)) {
+      if (!Array.isArray(rule.value) || rule.value.some((value) => typeof value !== 'string' || !value.trim())) {
+        ctx.addIssue({ code: 'custom', message: nameListMessage, path: ['value'] });
+      }
+    }
+    if (rule.field === 'authorGender' && (rule.operator === 'includesAny' || rule.operator === 'excludesAll')) {
+      if (!Array.isArray(rule.value) || rule.value.some((value) => typeof value !== 'string' || !AUTHOR_GENDER_SET.has(value))) {
+        ctx.addIssue({ code: 'custom', message: 'Unknown author gender', path: ['value'] });
+      }
     }
     if (DATE_VALUE_FIELDS.has(rule.field as StaticRuleField) && DATE_VALUE_OPERATORS.has(rule.operator as RuleOperator)) {
       if (!isValidRuleDateValue(rule.value)) {

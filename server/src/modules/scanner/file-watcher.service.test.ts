@@ -28,6 +28,7 @@ function makeService(db: any = {}) {
     scanBookFolderAsync: vi.fn(),
     scanBookDirectoryAsync: vi.fn(),
     isScanRunning: vi.fn().mockReturnValue(false),
+    ownsPath: vi.fn().mockResolvedValue(true),
     bufferWatcherNotification: vi.fn(),
     bufferBookMissingEvent: vi.fn(),
     bufferBooksUnavailableNotification: vi.fn(),
@@ -51,7 +52,7 @@ describe('onApplicationBootstrap()', () => {
     const db = {
       select: vi
         .fn()
-        .mockReturnValueOnce({ from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([{ id: 42 }]) }) })
+        .mockReturnValueOnce({ from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([{ id: 42, readOnly: true }]) }) })
         .mockReturnValueOnce({ from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([{ path: '/books' }]) }) }),
     };
     const { service } = makeService(db);
@@ -59,7 +60,7 @@ describe('onApplicationBootstrap()', () => {
 
     await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
 
-    expect(startWatcher).toHaveBeenCalledWith(42, ['/books']);
+    expect(startWatcher).toHaveBeenCalledWith(42, ['/books'], true);
     await service.onModuleDestroy();
   });
 });
@@ -67,6 +68,21 @@ describe('onApplicationBootstrap()', () => {
 // ── process() routing ─────────────────────────────────────────────────────────
 
 describe('process()', () => {
+  it('leaves an event under a folder another library owns to that library', async () => {
+    const { service, processor, scannerService } = makeService();
+    (scannerService as any).ownsPath = vi.fn().mockResolvedValue(false);
+    processor.handleCreate = vi.fn();
+    processor.handleUnlink = vi.fn();
+
+    await (service as any).process('create', '/books/comics/Saga/saga.cbz', 1);
+    await (service as any).process('delete', '/books/comics/Saga/saga.cbz', 1);
+
+    expect((scannerService as any).ownsPath).toHaveBeenCalledWith(1, '/books/comics/Saga/saga.cbz');
+    expect(processor.handleCreate).not.toHaveBeenCalled();
+    expect(processor.handleUnlink).not.toHaveBeenCalled();
+    expect(scannerService.scanBookFolderAsync).not.toHaveBeenCalled();
+  });
+
   it('buffers book-missing when handleUnlink returns book-missing', async () => {
     const { service, processor, gateway, scannerService } = makeService();
     const missing = { type: 'book-missing', libraryId: 1, bookIds: [10, 11] };
@@ -159,13 +175,14 @@ describe('process()', () => {
   it('schedules a folder scan and emits book-moved when handleCreate returns book-moved', async () => {
     const { service, processor, gateway, scannerService } = makeService();
     const scheduleFolderScanSpy = vi.spyOn(service as any, 'scheduleFolderScan');
-    processor.handleCreate = vi.fn().mockResolvedValue({ type: 'book-moved', libraryId: 1, bookIds: [5] });
+    const previousRelPaths = new Map([[5, 'Author/old.epub']]);
+    processor.handleCreate = vi.fn().mockResolvedValue({ type: 'book-moved', libraryId: 1, bookIds: [5], previousRelPaths });
 
     await (service as any).process('create', '/books/moved.epub', 1);
 
     expect((gateway as any).emitBookMoved).toHaveBeenCalledWith({ libraryId: 1, bookIds: [5] });
     expect(scheduleFolderScanSpy).toHaveBeenCalledWith('/books/moved.epub', 1);
-    expect(scannerService.refreshRegexMetadataAfterMoveAsync).toHaveBeenCalledWith([5]);
+    expect(scannerService.refreshRegexMetadataAfterMoveAsync).toHaveBeenCalledWith([5], previousRelPaths);
     expect(scannerService.startScanAsync).not.toHaveBeenCalled();
   });
 
@@ -607,6 +624,9 @@ describe('pauseWatcher() / resumeWatcher()', () => {
     // A paused watcher still owns handles, so a real stop must release them.
     expect(close).toHaveBeenCalledTimes(1);
     expect((service as any).pausedWatchers.has(1)).toBe(false);
+    // The run that paused it resumes later and must not bring back a watcher that was switched off.
+    expect(service.resumeWatcher(1)).toBe(false);
+    expect((service as any).subscriptions.has(1)).toBe(false);
   });
 
   it('closes a paused watcher on shutdown', async () => {
@@ -623,6 +643,26 @@ describe('pauseWatcher() / resumeWatcher()', () => {
 
 // A real chokidar watcher over a real directory, because the whole fix rests on the claim that a
 // paused watcher delivers nothing and a resumed one delivers again.
+describe('read-only library polling', () => {
+  it('discovers an externally created file', async () => {
+    vi.useRealTimers();
+    const dir = await mkdtemp(join(tmpdir(), 'bookorbit-polling-'));
+    const { service } = makeService();
+    const { writeFile } = await import('fs/promises');
+    const process = vi.spyOn(service as any, 'process').mockResolvedValue(undefined);
+    try {
+      await service.startWatcher(1, [dir], true);
+      const added = join(dir, 'external.epub');
+      await writeFile(added, 'book');
+      await vi.waitFor(() => expect(process.mock.calls.some((call) => call[1] === added)).toBe(true), { timeout: 15000, interval: 200 });
+    } finally {
+      await service.onModuleDestroy();
+      await rm(dir, { recursive: true, force: true });
+      vi.useFakeTimers();
+    }
+  }, 20000);
+});
+
 describe('pauseWatcher() against a real filesystem', () => {
   it('ignores a file created while paused and sees one created after resuming', async () => {
     vi.useRealTimers();

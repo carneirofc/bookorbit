@@ -2,12 +2,24 @@ import { Injectable, Logger } from '@nestjs/common';
 import { stat } from 'fs/promises';
 
 import type { EpubMediaOverlayPlaylist, EpubMediaOverlayPlaylistItem } from '@bookorbit/types';
-import { isAudioFormat } from '@bookorbit/types';
 
+import { audiobookLayout } from '../../common/utils/audiobook-chapters.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { PositionConverterService } from '../position-converter/position-converter.service';
 import { buildEpubMediaOverlayPlaylistFromFile } from '../reader/epub/epub-media-overlay';
+import {
+  buildAudioTimeline,
+  locateItemByNarratedSeconds,
+  mappedAudioToNarration,
+  mappedNarrationToAudio,
+  narratedSecondsToTimelineSeconds,
+  readAloudDurationsMatch,
+  timelineSecondsToNarratedSeconds,
+  type AudioTimeline,
+  type MappedAudioTimeline,
+} from '../reader/epub/epub-media-overlay-timeline';
 import { BookRepository } from './book.repository';
+import { type AudioSyncFile, type ReadAloudSyncFile, resolveReadAloudSourceTimeline } from './read-aloud-source-timeline';
 
 const EVENT = 'book.audio_ebook_progress_sync';
 const REVERSE_EVENT = 'book.ebook_audio_progress_sync';
@@ -16,8 +28,6 @@ const NARRATION_EVENT = 'book.narration_marker_advance';
 // one and a half minutes, so a page start further back than this is a page the reader went back to.
 const NARRATION_PAGE_SECONDS = 120;
 const PLAYLIST_CACHE_MAX = 12;
-const MAX_DURATION_DIFF_RATIO = 0.05;
-const MAX_DURATION_DIFF_SECONDS = 300;
 
 type SyncFilesResult = NonNullable<Awaited<ReturnType<BookRepository['findAudioEbookProgressSyncFiles']>>>;
 type SyncFile = SyncFilesResult['files'][number];
@@ -25,6 +35,7 @@ type SyncFile = SyncFilesResult['files'][number];
 type PlaylistCacheEntry = {
   absolutePath: string;
   mtimeMs: number;
+  size: number;
   playlist: EpubMediaOverlayPlaylist;
   lastAccessed: number;
 };
@@ -50,11 +61,15 @@ type EbookOverlayPosition = {
   playlist: EpubMediaOverlayPlaylist;
   overlayDurationSeconds: number;
   overlaySeconds: number;
-  audioFiles: SyncFile[];
+  audioLayout: ReturnType<typeof audiobookLayout<SyncFile>>;
   audioTotalSeconds: number | null;
   siblingEpubFiles: SyncFile[];
 };
 
+type GeneratedTimeline = {
+  key: string;
+  timeline: Promise<MappedAudioTimeline | null | undefined>;
+};
 type AudioPosition = {
   currentFileId: number;
   positionSeconds: number;
@@ -65,6 +80,8 @@ type AudioPosition = {
 export class AudiobookEbookProgressSyncService {
   private readonly logger = new Logger(AudiobookEbookProgressSyncService.name);
   private readonly playlistCache = new Map<number, PlaylistCacheEntry>();
+  private readonly timelines = new WeakMap<EpubMediaOverlayPlaylist, AudioTimeline | null>();
+  private readonly generatedTimelines = new WeakMap<EpubMediaOverlayPlaylist, GeneratedTimeline>();
 
   constructor(
     private readonly bookRepo: BookRepository,
@@ -149,7 +166,7 @@ export class AudiobookEbookProgressSyncService {
       if (!position) return false;
 
       const sourceUpdatedAt = params.sourceUpdatedAt ?? new Date();
-      const audio = this.mapOverlayPositionToAudio(position);
+      const audio = await this.mapOverlayPositionToAudio(position);
       if (audio) {
         const saved = await this.bookRepo.upsertAudioProgress(
           params.userId,
@@ -221,6 +238,7 @@ export class AudiobookEbookProgressSyncService {
       if (!progress || (progress.narrationUpdatedAt && progress.narrationUpdatedAt.getTime() >= sourceUpdatedAt.getTime())) return false;
 
       const playlist = await this.getPlaylist(file, params.bookId);
+      if (playlist.items.length === 0) return false;
       const nearest = await this.nearestNarratedFragment(file.id, file.id, playlist, params.cfi ?? null, params.koreaderProgress ?? null);
       if (!nearest) return false;
       const reached = playlist.items.findIndex(
@@ -297,8 +315,10 @@ export class AudiobookEbookProgressSyncService {
     const syncFiles = await this.bookRepo.findAudioEbookProgressSyncFiles(params.bookId);
     if (!syncFiles) return null;
 
-    const audioFiles = syncFiles.files.filter((file) => typeof file.format === 'string' && isAudioFormat(file.format));
-    const currentAudioIndex = audioFiles.findIndex((file) => file.id === params.currentFileId);
+    const layout = audiobookLayout(syncFiles.files);
+    const { files, tracks: audioFiles, preferred } = layout;
+    const currentAudioIndex =
+      preferred && files.some((file) => file.id === params.currentFileId) ? 0 : audioFiles.findIndex((file) => file.id === params.currentFileId);
     if (currentAudioIndex < 0) return null;
 
     const overlaySourceFile = this.selectOverlaySourceFile(syncFiles.files, syncFiles.primaryFileId);
@@ -310,11 +330,15 @@ export class AudiobookEbookProgressSyncService {
 
     const playlist = await this.getPlaylist(overlaySourceFile, params.bookId);
     if (playlist.items.length === 0 || playlist.durationSeconds == null || playlist.durationSeconds <= 0) return null;
+    if (playlist.resources.some(({ size }) => size === 0)) return null;
 
-    const overlaySeconds = this.mapAudioSecondsToOverlaySeconds(audioAbsoluteSeconds, audioTotalSeconds, playlist.durationSeconds);
+    const mapped = await this.generatedTimeline(params.bookId, overlaySourceFile, layout, playlist);
+    if (mapped === null) return null;
+    const position = mapped ? mappedAudioToNarration(mapped, audioAbsoluteSeconds) : null;
+    const overlaySeconds = position?.positionSeconds ?? this.mapAudioSecondsToOverlaySeconds(playlist, audioAbsoluteSeconds, audioTotalSeconds);
     if (overlaySeconds === null) return null;
 
-    const item = this.findItemBySeconds(playlist, overlaySeconds);
+    const item = position?.item ?? this.findItemBySeconds(playlist, overlaySeconds);
     if (!item?.textFragment) return null;
 
     const targetFile = this.selectTargetFile(syncFiles.files, syncFiles.primaryFileId, overlaySourceFile);
@@ -359,8 +383,8 @@ export class AudiobookEbookProgressSyncService {
     const overlaySourceFile = this.selectOverlaySourceFile(syncFiles.files, syncFiles.primaryFileId);
     if (!overlaySourceFile) return null;
 
-    const audioFiles = syncFiles.files.filter((file) => typeof file.format === 'string' && isAudioFormat(file.format));
-    const audioTotalSeconds = this.computeAudioTotalSeconds(audioFiles);
+    const audioLayout = audiobookLayout(syncFiles.files);
+    const audioTotalSeconds = this.computeAudioTotalSeconds(audioLayout.tracks);
     const siblingEpubFiles = syncSiblingEpubs
       ? syncFiles.files.filter((file) => file.id !== ebookFile.id && file.format?.toLowerCase() === 'epub')
       : [];
@@ -368,6 +392,7 @@ export class AudiobookEbookProgressSyncService {
 
     const playlist = await this.getPlaylist(overlaySourceFile, params.bookId);
     if (playlist.items.length === 0 || playlist.durationSeconds == null || playlist.durationSeconds <= 0) return null;
+    if (playlist.resources.some(({ size }) => size === 0)) return null;
 
     const overlaySeconds = await this.resolveOverlaySecondsFromEbookPosition(ebookFile, overlaySourceFile.id, playlist, params);
     if (overlaySeconds === null) return null;
@@ -378,19 +403,23 @@ export class AudiobookEbookProgressSyncService {
       playlist,
       overlayDurationSeconds: playlist.durationSeconds,
       overlaySeconds,
-      audioFiles,
+      audioLayout,
       audioTotalSeconds,
       siblingEpubFiles,
     };
   }
 
-  private mapOverlayPositionToAudio(position: EbookOverlayPosition): AudioPosition | null {
+  private async mapOverlayPositionToAudio(position: EbookOverlayPosition): Promise<AudioPosition | null> {
     if (position.audioTotalSeconds === null) return null;
 
-    const audioSeconds = this.mapOverlaySecondsToAudioSeconds(position.overlaySeconds, position.overlayDurationSeconds, position.audioTotalSeconds);
+    const mapped = await this.generatedTimeline(position.playlist.bookId, position.overlaySourceFile, position.audioLayout, position.playlist);
+    if (mapped === null) return null;
+    const audioSeconds = mapped
+      ? mappedNarrationToAudio(mapped, position.overlaySeconds)
+      : this.mapOverlaySecondsToAudioSeconds(position.playlist, position.overlaySeconds, position.audioTotalSeconds);
     if (audioSeconds === null) return null;
 
-    const filePosition = this.audioFilePositionForSeconds(position.audioFiles, audioSeconds);
+    const filePosition = this.audioFilePositionForSeconds(position.audioLayout.tracks, audioSeconds);
     if (!filePosition) return null;
 
     return {
@@ -476,20 +505,61 @@ export class AudiobookEbookProgressSyncService {
     return total > 0 ? total : null;
   }
 
-  private mapAudioSecondsToOverlaySeconds(audioSeconds: number, audioTotalSeconds: number, overlayTotalSeconds: number): number | null {
-    const diff = Math.abs(audioTotalSeconds - overlayTotalSeconds);
-    const tolerance = Math.min(MAX_DURATION_DIFF_SECONDS, overlayTotalSeconds * MAX_DURATION_DIFF_RATIO);
-    if (diff > tolerance) return null;
-
-    return Math.max(0, Math.min(overlayTotalSeconds, audioSeconds * (overlayTotalSeconds / audioTotalSeconds)));
+  async supportsGeneratedSync(bookId: number, file: ReadAloudSyncFile, bookFiles: readonly AudioSyncFile[]): Promise<boolean | undefined> {
+    const timeline = await this.generatedTimeline(bookId, file, audiobookLayout(bookFiles));
+    return timeline === undefined ? undefined : timeline !== null;
   }
 
-  private mapOverlaySecondsToAudioSeconds(overlaySeconds: number, overlayTotalSeconds: number, audioTotalSeconds: number): number | null {
-    const diff = Math.abs(audioTotalSeconds - overlayTotalSeconds);
-    const tolerance = Math.min(MAX_DURATION_DIFF_SECONDS, overlayTotalSeconds * MAX_DURATION_DIFF_RATIO);
-    if (diff > tolerance) return null;
+  private async generatedTimeline(
+    bookId: number,
+    file: ReadAloudSyncFile,
+    layout: ReturnType<typeof audiobookLayout<AudioSyncFile>>,
+    playlist?: EpubMediaOverlayPlaylist,
+  ): Promise<MappedAudioTimeline | null | undefined> {
+    const source = await this.bookRepo.findReadAloudAudioSource(bookId, file.id);
+    if (!source) return undefined;
 
-    return Math.max(0, Math.min(audioTotalSeconds, overlaySeconds * (audioTotalSeconds / overlayTotalSeconds)));
+    // A generated EPUB is bound to the exact file and hash used for alignment, which
+    // may be the other encoding. Keep validating that file against the stored source map.
+    const audioFiles =
+      layout.preferred && source.input.audioFileIds.length === 1
+        ? layout.files.filter((candidate) => candidate.id === source.input.audioFileIds[0])
+        : layout.tracks;
+    const overlay = playlist ?? (await this.getPlaylist(file, bookId));
+    if (overlay.resources.some(({ size }) => size === 0)) return null;
+    const key = JSON.stringify([source.id, file.fileHash, audioFiles.map(({ id, fileHash, durationSeconds }) => [id, fileHash, durationSeconds])]);
+    const cached = this.generatedTimelines.get(overlay);
+    if (cached?.key === key) return cached.timeline;
+    const timeline = resolveReadAloudSourceTimeline(overlay, file, audioFiles, source);
+    this.generatedTimelines.set(overlay, { key, timeline });
+    return timeline;
+  }
+
+  private timelineOf(playlist: EpubMediaOverlayPlaylist): AudioTimeline | null {
+    if (!this.timelines.has(playlist)) this.timelines.set(playlist, buildAudioTimeline(playlist.items));
+    return this.timelines.get(playlist) ?? null;
+  }
+
+  /**
+   * The narration clock counts only the sentences that have a clip, so it runs shorter than the
+   * audiobook by every pause and unaligned stretch. Positions are carried over the audio the
+   * clips point into instead, which is the audiobook's own timeline.
+   */
+  private mapAudioSecondsToOverlaySeconds(playlist: EpubMediaOverlayPlaylist, audioSeconds: number, audioTotalSeconds: number): number | null {
+    const timeline = this.timelineOf(playlist);
+    if (!timeline || !readAloudDurationsMatch(audioTotalSeconds, timeline.totalSeconds)) return null;
+
+    const timelineSeconds = Math.min(timeline.totalSeconds, Math.max(0, audioSeconds) * (timeline.totalSeconds / audioTotalSeconds));
+    return timelineSecondsToNarratedSeconds(playlist.items, timeline, timelineSeconds);
+  }
+
+  private mapOverlaySecondsToAudioSeconds(playlist: EpubMediaOverlayPlaylist, overlaySeconds: number, audioTotalSeconds: number): number | null {
+    const timeline = this.timelineOf(playlist);
+    if (!timeline || !readAloudDurationsMatch(audioTotalSeconds, timeline.totalSeconds)) return null;
+
+    const timelineSeconds = narratedSecondsToTimelineSeconds(playlist.items, timeline, overlaySeconds);
+    if (timelineSeconds === null) return null;
+    return Math.max(0, Math.min(audioTotalSeconds, timelineSeconds * (audioTotalSeconds / timeline.totalSeconds)));
   }
 
   private async resolveOverlaySecondsFromEbookPosition(
@@ -603,23 +673,7 @@ export class AudiobookEbookProgressSyncService {
   }
 
   private findItemBySeconds(playlist: EpubMediaOverlayPlaylist, positionSeconds: number): EpubMediaOverlayPlaylistItem | null {
-    let elapsed = 0;
-    let lastKnown: EpubMediaOverlayPlaylistItem | null = null;
-
-    for (const item of playlist.items) {
-      const duration = item.durationSeconds;
-      const start = elapsed;
-      if (typeof duration === 'number' && Number.isFinite(duration) && duration <= 0) continue;
-      const end = this.isPositiveFinite(duration) ? start + duration : null;
-
-      if (positionSeconds <= start) return item;
-      if (end == null || positionSeconds < end) return item;
-
-      lastKnown = item;
-      elapsed = end;
-    }
-
-    return lastKnown;
+    return locateItemByNarratedSeconds(playlist.items, positionSeconds)?.item ?? null;
   }
 
   private findItemStartByFragment(
@@ -683,16 +737,16 @@ export class AudiobookEbookProgressSyncService {
     return { targetFile, cfi: outcome.cfi, koreaderProgress: outcome.koreaderProgress ?? null };
   }
 
-  private async getPlaylist(file: SyncFile, bookId: number): Promise<EpubMediaOverlayPlaylist> {
-    const { mtimeMs } = await stat(file.absolutePath);
+  private async getPlaylist(file: ReadAloudSyncFile, bookId: number): Promise<EpubMediaOverlayPlaylist> {
+    const { mtimeMs, size } = await stat(file.absolutePath);
     const cached = this.playlistCache.get(file.id);
-    if (cached && cached.absolutePath === file.absolutePath && cached.mtimeMs === mtimeMs) {
+    if (cached && cached.absolutePath === file.absolutePath && cached.mtimeMs === mtimeMs && cached.size === size) {
       cached.lastAccessed = Date.now();
       return cached.playlist;
     }
 
     const playlist = await buildEpubMediaOverlayPlaylistFromFile(file.absolutePath, bookId, file.id);
-    this.playlistCache.set(file.id, { absolutePath: file.absolutePath, mtimeMs, playlist, lastAccessed: Date.now() });
+    this.playlistCache.set(file.id, { absolutePath: file.absolutePath, mtimeMs, size, playlist, lastAccessed: Date.now() });
     this.evictPlaylistCache();
     return playlist;
   }

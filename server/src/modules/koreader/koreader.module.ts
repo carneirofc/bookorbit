@@ -17,6 +17,7 @@ import { UserModule } from '../user/user.module';
 import { UserBookNoteModule } from '../user-book-note/user-book-note.module';
 import { UserBookStatusModule } from '../user-book-status/user-book-status.module';
 import { KoreaderAnnotationExchangeService } from './koreader-annotation-exchange.service';
+import { KoreaderAuthFailureLimiter } from './koreader-auth-failure-limiter';
 import { KoreaderAuthGuard } from './koreader-auth.guard';
 import { KoreaderBookmarkExchangeService } from './koreader-bookmark-exchange.service';
 import { KoreaderBookmarkRepository } from './koreader-bookmark.repository';
@@ -26,6 +27,7 @@ import { KoreaderPackageService } from './koreader-package.service';
 import { KoreaderChapterExtractorService } from './koreader-chapter-extractor.service';
 import { KoreaderChapterService } from './koreader-chapter.service';
 import { KoreaderController } from './koreader.controller';
+import { KoreaderCopiedStatsRepairService } from './koreader-copied-stats-repair.service';
 import { KoreaderHashLinkService } from './koreader-hash-link.service';
 import { KoreaderPluginAnnotationService } from './koreader-plugin-annotation.service';
 import { KoreaderPluginController } from './koreader-plugin.controller';
@@ -63,6 +65,7 @@ import { KoreaderSyncEstimateCleanupService } from './koreader-sync-estimate-cle
     KoreaderService,
     KoreaderHashLinkService,
     KoreaderRepository,
+    KoreaderAuthFailureLimiter,
     KoreaderAuthGuard,
     KoreaderCatalogService,
     KoreaderPackageService,
@@ -76,6 +79,7 @@ import { KoreaderSyncEstimateCleanupService } from './koreader-sync-estimate-cle
     KoreaderBookmarkRepository,
     KoreaderStatsService,
     KoreaderSyncEstimateCleanupService,
+    KoreaderCopiedStatsRepairService,
   ],
   exports: [KoreaderService, KoreaderRepository],
 })

@@ -6,13 +6,14 @@ import type {
   CoverSearchPreferences,
   DisplayPreferences,
   LocalePreferences,
-  PodcastPlaylistPreferences,
   ServerFontPreferences,
   ThemePreferences,
 } from '@bookorbit/types';
 import {
   ANNOTATION_COLOR_NAME_MAX_ENTRIES,
   ANNOTATION_COLOR_NAME_PREFERENCES_DEFAULTS,
+  GLOW_TEXTURE_IDS,
+  MAX_BOOK_REQUEST_LIBRARY_SETUPS,
   MAX_SERVER_FONTS,
   STYLE_IDS,
   SUPPORTED_LOCALES,
@@ -28,25 +29,6 @@ const validThemePreferences: ThemePreferences = {
   radius: 'rounded',
   background: 'vinyl',
   brightness: 35,
-};
-
-const validPodcastPlaylistPreferences: PodcastPlaylistPreferences = {
-  playlists: [
-    {
-      id: 'playlist-1',
-      name: 'Morning commute',
-      libraryId: 4,
-      rules: {
-        filter: 'unplayed',
-        sort: 'shortest',
-        minDurationMinutes: null,
-        maxDurationMinutes: 30,
-        publishedWithinDays: 14,
-        podcastIds: [8, 9],
-        followedOnly: true,
-      },
-    },
-  ],
 };
 
 const addedAccentIds: readonly Accent[] = [
@@ -95,6 +77,7 @@ const validDisplayPreferences: DisplayPreferences = {
   squareGridGap: 20,
   viewMode: 'grid',
   cardOverlays: ['progress-bar', 'format', 'rating'],
+  formatBadgeStyle: 'primary',
   showJumpRails: true,
   smartScopeFilterExpanded: true,
   authorCoverSize: 140,
@@ -112,7 +95,9 @@ const validDisplayPreferences: DisplayPreferences = {
   gridCardPrimaryLabel: 'hidden',
   gridCardSecondaryLabel: 'hidden',
   cardInfoMode: 'hover-overlay',
+  bookCardPrimaryAction: 'read',
   thumbnailClickAction: 'reader',
+  openHighlightsInPeek: false,
   placeholderCoverStyle: 'bauhaus',
 };
 
@@ -124,7 +109,13 @@ const validCoverSearchPreferences: CoverSearchPreferences = {
   defaultProvider: 'itunes',
 };
 
-const validBookRequestPreferences: BookRequestPreferences = { defaultLanguage: 'de' };
+const validBookRequestPreferences: BookRequestPreferences = {
+  defaultLanguage: 'de',
+  librarySetups: [
+    { libraryId: 3, media: 'ebook', preferredFormats: { ebook: ['epub'] } },
+    { libraryId: 4, media: 'both', audiobookLibraryId: 9 },
+  ],
+};
 
 const repo = {
   findByCategory: vi.fn<
@@ -136,6 +127,7 @@ const repo = {
     >
   >(),
   upsert: vi.fn<(...args: [number, string, Record<string, unknown>]) => Promise<void>>(),
+  merge: vi.fn<(...args: [number, string, Record<string, unknown>]) => Promise<void>>(),
   delete: vi.fn<(...args: [number, string]) => Promise<void>>(),
 };
 
@@ -205,12 +197,47 @@ describe('UserPreferencesService', () => {
     expect(repo.upsert).not.toHaveBeenCalled();
   });
 
-  it('getBookRequestPreferences returns no language when nothing was saved', async () => {
-    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: null });
+  it('getReadAloudPreferences returns no language when nothing was saved', async () => {
+    await expect(service.getReadAloudPreferences(7)).resolves.toEqual({ defaultLanguage: null });
+    expect(repo.findByCategory).toHaveBeenCalledWith(7, 'read-aloud');
+  });
+
+  it('getReadAloudPreferences returns the saved language, and none when the stored row is malformed', async () => {
+    repo.findByCategory.mockResolvedValueOnce({ data: { defaultLanguage: 'fr' } } as never);
+    await expect(service.getReadAloudPreferences(7)).resolves.toEqual({ defaultLanguage: 'fr' });
+
+    repo.findByCategory.mockResolvedValueOnce({ data: { defaultLanguage: 'English' } } as never);
+    await expect(service.getReadAloudPreferences(7)).resolves.toEqual({ defaultLanguage: null });
+  });
+
+  it('upsertReadAloudPreferences saves and clears the default language', async () => {
+    await expect(service.upsertReadAloudPreferences(11, { defaultLanguage: 'de' })).resolves.toBeUndefined();
+    expect(repo.merge).toHaveBeenCalledWith(11, 'read-aloud', { defaultLanguage: 'de' });
+
+    await expect(service.upsertReadAloudPreferences(11, { defaultLanguage: null })).resolves.toBeUndefined();
+    expect(repo.merge).toHaveBeenLastCalledWith(11, 'read-aloud', { defaultLanguage: null });
+  });
+
+  it('patches highlighting independently of the language fallback', async () => {
+    await service.upsertReadAloudPreferences(11, { defaultGranularity: 'word' });
+    expect(repo.merge).toHaveBeenCalledWith(11, 'read-aloud', { defaultGranularity: 'word' });
+    await expect(service.upsertReadAloudPreferences(11, { defaultGranularity: 'paragraph' })).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.merge).toHaveBeenCalledTimes(1);
+  });
+
+  it('upsertReadAloudPreferences rejects a language name, a full tag and unknown fields', async () => {
+    for (const settings of [{ defaultLanguage: 'English' }, { defaultLanguage: 'en-US' }, { defaultLanguage: 'en', unexpected: true }]) {
+      await expect(service.upsertReadAloudPreferences(11, settings)).rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect(repo.merge).not.toHaveBeenCalled();
+  });
+
+  it('getBookRequestPreferences returns no language and no setups when nothing was saved', async () => {
+    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: null, librarySetups: [] });
     expect(repo.findByCategory).toHaveBeenCalledWith(7, 'book-requests');
   });
 
-  it('getBookRequestPreferences returns the pinned language', async () => {
+  it('getBookRequestPreferences returns the pinned language and the library setups', async () => {
     repo.findByCategory.mockResolvedValueOnce({ data: validBookRequestPreferences });
 
     await expect(service.getBookRequestPreferences(7)).resolves.toEqual(validBookRequestPreferences);
@@ -219,12 +246,54 @@ describe('UserPreferencesService', () => {
   it('getBookRequestPreferences falls back safely when stored data is malformed', async () => {
     repo.findByCategory.mockResolvedValueOnce({ data: { defaultLanguage: 'klingon' } } as never);
 
-    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: null });
+    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: null, librarySetups: [] });
   });
 
-  it('upsertBookRequestPreferences saves a pinned language', async () => {
+  it('getBookRequestPreferences keeps what it can read when a language or a setup is unreadable', async () => {
+    const [setup] = validBookRequestPreferences.librarySetups;
+    repo.findByCategory.mockResolvedValueOnce({ data: { defaultLanguage: 'klingon', librarySetups: [setup] } } as never);
+    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: null, librarySetups: [setup] });
+
+    repo.findByCategory.mockResolvedValueOnce({
+      data: { defaultLanguage: 'de', librarySetups: [{ libraryId: 8, media: 'vinyl' }, setup, { ...setup, media: 'both' }] },
+    } as never);
+    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: 'de', librarySetups: [setup] });
+  });
+
+  it('upsertBookRequestPreferences saves the language and the setups', async () => {
     await expect(service.upsertBookRequestPreferences(11, { ...validBookRequestPreferences })).resolves.toBeUndefined();
-    expect(repo.upsert).toHaveBeenCalledWith(11, 'book-requests', validBookRequestPreferences);
+    expect(repo.merge).toHaveBeenCalledWith(11, 'book-requests', validBookRequestPreferences);
+  });
+
+  /** A client that knows only the language must not clear the setups, so a save writes what it names. */
+  it('upsertBookRequestPreferences writes only the fields it is given', async () => {
+    await service.upsertBookRequestPreferences(11, { defaultLanguage: 'fr' });
+    expect(repo.merge).toHaveBeenLastCalledWith(11, 'book-requests', { defaultLanguage: 'fr' });
+
+    await service.upsertBookRequestPreferences(11, { librarySetups: [] });
+    expect(repo.merge).toHaveBeenLastCalledWith(11, 'book-requests', { librarySetups: [] });
+    expect(repo.upsert).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'two setups for one library',
+      [
+        { libraryId: 3, media: 'ebook' },
+        { libraryId: 3, media: 'both' },
+      ],
+    ],
+    ['an unknown medium', [{ libraryId: 3, media: 'comic' }]],
+    ['a format the medium cannot have', [{ libraryId: 3, media: 'ebook', preferredFormats: { ebook: ['m4b'] } }]],
+    ['a library id that is not one', [{ libraryId: 0, media: 'ebook' }]],
+    ['an unknown field', [{ libraryId: 3, media: 'ebook', name: 'Cooking' }]],
+    [
+      'more setups than the limit',
+      Array.from({ length: MAX_BOOK_REQUEST_LIBRARY_SETUPS + 1 }, (_, index) => ({ libraryId: index + 1, media: 'ebook' })),
+    ],
+  ])('upsertBookRequestPreferences rejects %s', async (_, librarySetups) => {
+    await expect(service.upsertBookRequestPreferences(11, { librarySetups })).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.merge).not.toHaveBeenCalled();
   });
 
   /**
@@ -235,7 +304,7 @@ describe('UserPreferencesService', () => {
   it('getBookRequestPreferences drops a destination pinned before the instance default existed', async () => {
     repo.findByCategory.mockResolvedValueOnce({ data: { defaultLibraryId: 4, defaultFolderId: 9, defaultLanguage: 'de' } } as never);
 
-    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: 'de' });
+    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: 'de', librarySetups: [] });
   });
 
   it('getBookRequestPreferences drops a per-medium destination too', async () => {
@@ -243,26 +312,26 @@ describe('UserPreferencesService', () => {
       data: { destinations: { ebook: { libraryId: 4, folderId: 9 } }, defaultLanguage: 'de' },
     } as never);
 
-    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: 'de' });
+    await expect(service.getBookRequestPreferences(7)).resolves.toEqual({ defaultLanguage: 'de', librarySetups: [] });
   });
 
   it('upsertBookRequestPreferences drops a destination a stale client still sends', async () => {
     await expect(service.upsertBookRequestPreferences(11, { defaultLibraryId: 4, defaultLanguage: 'de' })).resolves.toBeUndefined();
-    expect(repo.upsert).toHaveBeenCalledWith(11, 'book-requests', { defaultLanguage: 'de' });
+    expect(repo.merge).toHaveBeenCalledWith(11, 'book-requests', { defaultLanguage: 'de' });
   });
 
   it('upsertBookRequestPreferences rejects a language no release could be matched against', async () => {
     await expect(service.upsertBookRequestPreferences(11, { ...validBookRequestPreferences, defaultLanguage: 'klingon' })).rejects.toBeInstanceOf(
       BadRequestException,
     );
-    expect(repo.upsert).not.toHaveBeenCalled();
+    expect(repo.merge).not.toHaveBeenCalled();
   });
 
   it('upsertBookRequestPreferences rejects unknown fields', async () => {
     await expect(service.upsertBookRequestPreferences(11, { ...validBookRequestPreferences, unexpected: true })).rejects.toBeInstanceOf(
       BadRequestException,
     );
-    expect(repo.upsert).not.toHaveBeenCalled();
+    expect(repo.merge).not.toHaveBeenCalled();
   });
 
   it('getLocalePreferences returns null when repository has no row', async () => {
@@ -362,6 +431,18 @@ describe('UserPreferencesService', () => {
     expect(repo.upsert).not.toHaveBeenCalled();
   });
 
+  it.each(GLOW_TEXTURE_IDS)('upsertThemePreferences accepts the %s glow texture', async (glowTexture) => {
+    const preferences = { ...validThemePreferences, glowTexture };
+
+    await expect(service.upsertThemePreferences(11, preferences)).resolves.toBeUndefined();
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'theme', preferences);
+  });
+
+  it.each(['checkers', 'Warp', 1])('upsertThemePreferences rejects glowTexture %s', async (glowTexture) => {
+    await expect(service.upsertThemePreferences(11, { ...validThemePreferences, glowTexture } as never)).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.upsert).not.toHaveBeenCalled();
+  });
+
   it('upsertThemePreferences rejects an unknown style', async () => {
     await expect(service.upsertThemePreferences(11, { ...validThemePreferences, style: 'retro' } as never)).rejects.toBeInstanceOf(
       BadRequestException,
@@ -448,6 +529,20 @@ describe('UserPreferencesService', () => {
     expect(repo.upsert).toHaveBeenCalledWith(11, 'display', validDisplayPreferences);
   });
 
+  it('upsertDisplayPreferences accepts Peek as the book card primary action', async () => {
+    await service.upsertDisplayPreferences(11, { ...validDisplayPreferences, bookCardPrimaryAction: 'peek' });
+
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ bookCardPrimaryAction: 'peek' }));
+  });
+
+  it('upsertDisplayPreferences defaults the book card primary action to Read when omitted', async () => {
+    const { bookCardPrimaryAction, ...withoutAction } = validDisplayPreferences;
+    void bookCardPrimaryAction;
+    await service.upsertDisplayPreferences(11, withoutAction);
+
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ bookCardPrimaryAction: 'read' }));
+  });
+
   it('upsertDisplayPreferences accepts all valid thumbnailClickAction values', async () => {
     for (const value of ['reader', 'details']) {
       await expect(
@@ -456,13 +551,39 @@ describe('UserPreferencesService', () => {
     }
   });
 
-  it('upsertDisplayPreferences defaults thumbnailClickAction to reader when omitted', async () => {
+  it('upsertDisplayPreferences defaults thumbnailClickAction to details when omitted', async () => {
     const { thumbnailClickAction, ...withoutAction } = validDisplayPreferences;
     void thumbnailClickAction;
 
     await expect(service.upsertDisplayPreferences(11, withoutAction as unknown as Record<string, unknown>)).resolves.toBeUndefined();
 
-    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ thumbnailClickAction: 'reader' }));
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ thumbnailClickAction: 'details' }));
+  });
+
+  it('upsertDisplayPreferences defaults formatBadgeStyle to underline when omitted', async () => {
+    const { formatBadgeStyle, ...withoutStyle } = validDisplayPreferences;
+    void formatBadgeStyle;
+    await service.upsertDisplayPreferences(11, withoutStyle as unknown as Record<string, unknown>);
+
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ formatBadgeStyle: 'underline' }));
+  });
+
+  it('upsertDisplayPreferences keeps the primary format badge style when it is chosen', async () => {
+    await service.upsertDisplayPreferences(11, { ...validDisplayPreferences, formatBadgeStyle: 'primary' } as unknown as Record<string, unknown>);
+
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ formatBadgeStyle: 'primary' }));
+  });
+
+  it('upsertDisplayPreferences keeps a chosen formatBadgeStyle', async () => {
+    await service.upsertDisplayPreferences(11, { ...validDisplayPreferences, formatBadgeStyle: 'seal' } as unknown as Record<string, unknown>);
+
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ formatBadgeStyle: 'seal' }));
+  });
+
+  it('upsertDisplayPreferences rejects unknown formatBadgeStyle values', async () => {
+    await expect(
+      service.upsertDisplayPreferences(11, { ...validDisplayPreferences, formatBadgeStyle: 'stack' } as unknown as Record<string, unknown>),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('upsertDisplayPreferences defaults placeholderCoverStyle to bauhaus when omitted', async () => {
@@ -533,6 +654,31 @@ describe('UserPreferencesService', () => {
   it('upsertDisplayPreferences rejects non-boolean showSpineOnComics', async () => {
     await expect(
       service.upsertDisplayPreferences(11, { ...validDisplayPreferences, showSpineOnComics: 'yes' } as unknown as Record<string, unknown>),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(repo.upsert).not.toHaveBeenCalled();
+  });
+
+  it('upsertDisplayPreferences accepts both openHighlightsInPeek values', async () => {
+    for (const value of [true, false]) {
+      await expect(
+        service.upsertDisplayPreferences(11, { ...validDisplayPreferences, openHighlightsInPeek: value } as unknown as Record<string, unknown>),
+      ).resolves.toBeUndefined();
+      expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ openHighlightsInPeek: value }));
+    }
+  });
+
+  it('upsertDisplayPreferences defaults openHighlightsInPeek to false when omitted', async () => {
+    const { openHighlightsInPeek, ...withoutFlag } = validDisplayPreferences;
+    void openHighlightsInPeek;
+
+    await expect(service.upsertDisplayPreferences(11, withoutFlag as unknown as Record<string, unknown>)).resolves.toBeUndefined();
+
+    expect(repo.upsert).toHaveBeenCalledWith(11, 'display', expect.objectContaining({ openHighlightsInPeek: false }));
+  });
+
+  it('upsertDisplayPreferences rejects non-boolean openHighlightsInPeek', async () => {
+    await expect(
+      service.upsertDisplayPreferences(11, { ...validDisplayPreferences, openHighlightsInPeek: 'yes' } as unknown as Record<string, unknown>),
     ).rejects.toBeInstanceOf(BadRequestException);
     expect(repo.upsert).not.toHaveBeenCalled();
   });
@@ -894,40 +1040,5 @@ describe('UserPreferencesService', () => {
       const overCap = { ...atCap, '#ABCDEF': 'One too many' };
       await expect(service.upsertAnnotationColorNamePreferences(11, { names: overCap })).rejects.toBeInstanceOf(BadRequestException);
     });
-  });
-
-  it('getPodcastPlaylistPreferences returns an empty list when nothing is stored', async () => {
-    await expect(service.getPodcastPlaylistPreferences(7)).resolves.toEqual({ playlists: [] });
-    expect(repo.findByCategory).toHaveBeenCalledWith(7, 'podcast-playlists');
-  });
-
-  it('getPodcastPlaylistPreferences falls back to an empty list when the stored payload no longer validates', async () => {
-    repo.findByCategory.mockResolvedValueOnce({ data: { playlists: [{ id: 'a', name: 'Legacy' }] } } as never);
-
-    await expect(service.getPodcastPlaylistPreferences(7)).resolves.toEqual({ playlists: [] });
-  });
-
-  it('upsertPodcastPlaylistPreferences persists validated playlists', async () => {
-    await expect(service.upsertPodcastPlaylistPreferences(11, validPodcastPlaylistPreferences)).resolves.toBeUndefined();
-    expect(repo.upsert).toHaveBeenCalledWith(11, 'podcast-playlists', validPodcastPlaylistPreferences);
-  });
-
-  it('upsertPodcastPlaylistPreferences rejects duplicate playlist ids', async () => {
-    const [playlist] = validPodcastPlaylistPreferences.playlists;
-
-    await expect(service.upsertPodcastPlaylistPreferences(11, { playlists: [playlist, playlist] })).rejects.toBeInstanceOf(BadRequestException);
-    expect(repo.upsert).not.toHaveBeenCalled();
-  });
-
-  it('upsertPodcastPlaylistPreferences rejects an unknown sort and out-of-range durations', async () => {
-    const [playlist] = validPodcastPlaylistPreferences.playlists;
-
-    await expect(
-      service.upsertPodcastPlaylistPreferences(11, { playlists: [{ ...playlist, rules: { ...playlist!.rules, sort: 'random' } }] }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-    await expect(
-      service.upsertPodcastPlaylistPreferences(11, { playlists: [{ ...playlist, rules: { ...playlist!.rules, maxDurationMinutes: 2000 } }] }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-    expect(repo.upsert).not.toHaveBeenCalled();
   });
 });

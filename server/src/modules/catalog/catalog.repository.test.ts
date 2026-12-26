@@ -2,6 +2,7 @@ vi.mock('drizzle-orm', () => ({
   and: vi.fn((...clauses: unknown[]) => ({ type: 'and', clauses })),
   desc: vi.fn((value: unknown) => ({ type: 'desc', value })),
   eq: vi.fn((left: unknown, right: unknown) => ({ type: 'eq', left, right })),
+  or: vi.fn((...clauses: unknown[]) => ({ type: 'or', clauses })),
   inArray: vi.fn((column: unknown, values: unknown[]) => ({ type: 'inArray', column, values })),
   isNotNull: vi.fn((value: unknown) => ({ type: 'isNotNull', value })),
   sql: vi.fn((parts: TemplateStringsArray, ...values: unknown[]) => ({ type: 'sql', parts, values })),
@@ -17,7 +18,7 @@ vi.mock('../../common/utils/content-filter-sql.utils', () => ({
   buildContentFilterClauses: vi.fn(() => [{ type: 'contentFilter' }]),
 }));
 
-import { and, desc, eq, inArray, isNotNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, or } from 'drizzle-orm';
 
 import { EMPTY_CONTENT_FILTER_RULES } from '@bookorbit/types';
 import { accentInsensitiveExactMatchRank, accentInsensitiveIlike } from '../../common/utils/accent-insensitive-search.utils';
@@ -33,6 +34,7 @@ import {
   bookTags,
   books,
   collections,
+  comicMetadata,
   genres,
   narrators,
   tags,
@@ -43,6 +45,7 @@ interface QueryChain {
   from: ReturnType<typeof vi.fn>;
   innerJoin: ReturnType<typeof vi.fn>;
   where: ReturnType<typeof vi.fn>;
+  crossJoin: ReturnType<typeof vi.fn>;
   groupBy: ReturnType<typeof vi.fn>;
   orderBy: ReturnType<typeof vi.fn>;
   limit: ReturnType<typeof vi.fn>;
@@ -53,6 +56,7 @@ function createQueryChain(rows: unknown[]): QueryChain {
     from: vi.fn(),
     innerJoin: vi.fn(),
     where: vi.fn(),
+    crossJoin: vi.fn(),
     groupBy: vi.fn(),
     orderBy: vi.fn(),
     limit: vi.fn().mockResolvedValue(rows),
@@ -62,6 +66,7 @@ function createQueryChain(rows: unknown[]): QueryChain {
   chain.innerJoin.mockReturnValue(chain);
   chain.where.mockReturnValue(chain);
   chain.groupBy.mockReturnValue(chain);
+  chain.crossJoin.mockReturnValue(chain);
   chain.orderBy.mockReturnValue(chain);
   return chain;
 }
@@ -147,6 +152,22 @@ describe('CatalogRepository', () => {
     expect(inArray).toHaveBeenCalledWith(books.libraryId, [4, 9]);
   });
 
+  it('suggests distinct visible arc names with literal matching, exact matches first and a result limit', async () => {
+    const { repository, selectChain } = makeRepository();
+    await repository.searchStoryArcs(' Event_1% ', filteredScope);
+
+    expect(selectChain.from).toHaveBeenCalledWith(comicMetadata);
+    expect(selectChain.innerJoin).toHaveBeenCalledWith(books, expect.anything());
+    expect(selectChain.crossJoin).toHaveBeenCalledWith(expect.objectContaining({ values: [comicMetadata.storyArcs] }));
+    expect(inArray).toHaveBeenCalledWith(books.libraryId, filteredScope.libraryIds);
+    expect(buildContentFilterClauses).toHaveBeenCalledWith(filteredScope.contentFilters, expect.anything());
+    const [name] = selectChain.groupBy.mock.calls[0]!;
+    expect(accentInsensitiveIlike).toHaveBeenCalledWith(name, '%Event\\_1\\%%');
+    expect(accentInsensitiveExactMatchRank).toHaveBeenCalledWith(name, 'Event_1%');
+    expect(selectChain.orderBy).toHaveBeenCalledWith(expect.objectContaining({ type: 'rank' }), name);
+    expect(selectChain.limit).toHaveBeenCalledWith(15);
+  });
+
   it('lists every visible language, most common first, without a search term', async () => {
     const { repository, selectChain } = makeRepository([{ name: 'English' }, { name: 'nl' }, { name: null }, { name: '  ' }]);
 
@@ -172,13 +193,14 @@ describe('CatalogRepository', () => {
     expect(buildContentFilterClauses).not.toHaveBeenCalled();
   });
 
-  it('keeps collection lookup user-scoped and wildcard-safe', async () => {
+  it('searches owned and public collections with wildcard-safe matching', async () => {
     const { repository, selectChain } = makeRepository([{ name: 'Favorites' }]);
 
     await expect(repository.searchCollections(42, ' sci_fi% ')).resolves.toEqual([{ name: 'Favorites' }]);
 
     expect(eq).toHaveBeenCalledWith(collections.userId, 42);
-    expect(eq).toHaveBeenCalledWith(collections.mediaType, 'books');
+    expect(eq).toHaveBeenCalledWith(collections.isPublic, true);
+    expect(or).toHaveBeenCalledWith(expect.anything(), expect.anything());
     expect(accentInsensitiveIlike).toHaveBeenCalledWith(collections.name, '%sci\\_fi\\%%');
     expect(and).toHaveBeenCalled();
     expect(selectChain.from).toHaveBeenCalledWith(collections);

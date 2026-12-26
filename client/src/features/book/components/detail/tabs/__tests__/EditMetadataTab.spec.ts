@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AuthUser, BookDetail, CoverMedium } from '@bookorbit/types'
+import type { AuthUser, BookDetail, BookDetailFile, CoverMedium } from '@bookorbit/types'
 import { toast } from 'vue-sonner'
 import { api } from '@/lib/api'
 import EditMetadataTab from '../EditMetadataTab.vue'
@@ -103,6 +103,26 @@ function makeBook(overrides: Partial<BookDetail> = {}): BookDetail {
   } as unknown as BookDetail
 }
 
+function makeFile(id: number, format: string, role: string): BookDetailFile {
+  return {
+    id,
+    format,
+    role,
+    sizeBytes: 1,
+    absolutePath: `/books/Dune/Dune.${format}`,
+    createdAt: '2024-01-01T00:00:00.000Z',
+    filename: `Dune.${format}`,
+    durationSeconds: null,
+  }
+}
+
+const IsbnCandidatesPopoverStub = defineComponent({
+  name: 'IsbnCandidatesPopover',
+  props: { bookId: Number, isbn13: String, isbn10: String, disabled: Boolean },
+  emits: ['select'],
+  template: '<div />',
+})
+
 function json(body: unknown, ok = true): Response {
   return { ok, status: ok ? 200 : 500, json: async () => body } as Response
 }
@@ -119,7 +139,8 @@ function mountTab(book: BookDetail) {
         CoverEditorPanel: CoverEditorPanelStub,
         MetadataSearchDrawer: MetadataSearchDrawerStub,
         MetadataSourceCard: true,
-        MetadataFieldLabel: { props: ['field'], template: '<div :data-field="field"><slot /></div>' },
+        MetadataFieldLabel: { props: ['field'], template: '<div :data-field="field"><slot name="action" /><slot /></div>' },
+        IsbnCandidatesPopover: IsbnCandidatesPopoverStub,
         RichDescriptionEditor: true,
         SeriesMembershipEditor: true,
         ChipInput: true,
@@ -223,6 +244,108 @@ describe('EditMetadataTab cover tiles', () => {
     await flushPromises()
     const body = JSON.parse(patchCalls()[0]![1]!.body as string)
     expect(body.metadata).toMatchObject({ isbn10: '0306406152', isbn13: '9780306406157' })
+  })
+
+  it('offers the series kind menu and keeps each kind through an auto-filled series', async () => {
+    vi.mocked(api).mockImplementation(async (url, init) => {
+      if (String(url).includes('/refresh-metadata?preview=true')) {
+        return json({
+          metadata: {
+            seriesName: 'Harbor of Lanterns',
+            seriesIndex: '88',
+            seriesMemberships: [
+              { seriesName: 'Harbor of Lanterns', seriesIndex: '88' },
+              { seriesName: 'Lantern Tales', seriesIndex: '1' },
+            ],
+          },
+          diagnostics: { candidateProviders: ['google'], enabledUnreferencedProviders: [] },
+        })
+      }
+      if (init?.method === 'PATCH') return json({ book: savedBook, write: null, libraryAutoWriteEnabled: false })
+      if (String(url).includes('/metadata-fetch/providers')) return json([])
+      return json({})
+    })
+    const wrapper = mountTab(
+      makeBook({
+        seriesName: 'Harbor of Lanterns',
+        seriesIndex: '87',
+        seriesMemberships: [
+          {
+            seriesId: 3,
+            seriesName: 'Harbor of Lanterns',
+            seriesIndex: '87',
+            unit: 'chapter',
+            volumeIndex: null,
+            displayOrder: 0,
+            expectedBookCount: null,
+          },
+        ],
+      }),
+    )
+    await flushPromises()
+
+    expect(wrapper.findComponent({ name: 'SeriesMembershipEditor' }).props('unitEditable')).toBe(true)
+
+    const autoFillButton = wrapper.findAll('button').find((button) => button.text().includes('book.detail.editMetadata.autoFill'))!
+    await autoFillButton.trigger('click')
+    await flushPromises()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const body = JSON.parse(patchCalls()[0]![1]!.body as string)
+    expect(body.metadata.seriesMemberships).toEqual([
+      { seriesName: 'Harbor of Lanterns', seriesIndex: '88', expectedBookCount: null, unit: 'chapter' },
+      { seriesName: 'Lantern Tales', seriesIndex: '1', expectedBookCount: null, unit: null },
+    ])
+  })
+
+  it('fills both ISBN fields from a printed ISBN and saves them only after Save', async () => {
+    vi.mocked(api).mockImplementation(async (url, init) => {
+      if (init?.method === 'PATCH') return json({ book: savedBook, write: null, libraryAutoWriteEnabled: false })
+      if (String(url).includes('/metadata-fetch/providers')) return json([])
+      return json({})
+    })
+    const wrapper = mountTab(makeBook({ isbn13: '9781635766264' }))
+    await flushPromises()
+
+    const picker = wrapper.getComponent(IsbnCandidatesPopoverStub)
+    expect(picker.props()).toMatchObject({ bookId: 7, isbn13: '9781635766264' })
+    picker.vm.$emit('select', { isbn13: '9780306406157', isbn10: '0306406152', edition: 'ebook', context: '' })
+    await flushPromises()
+
+    expect(patchCalls()).toHaveLength(0)
+    expect((wrapper.get('[data-field="isbn13"] input').element as HTMLInputElement).value).toBe('9780306406157')
+    expect((wrapper.get('[data-field="isbn10"] input').element as HTMLInputElement).value).toBe('0306406152')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(JSON.parse(patchCalls()[0]![1]!.body as string).metadata).toMatchObject({ isbn10: '0306406152', isbn13: '9780306406157' })
+  })
+
+  it('leaves a locked ISBN field alone when a printed ISBN is chosen', async () => {
+    vi.mocked(api).mockImplementation(async () => json([]))
+    const wrapper = mountTab(makeBook({ isbn10: '1635766265', lockedFields: ['isbn10'] }))
+    await flushPromises()
+
+    wrapper.getComponent(IsbnCandidatesPopoverStub).vm.$emit('select', { isbn13: '9780306406157', isbn10: '0306406152', edition: null, context: '' })
+    await flushPromises()
+
+    expect((wrapper.get('[data-field="isbn13"] input').element as HTMLInputElement).value).toBe('9780306406157')
+    expect((wrapper.get('[data-field="isbn10"] input').element as HTMLInputElement).value).toBe('1635766265')
+  })
+
+  it('renders a moved external provider only through its compatibility ID field', async () => {
+    vi.mocked(api).mockImplementation(async (url) => {
+      if (String(url).includes('/metadata-fetch/providers')) {
+        return json([{ key: 'lubimyczytac', label: 'LubimyCzytac', identifiable: true, source: 'external' }])
+      }
+      return json({})
+    })
+    const wrapper = mountTab(makeBook({ providerIds: { lubimyczytac: '5212514/nie-zapomnij-nakarmic' } }))
+    await flushPromises()
+
+    expect(wrapper.get<HTMLInputElement>('#provider-id-lubimyczytacId').element.value).toBe('5212514/nie-zapomnij-nakarmic')
+    expect(wrapper.find('#provider-id-external-lubimyczytac').exists()).toBe(false)
+    expect(wrapper.text()).toContain('1/1')
   })
 
   // Issue #1624: identifiers pasted from Amazon carry hyphens and invisible characters.
@@ -412,6 +535,68 @@ describe('EditMetadataTab cover tiles', () => {
     expect(JSON.parse(String(patchCalls()[0]![1]!.body)).lockedFields).toEqual([])
   })
 
+  it('writes a cover staged while its locked slot was opened here, then locks the slot again', async () => {
+    const wrapper = mountTab(makeBook({ lockedFields: ['title', 'audioCover'] }))
+    await flushPromises()
+    const coverPanelStub = wrapper.getComponent(CoverEditorPanelStub)
+    coverPanelStub.vm.$emit('toggleLock', 'audioCover')
+    await flushPromises()
+    panel.hasPending.value = true
+    panel.pendingMedia.value = ['audio']
+    coverPanelStub.vm.$emit('toggleLock', 'audioCover')
+    await flushPromises()
+
+    const order: string[] = []
+    panel.confirm.mockImplementation(async (media) => {
+      if (!media?.length) return true
+      order.push(`covers:${media.join(',')}`)
+      coverPanelStub.vm.$emit('coverChanged', 'audio')
+      return true
+    })
+    const relockedBook = makeBook({ lockedFields: ['title', 'audioCover'] })
+    vi.mocked(api).mockImplementation(async (url, init) => {
+      if (init?.method !== 'PATCH') return json([])
+      const lockedFields = JSON.parse(String(init.body)).lockedFields
+      if (String(url).endsWith('/metadata-locks')) {
+        order.push(`locks:${lockedFields.join(',')}`)
+        return json(relockedBook)
+      }
+      order.push(`form:${lockedFields.join(',')}`)
+      return json({ book: makeBook({ lockedFields: ['title'] }), write: null, libraryAutoWriteEnabled: false })
+    })
+
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(order).toEqual(['form:title', 'covers:audio', 'locks:title,audioCover'])
+    expect(wrapper.emitted('saved')!.at(-1)).toEqual([relockedBook])
+    expect(wrapper.emitted('coverChanged')).toEqual([['audio']])
+    expect(coverPanelStub.props('lockedFields')).toEqual(['title', 'audioCover'])
+  })
+
+  it('locks the slot again when the cover staged in it fails to save', async () => {
+    const wrapper = mountTab(makeBook({ lockedFields: ['audioCover'] }))
+    await flushPromises()
+    const coverPanelStub = wrapper.getComponent(CoverEditorPanelStub)
+    coverPanelStub.vm.$emit('toggleLock', 'audioCover')
+    await flushPromises()
+    panel.hasPending.value = true
+    panel.pendingMedia.value = ['audio']
+    coverPanelStub.vm.$emit('toggleLock', 'audioCover')
+    await flushPromises()
+    panel.confirm.mockImplementation(async (media) => !media?.length)
+    savedBook = makeBook({ lockedFields: [] })
+
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(panel.confirm).toHaveBeenLastCalledWith(['audio'])
+    expect(patchCalls().map(([url, init]) => [String(url).split('/').at(-1), JSON.parse(String(init!.body)).lockedFields])).toEqual([
+      ['metadata-and-locks', []],
+      ['metadata-locks', ['audioCover']],
+    ])
+  })
+
   it('clears the unsaved covers with the rest of the form', async () => {
     const wrapper = mountTab(makeBook())
     await flushPromises()
@@ -477,5 +662,240 @@ describe('EditMetadataTab cover tiles', () => {
     wrapper.getComponent(CoverEditorPanelStub).vm.$emit('coverChanged', 'audio')
 
     expect(wrapper.emitted('coverChanged')).toEqual([['audio']])
+  })
+})
+
+describe('EditMetadataTab comic details', () => {
+  const issueNumberInput = '[data-field="comicIssueNumber"] input'
+  const volumeInput = '[data-field="comicVolumeName"] input'
+  let savedBook: BookDetail
+
+  beforeEach(() => {
+    panel.hasPending.value = false
+    panel.pendingMedia.value = []
+    panel.busy.value = false
+    panel.confirm.mockResolvedValue(true)
+    savedBook = makeBook()
+    vi.mocked(api).mockReset()
+    vi.mocked(api).mockImplementation(async (url, init) => {
+      if (init?.method === 'PATCH') return json({ book: savedBook, write: null, libraryAutoWriteEnabled: false })
+      if (String(url).includes('/metadata-fetch/providers')) return json([])
+      return json({})
+    })
+  })
+
+  it.each(['pdf', 'epub'])('loads and clears existing comic metadata on a %s', async (format) => {
+    const files = [makeFile(1, format, 'primary')]
+    const wrapper = mountTab(makeBook({ files, comicMetadata: { issueNumber: '7', volumeName: 'Signal City', pencillers: ['Mara Chen'] } }))
+    await flushPromises()
+    const issueNumber = wrapper.get<HTMLInputElement>(issueNumberInput)
+    const volume = wrapper.get<HTMLInputElement>(volumeInput)
+    expect(issueNumber.element.value).toBe('7')
+    expect(volume.element.value).toBe('Signal City')
+    const pencillers = wrapper.get('[data-field="comicPencillers"]').getComponent({ name: 'ChipInput' })
+    expect(pencillers.props('modelValue')).toEqual(['Mara Chen'])
+
+    await issueNumber.setValue('')
+    await volume.setValue('')
+    pencillers.vm.$emit('update:modelValue', [])
+    await flushPromises()
+    expect(wrapper.find(issueNumberInput).exists()).toBe(true)
+
+    savedBook = makeBook({ files, comicMetadata: { pencillers: [] } })
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(patchCalls()).toHaveLength(1)
+    const body = JSON.parse(patchCalls()[0]![1]!.body as string)
+    expect(body.metadata).toEqual({ comicMetadata: { issueNumber: null, volumeName: null, pencillers: [] } })
+    await wrapper.setProps({ book: savedBook })
+    expect(wrapper.find(issueNumberInput).exists()).toBe(false)
+  })
+
+  it('shows staged provider metadata before save and hides it after resetting the draft', async () => {
+    const wrapper = mountTab(makeBook({ files: [makeFile(1, 'pdf', 'primary')] }))
+    await flushPromises()
+    expect(wrapper.find(issueNumberInput).exists()).toBe(false)
+    await wrapper.get('[aria-label="common.search"]').trigger('click')
+    const drawer = wrapper.getComponent(MetadataSearchDrawerStub)
+    drawer.vm.$emit('apply', { formPatch: { comicMetadata: { pencillers: ['Mara Chen'] } } })
+    drawer.vm.$emit('close')
+    await flushPromises()
+    expect(wrapper.get('[data-field="comicPencillers"]').getComponent({ name: 'ChipInput' }).props('modelValue')).toEqual(['Mara Chen'])
+    expect(patchCalls()).toHaveLength(0)
+
+    await wrapper.get('[aria-label="common.cancel"]').trigger('click')
+    expect(wrapper.find(issueNumberInput).exists()).toBe(false)
+  })
+
+  it('shows comic details for a comic archive with no stored metadata', async () => {
+    const wrapper = mountTab(makeBook({ files: [makeFile(1, 'cbz', 'primary')] }))
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>(issueNumberInput).element.value).toBe('')
+  })
+
+  it('hides empty comic metadata on an EPUB even if a row was previously saved', async () => {
+    const wrapper = mountTab(makeBook({ files: [makeFile(1, 'epub', 'primary')], comicMetadata: { issueNumber: '', pencillers: [] } }))
+    await flushPromises()
+    expect(wrapper.find(issueNumberInput).exists()).toBe(false)
+  })
+})
+
+describe('EditMetadataTab audiobook fields', () => {
+  const AUDIO_FIELDS = ['narrators', 'durationSeconds', 'abridged']
+
+  function renderedAudioFields(wrapper: ReturnType<typeof mountTab>) {
+    return AUDIO_FIELDS.filter((field) => wrapper.find(`[data-field="${field}"]`).exists())
+  }
+
+  beforeEach(() => {
+    vi.mocked(api).mockReset()
+    vi.mocked(api).mockImplementation(async (url, init) => {
+      if (init?.method === 'PATCH') return json({ book: makeBook(), write: null, libraryAutoWriteEnabled: false })
+      if (String(url).includes('/metadata-fetch/providers')) return json([])
+      return json({})
+    })
+  })
+
+  // Issue #2073: a folder holding both an ebook and an audiobook hid the narrator field.
+  it('shows the audiobook fields when the audiobook is not the primary file', async () => {
+    const wrapper = mountTab(
+      makeBook({
+        files: [makeFile(1, 'epub', 'primary'), makeFile(2, 'm4b', 'content')],
+        audioMetadata: { narrators: [{ id: 3, name: 'Scott Brick' }], durationSeconds: 3600, abridged: false, chapters: null },
+      } as Partial<BookDetail>),
+    )
+    await flushPromises()
+
+    expect(renderedAudioFields(wrapper)).toEqual(AUDIO_FIELDS)
+  })
+
+  it('saves narrators edited on a book whose primary file is an ebook', async () => {
+    const wrapper = mountTab(makeBook({ files: [makeFile(1, 'epub', 'primary'), makeFile(2, 'm4b', 'content')] } as Partial<BookDetail>))
+    await flushPromises()
+
+    wrapper.get('[data-field="narrators"]').getComponent({ name: 'ChipInput' }).vm.$emit('update:modelValue', ['Simon Vance'])
+    await flushPromises()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const body = JSON.parse(patchCalls()[0]![1]!.body as string)
+    expect(body.metadata.audioMetadata).toEqual({ narrators: ['Simon Vance'] })
+  })
+
+  it('shows the audiobook fields for an audiobook-only book', async () => {
+    const wrapper = mountTab(makeBook({ files: [makeFile(1, 'm4b', 'primary')] } as Partial<BookDetail>))
+    await flushPromises()
+
+    expect(renderedAudioFields(wrapper)).toEqual(AUDIO_FIELDS)
+  })
+
+  it('hides the audiobook fields for an ebook-only book', async () => {
+    const wrapper = mountTab(makeBook({ files: [makeFile(1, 'epub', 'primary')] } as Partial<BookDetail>))
+    await flushPromises()
+
+    expect(renderedAudioFields(wrapper)).toEqual([])
+  })
+})
+
+describe('EditMetadataTab edition fields', () => {
+  beforeEach(() => {
+    vi.mocked(api).mockReset()
+    vi.mocked(api).mockImplementation(async (url, init) => {
+      if (init?.method === 'PATCH') return json({ book: makeBook(), write: null, libraryAutoWriteEnabled: false })
+      if (String(url).includes('/metadata-fetch/providers')) return json([])
+      return json({})
+    })
+  })
+
+  function fieldOrder(wrapper: ReturnType<typeof mountTab>): string[] {
+    return wrapper.findAll('[data-field]').map((node) => node.attributes('data-field')!)
+  }
+
+  it('puts Edition name under Publisher and First published on its own row after Year and Page Count', async () => {
+    const wrapper = mountTab(makeBook())
+    await flushPromises()
+
+    const order = fieldOrder(wrapper)
+    expect(order[order.indexOf('publisher') + 1]).toBe('editionName')
+    expect(order.slice(order.indexOf('pageCount') - 1, order.indexOf('pageCount') + 2)).toEqual([
+      'publishedYear',
+      'pageCount',
+      'originalPublishedYear',
+    ])
+    expect(wrapper.get('[data-field="originalPublishedYear"]').classes()).toContain('col-span-2')
+    expect(wrapper.get('[data-field="editionName"] input').attributes('placeholder')).toBe('book.detail.editMetadata.editionNamePlaceholder')
+  })
+
+  it('saves a first published year without clearing the published date', async () => {
+    const wrapper = mountTab(makeBook({ publishedDate: '2019-05-01', publishedYear: 2019, editionName: null, originalPublishedYear: null }))
+    await flushPromises()
+
+    await wrapper.get('[data-field="originalPublishedYear"] input').setValue('1965')
+    await wrapper.get('[data-field="editionName"] input').setValue('Full Cast')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const body = JSON.parse(patchCalls()[0]![1]!.body as string)
+    expect(body.metadata).toEqual({ editionName: 'Full Cast', originalPublishedYear: 1965 })
+  })
+
+  it('saves a first published year from before year 1000 and lets the box take one', async () => {
+    const wrapper = mountTab(makeBook({ originalPublishedYear: null }))
+    await flushPromises()
+
+    const input = wrapper.get<HTMLInputElement>('[data-field="originalPublishedYear"] input')
+    expect(input.attributes('min')).toBe('1')
+    expect(input.attributes('max')).toBe('2200')
+
+    await input.setValue('200')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(JSON.parse(patchCalls()[0]![1]!.body as string).metadata).toEqual({ originalPublishedYear: 200 })
+  })
+
+  it('shows one issue date for a magazine issue in place of a day and a year, and saves only that', async () => {
+    const issue = {
+      date: '1930-12-01',
+      precision: 'month',
+      endDate: null,
+      number: '57',
+      numberEnd: null,
+      volume: null,
+      label: null,
+      special: false,
+    } as const
+    const wrapper = mountTab(makeBook({ publishedDate: '1930-12-01', publishedYear: 1930, issue }))
+    await flushPromises()
+
+    // Under the year's lock, which is what keeps a scan from changing an issue's date.
+    let input = wrapper.get<HTMLInputElement>('[data-field="publishedYear"] input')
+    expect(wrapper.findAll('[data-field="publishedYear"] input')).toHaveLength(1)
+    expect(fieldOrder(wrapper)).not.toContain('publishedDate')
+    expect(input.element.value).toBe('December 1930')
+
+    await input.setValue('not a date')
+    expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
+    await wrapper.get('[aria-label="common.cancel"]').trigger('click')
+    input = wrapper.get<HTMLInputElement>('[data-field="publishedYear"] input')
+    expect(input.element.value).toBe('December 1930')
+
+    await input.setValue('Mar 12, 1927')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const body = JSON.parse(patchCalls()[0]![1]!.body as string)
+    expect(body.metadata).toEqual({ issueDate: { date: '1927-03-12', precision: 'day', endDate: null } })
+  })
+
+  it('clears the first published year when the box is emptied', async () => {
+    const wrapper = mountTab(makeBook({ originalPublishedYear: 1965 }))
+    await flushPromises()
+
+    await wrapper.get('[data-field="originalPublishedYear"] input').setValue('')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(JSON.parse(patchCalls()[0]![1]!.body as string).metadata).toEqual({ originalPublishedYear: null })
   })
 })

@@ -128,6 +128,14 @@ describe('parseTrustProxy', () => {
 });
 
 describe('buildCspDirectives', () => {
+  it('allows Turnstile scripts and frames only for opted-in instances', () => {
+    const origin = 'https://challenges.cloudflare.com';
+    for (const directive of ['scriptSrc', 'frameSrc'] as const) {
+      expect(buildCspDirectives()[directive]).not.toContain(origin);
+      expect(buildCspDirectives({ allowTurnstile: true })[directive]).toContain(origin);
+    }
+  });
+
   it('returns directives with required sources when Cloudflare Insights is disabled', () => {
     const directives = buildCspDirectives({ allowCloudflareInsights: false });
 
@@ -178,13 +186,13 @@ describe('buildCspDirectives', () => {
   });
 
   describe('connectSrc', () => {
-    it('always includes jsDelivr CDN for embedpdf stamps manifest', () => {
+    it('allows the app itself and no script CDN', () => {
       const { connectSrc } = buildCspDirectives({ allowCloudflareInsights: false });
 
       expect(connectSrc).toContain("'self'");
-      expect(connectSrc).toContain('ws:');
-      expect(connectSrc).toContain('wss:');
-      expect(connectSrc).toContain('https://cdn.jsdelivr.net');
+      expect(connectSrc).not.toContain('ws:');
+      expect(connectSrc).not.toContain('wss:');
+      expect(connectSrc).not.toContain('https://cdn.jsdelivr.net');
     });
 
     it('does not include Cloudflare Insights connect endpoint when disabled', () => {
@@ -219,7 +227,7 @@ describe('buildCspDirectives', () => {
     it('adds Cloudflare Insights connect domain when enabled', () => {
       const { connectSrc } = buildCspDirectives({ allowCloudflareInsights: true });
 
-      expect(connectSrc).toContain('https://cdn.jsdelivr.net');
+      expect(connectSrc).not.toContain('https://cdn.jsdelivr.net');
       expect(connectSrc).toContain('https://cloudflareinsights.com');
     });
 
@@ -255,7 +263,7 @@ describe('buildCspDirectives', () => {
       expect(mediaSrc).toEqual(["'self'", 'data:', 'blob:']);
     });
 
-    it('frameSrc allows self and blob', () => {
+    it('frameSrc allows the Guide Hub human check alongside local frames', () => {
       const { frameSrc } = buildCspDirectives();
       expect(frameSrc).toEqual(["'self'", 'blob:']);
     });

@@ -1,12 +1,16 @@
 import { copyFile } from 'fs/promises';
 import { randomUUID } from 'crypto';
 import { join } from 'path';
-import { and, asc, eq, gte, like } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, like, lte } from 'drizzle-orm';
 
 import * as schema from '../src/db/schema';
 import { Permission } from '@bookorbit/types';
-import { buildSessionId, buildSessionIdPrefix, koreaderSessionDeviceKey } from '../src/common/utils/koreader-session-id.utils';
+import { buildSessionId, buildSessionIdPrefix } from '../src/common/utils/koreader-session-id.utils';
 import { KOREADER_SESSION_GAP_SECONDS, deriveKoreaderSessions, type KoreaderPageEvent } from '../src/modules/koreader/koreader-stats.util';
+import { APP_SETTING_KEYS } from '../src/common/constants/app-settings.constants';
+import { ReadingAttemptRepository } from '../src/modules/user-book-status/reading-attempt.repository';
+import { ReadingSessionLinkBackfillService } from '../src/modules/user-book-status/reading-session-link-backfill.service';
+import { KoreaderPluginRepository } from '../src/modules/koreader/koreader-plugin.repository';
 import { createEpubFixture } from './e2e/reader-state-isolation/reader-state-isolation-fixture-builder';
 import {
   authHeader,
@@ -52,8 +56,8 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
     return { 'x-auth-user': KOREADER_USERNAME, 'x-auth-key': KOREADER_PASSWORD };
   }
 
-  async function uploadPageStats(events: KoreaderPageEvent[], bookFileId?: number, deviceId = DEVICE_ID) {
-    const response = await ctx.app.inject({
+  function postPageStats(events: KoreaderPageEvent[], bookFileId?: number, deviceId = DEVICE_ID, hash = fileHash) {
+    return ctx.app.inject({
       method: 'POST',
       url: '/api/v1/koreader/plugin/page-stats',
       headers: deviceHeaders(),
@@ -61,9 +65,13 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
         deviceId,
         deviceModel: 'E2E',
         pluginVersion: '0.4.0',
-        books: [{ hash: fileHash, bookFileId, events }],
+        books: [{ hash, bookFileId, events }],
       },
     });
+  }
+
+  async function uploadPageStats(events: KoreaderPageEvent[], bookFileId?: number, deviceId = DEVICE_ID, hash = fileHash) {
+    const response = await postPageStats(events, bookFileId, deviceId, hash);
     expect(response.statusCode).toBe(201);
     return response.json() as { results: { hash: string; accepted: number; duplicates: number }[]; unmatched: string[] };
   }
@@ -119,6 +127,41 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
       if (Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
+  }
+
+  /** Every KOReader session stored for this book in a window, whichever device derived it. */
+  async function sessionsFromEveryDeviceBetween(fromEpoch: number, toEpoch: number) {
+    return ctx.db
+      .select({ sessionId: schema.readingSessions.sessionId, durationSeconds: schema.readingSessions.durationSeconds })
+      .from(schema.readingSessions)
+      .where(
+        and(
+          eq(schema.readingSessions.bookFileId, epub.bookFileId),
+          gte(schema.readingSessions.startedAt, new Date(fromEpoch * 1000)),
+          lte(schema.readingSessions.startedAt, new Date(toEpoch * 1000)),
+        ),
+      )
+      .orderBy(asc(schema.readingSessions.sessionId));
+  }
+
+  function dayKey(epoch: number): string {
+    return new Date(epoch * 1000).toISOString().slice(0, 10);
+  }
+
+  /** The owner's rolled-up reading seconds around an epoch, the number every total is summed from. */
+  async function readingSecondsAround(epoch: number): Promise<number> {
+    const rows = await ctx.db
+      .select({ readingSeconds: schema.userReadingDailyStats.readingSeconds })
+      .from(schema.userReadingDailyStats)
+      .where(
+        and(
+          eq(schema.userReadingDailyStats.userId, ownerId),
+          eq(schema.userReadingDailyStats.libraryId, library.libraryId),
+          gte(schema.userReadingDailyStats.day, dayKey(epoch - 86_400)),
+          lte(schema.userReadingDailyStats.day, dayKey(epoch + 86_400)),
+        ),
+      );
+    return rows.reduce((total, row) => total + row.readingSeconds, 0);
   }
 
   function pagesFor(progressDelta: number | null): number {
@@ -210,12 +253,14 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
   it('upgrades a conflated legacy session from complete raw device clusters without double counting', async () => {
     const base = BASE_EPOCH + 2_000_000;
     const devices = ['legacy-prefix-A', 'legacy-prefix-B'];
+    // Separate pages: two devices reporting one page at one start second is a copied event, which
+    // derivation counts once, and this is about upgrading the conflated legacy session instead.
     await ctx.db.insert(schema.koreaderPageStats).values(
       devices.map((deviceId, index) => ({
         userId: ownerId,
         bookFileId: epub.bookFileId,
         deviceId,
-        page: 1,
+        page: 1 + index,
         startTime: base,
         durationSeconds: 40 + index * 30,
         totalPages: TOTAL_PAGES,
@@ -238,6 +283,97 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
       .where(and(eq(schema.readingSessions.bookFileId, epub.bookFileId), eq(schema.readingSessions.startedAt, new Date(base * 1000))));
     expect(rows.map((row) => row.sessionId).sort()).toEqual(devices.map((device) => buildSessionId(device, epub.bookFileId, base)).sort());
     expect(rows.map((row) => row.durationSeconds).sort((a, b) => a - b)).toEqual([70, 80]);
+  });
+
+  it('counts one sitting once when statistics copied to a second device upload it again', async () => {
+    const base = BASE_EPOCH + 2_500_000;
+    const sitting = cluster(base, 10, 1);
+    const sourceDevice = 'copied-stats-source-01';
+    const copyDevice = 'copied-stats-target-02';
+    const expected = deriveKoreaderSessions(sitting, sourceDevice, epub.bookFileId);
+    expect(expected).toHaveLength(1);
+
+    expect((await uploadPageStats(sitting, epub.bookFileId, sourceDevice)).results[0]!.accepted).toBe(sitting.length);
+    // A device that received the copy reports it under its own id, where the dedup key cannot see
+    // it, so the rows are stored a second time and only derivation can tell they are one sitting.
+    expect((await uploadPageStats(sitting, epub.bookFileId, copyDevice)).results[0]!.accepted).toBe(sitting.length);
+
+    expect(await sessionsFromEveryDeviceBetween(base, base + 600)).toEqual([
+      { sessionId: expected[0]!.sessionId, durationSeconds: expected[0]!.durationSeconds },
+    ]);
+    expect(await readingSecondsAround(base)).toBe(expected[0]!.durationSeconds);
+  });
+
+  it('collapses a sitting a copy had already derived a session for before copies were recognised', async () => {
+    const base = BASE_EPOCH + 2_700_000;
+    const sitting = cluster(base, 8, 20);
+    const sourceDevice = 'copied-stats-repair-01';
+    const copyDevice = 'copied-stats-repair-02';
+    const kept = deriveKoreaderSessions(sitting, sourceDevice, epub.bookFileId);
+    const copied = deriveKoreaderSessions(sitting, copyDevice, epub.bookFileId);
+    expect(kept).toHaveLength(1);
+    expect(copied).toHaveLength(1);
+
+    expect((await uploadPageStats(sitting, epub.bookFileId, sourceDevice)).results[0]!.accepted).toBe(sitting.length);
+
+    // The state an older server left behind: the copy's own rows, its own session over the same
+    // minutes, and a day that counted them twice.
+    await ctx.db.insert(schema.koreaderPageStats).values(
+      sitting.map((event) => ({
+        userId: ownerId,
+        bookFileId: epub.bookFileId,
+        deviceId: copyDevice,
+        page: event.page,
+        startTime: event.startTime,
+        durationSeconds: event.durationSeconds,
+        totalPages: event.totalPages,
+      })),
+    );
+    await ctx.db.insert(schema.readingSessions).values({
+      userId: ownerId,
+      bookFileId: epub.bookFileId,
+      bookId: epub.bookId,
+      source: 'koreader',
+      sessionId: copied[0]!.sessionId,
+      startedAt: copied[0]!.startedAt,
+      endedAt: copied[0]!.endedAt,
+      durationSeconds: copied[0]!.durationSeconds,
+      progressDelta: copied[0]!.progressDelta,
+      endProgress: copied[0]!.endProgress,
+    });
+    await ctx.db
+      .insert(schema.userReadingDailyStats)
+      .values({
+        userId: ownerId,
+        libraryId: library.libraryId,
+        day: dayKey(base),
+        readingSeconds: kept[0]!.durationSeconds + copied[0]!.durationSeconds,
+        sessionsCount: 2,
+      })
+      .onConflictDoUpdate({
+        target: [schema.userReadingDailyStats.userId, schema.userReadingDailyStats.libraryId, schema.userReadingDailyStats.day],
+        set: { readingSeconds: kept[0]!.durationSeconds + copied[0]!.durationSeconds, sessionsCount: 2 },
+      });
+    expect(await sessionsFromEveryDeviceBetween(base, base + 600)).toHaveLength(2);
+    expect(await readingSecondsAround(base)).toBe(kept[0]!.durationSeconds * 2);
+
+    const repo = ctx.app.get(KoreaderPluginRepository);
+    const repaired = await repo.repairCopiedStatsBatch(null, 200);
+    expect(repaired.removedSessions).toBeGreaterThanOrEqual(1);
+    expect(repaired.bookFiles).toBeGreaterThanOrEqual(1);
+    expect(repaired.nextCursor).toBeNull();
+    expect(await sessionsFromEveryDeviceBetween(base, base + 600)).toEqual([
+      { sessionId: kept[0]!.sessionId, durationSeconds: kept[0]!.durationSeconds },
+    ]);
+    expect(await readingSecondsAround(base)).toBe(kept[0]!.durationSeconds);
+
+    // Derivation reads only the stored events, so a second pass finds the same sessions.
+    const again = await repo.repairCopiedStatsBatch(null, 200);
+    expect(again.removedSessions).toBe(0);
+    expect(await sessionsFromEveryDeviceBetween(base, base + 600)).toEqual([
+      { sessionId: kept[0]!.sessionId, durationSeconds: kept[0]!.durationSeconds },
+    ]);
+    expect(await readingSecondsAround(base)).toBe(kept[0]!.durationSeconds);
   });
 
   it('scopes canonical status and page-time uploads to the authenticated reader', async () => {
@@ -393,15 +529,15 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
     return (await storedSessions()).filter((row) => row.startedAt.getTime() >= fromEpoch * 1000 && row.startedAt.getTime() < toEpoch * 1000);
   }
 
-  async function tombstonesFor(fromEpoch: number) {
+  async function deletionsFrom(fromEpoch: number) {
     return ctx.db
       .select({
-        deviceKey: schema.koreaderSessionTombstones.deviceKey,
-        startTime: schema.koreaderSessionTombstones.startTime,
-        endTime: schema.koreaderSessionTombstones.endTime,
+        sessionId: schema.readingSessionDeletions.sessionId,
+        startedAt: schema.readingSessionDeletions.startedAt,
+        endedAt: schema.readingSessionDeletions.endedAt,
       })
-      .from(schema.koreaderSessionTombstones)
-      .where(and(eq(schema.koreaderSessionTombstones.bookFileId, epub.bookFileId), gte(schema.koreaderSessionTombstones.startTime, fromEpoch)));
+      .from(schema.readingSessionDeletions)
+      .where(and(eq(schema.readingSessionDeletions.bookId, epub.bookId), gte(schema.readingSessionDeletions.startedAt, new Date(fromEpoch * 1000))));
   }
 
   it('keeps a deleted session deleted when the device reads on within the session gap', async () => {
@@ -413,9 +549,7 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
 
     await deleteSessionFromLog(derived!.id);
     expect(await sessionsBetween(base, base + 86_400)).toEqual([]);
-    expect(await tombstonesFor(base)).toEqual([
-      { deviceKey: koreaderSessionDeviceKey(DEVICE_ID), startTime: base, endTime: sitting.at(-1)!.startTime + sitting.at(-1)!.durationSeconds },
-    ]);
+    expect(await deletionsFrom(base)).toEqual([{ sessionId: derived!.sessionId, startedAt: derived!.startedAt, endedAt: derived!.endedAt }]);
 
     // Ten minutes after the deleted sitting ended: close enough that derivation used to merge the
     // stored events back in and re-insert the deleted session under its old id.
@@ -657,5 +791,386 @@ describe('KOReader page stats derivation (e2e)', { timeout: 180_000 }, () => {
     expect(after.statusCode).toBe(200);
     expect(after.json().heldByReset).toEqual([]);
     expect(after.json().canonicalPercentage).toBe(42);
+  });
+  it('names the device behind each KOReader session in the reading log', async () => {
+    const base = BASE_EPOCH + 40_000_000;
+    const phone = 'device-attribution-phone-0001';
+    const kobo = 'device-attribution-kobo-0002';
+    const unknown = 'device-attribution-bare-0003';
+    const phoneEvents = cluster(base, 3, 10);
+    const koboEvents = cluster(base + 4 * KOREADER_SESSION_GAP_SECONDS, 3, 20);
+    const unknownEvents = cluster(base + 8 * KOREADER_SESSION_GAP_SECONDS, 3, 30);
+    await uploadPageStats(phoneEvents, epub.bookFileId, phone);
+    await uploadPageStats(koboEvents, epub.bookFileId, kobo);
+    await uploadPageStats(unknownEvents, epub.bookFileId, unknown);
+
+    const lastSweepAt = new Date();
+    await ctx.db.insert(schema.koreaderDeviceSweeps).values([
+      { userId: ownerId, deviceId: phone, deviceModel: 'Android', lastSweepAt },
+      { userId: ownerId, deviceId: kobo, deviceModel: 'Kobo_io', lastSweepAt },
+    ]);
+    await ctx.db
+      .insert(schema.koreaderDeviceProgress)
+      .values({ userId: ownerId, bookFileId: epub.bookFileId, device: 'husky', deviceId: phone, percentage: 0.1 });
+    const named = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/v1/koreader/devices/${phone}/name`,
+      headers: authHeader(ctx.adminToken),
+      payload: { name: 'Pixel' },
+    });
+    expect(named.statusCode).toBeLessThan(300);
+
+    const from = new Date(base * 1000).toISOString();
+    const to = new Date((base + 9 * KOREADER_SESSION_GAP_SECONDS) * 1000).toISOString();
+    const log = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/v1/books/${epub.bookId}/sessions?sortBy=startedAt&sortDir=asc&pageSize=100&dateFrom=${from}&dateTo=${to}`,
+      headers: authHeader(ctx.adminToken),
+    });
+    expect(log.statusCode).toBe(200);
+    const items = log.json().items as { startedAt: string; source: string; device: unknown }[];
+    expect(items.map((item) => ({ startedAt: item.startedAt, source: item.source, device: item.device }))).toEqual([
+      { startedAt: new Date(base * 1000).toISOString(), source: 'koreader', device: { deviceId: phone, model: 'husky', name: 'Pixel' } },
+      {
+        startedAt: new Date(koboEvents[0]!.startTime * 1000).toISOString(),
+        source: 'koreader',
+        device: { deviceId: kobo, model: 'Kobo_io', name: null },
+      },
+      {
+        startedAt: new Date(unknownEvents[0]!.startTime * 1000).toISOString(),
+        source: 'koreader',
+        device: { deviceId: unknown, model: null, name: null },
+      },
+    ]);
+
+    const otherUser = await createUserAndLogin(ctx);
+    await grantLibraryAccess(ctx, otherUser.userId, library.libraryId);
+    const otherLog = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/v1/books/${epub.bookId}/sessions?pageSize=100&dateFrom=${from}&dateTo=${to}`,
+      headers: authHeader(otherUser.accessToken),
+    });
+    expect(otherLog.statusCode).toBe(200);
+    expect(otherLog.json().items).toEqual([]);
+  });
+
+  async function getApi(url: string) {
+    const response = await ctx.app.inject({ method: 'GET', url: `/api/v1/${url}`, headers: authHeader(ctx.adminToken) });
+    expect(response.statusCode).toBe(200);
+    return response.json();
+  }
+  async function countGoal() {
+    const response = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/dashboard/widgets/batch',
+      headers: authHeader(ctx.adminToken),
+      payload: { widgets: ['reading-goal'] },
+    });
+    expect(response.statusCode).toBe(200);
+    return response.json().items[0].data.completedBooks as number;
+  }
+
+  async function createRereadBook(label: string) {
+    const path = await createEpubFixture(library.folderPath, `reread-${label}.epub`, { title: `Reread ${label}`, uid: randomUUID() });
+    await triggerAndWaitForLibraryScan(ctx, library.libraryId);
+    const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, path);
+    const [file] = await ctx.db.select({ hash: schema.bookFiles.fileHash }).from(schema.bookFiles).where(eq(schema.bookFiles.id, bookFileId));
+    const upload = (events: KoreaderPageEvent[], device = DEVICE_ID) => uploadPageStats(events, bookFileId, device, file!.hash!);
+    const oldFinish = `${new Date().getUTCFullYear() - 1}-01-10`;
+    const original = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/v1/books/${bookId}/status`,
+      headers: authHeader(ctx.adminToken),
+      payload: { status: 'read', finishedAt: oldFinish },
+    });
+    expect(original.statusCode).toBe(200);
+    return { bookId, bookFileId, hash: file!.hash!, upload, oldFinish };
+  }
+
+  it.each(['chronological', 'reversed', 'together', 'one sitting', 'concurrent', 'opening last'])(
+    'records one KOReader reread when sessions arrive %s',
+    async (order) => {
+      const { bookId, hash, oldFinish, upload } = await createRereadBook(order);
+      const year = new Date().getUTCFullYear();
+      const beginning = Date.UTC(year, 0, 2, 14) / 1000;
+      const first = cluster(beginning, 50, 1).map((event) => ({ ...event, totalPages: 100 }));
+      const ending = beginning + (order === 'one sitting' ? 50 * 60 : order === 'opening last' ? 2 * 86400 : 86400);
+      const last = cluster(ending, order === 'opening last' ? 25 : 50, order === 'opening last' ? 76 : 51).map((event) => ({
+        ...event,
+        totalPages: 100,
+      }));
+      const goalBefore = await countGoal();
+      const historyBefore = (await getApi(`reading-history?year=${year}`)).total;
+      if (order === 'reversed') {
+        await upload(last);
+        expect((await getApi(`books/${bookId}/reading-attempts`)).total).toBe(1);
+        await upload(first);
+      } else if (order === 'concurrent') {
+        await Promise.all([upload(first), upload(last), upload(first)]);
+      } else if (order === 'opening last') {
+        await upload(cluster(beginning + 86400, 25, 51).map((event) => ({ ...event, totalPages: 100 })));
+        await upload(last);
+        await upload(first);
+      } else if (order === 'chronological') {
+        await upload(first);
+        expect((await getApi(`books/${bookId}`)).readStatus.status).toBe('rereading');
+        const early = await getApi(`books/${bookId}/reading-attempts`);
+        expect(early.items[0]).toMatchObject({ outcome: null, totalSessions: 1 });
+        // A delayed final-page visit from the original read cannot finish the active reread.
+        await upload([{ page: 100, totalPages: 100, durationSeconds: 60, startTime: Date.parse(oldFinish + 'T12:00:00Z') / 1000 }]);
+        expect((await getApi(`books/${bookId}`)).readStatus.status).toBe('rereading');
+        await upload(last);
+      } else {
+        await upload([...last, ...first]);
+      }
+      await upload([...first, ...last]);
+      await upload([...first, ...last], 'reread-copy');
+      const complete = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/koreader/plugin/book-states',
+        headers: deviceHeaders(),
+        payload: {
+          deviceId: DEVICE_ID,
+          deviceModel: 'E2E',
+          pluginVersion: '1.7.0',
+          books: [{ hash, status: 'complete', statusModified: dayKey(ending) }],
+        },
+      });
+      expect(complete.statusCode).toBe(201);
+      const attempts = await getApi(`books/${bookId}/reading-attempts`);
+      expect(attempts.total).toBe(2);
+      expect(attempts.items[0]).toMatchObject({
+        origin: 'koreader',
+        outcome: 'completed',
+        startedOn: dayKey(beginning),
+        endedOn: dayKey(ending),
+        totalSessions: order === 'one sitting' ? 1 : order === 'opening last' ? 3 : 2,
+      });
+      expect(attempts.items[1]).toMatchObject({ endedOn: oldFinish, startedOn: null });
+      const sessions = await getApi(`books/${bookId}/sessions`);
+      for (const session of sessions.items.filter((item: { startedAt: string }) => item.startedAt >= new Date(beginning * 1000).toISOString())) {
+        expect(session.attemptId).toBe(attempts.items[0].id);
+      }
+      expect((await getApi(`books/${bookId}`)).readStatus).toMatchObject({ status: 'read', finishedAt: dayKey(ending) + 'T00:00:00.000Z' });
+      expect((await getApi(`reading-history?year=${year}`)).total).toBe(historyBefore + 1);
+      expect(await countGoal()).toBe(goalBefore + 1);
+    },
+  );
+  it.each([false, true])('needs corroborating pages before a brief opening becomes a reread (finish first: %s)', async (finishFirst) => {
+    const { bookId, upload } = await createRereadBook(`brief-opening-${finishFirst}`);
+    const start = Date.UTC(new Date().getUTCFullYear(), 0, 2, 14) / 1000;
+    const opening = cluster(start, 1, 1);
+    const finish = cluster(start + 86400, TOTAL_PAGES - 1, 2);
+    await upload(finishFirst ? finish : opening);
+    expect((await getApi(`books/${bookId}/reading-attempts`)).total).toBe(1);
+    await upload(finishFirst ? opening : finish);
+    expect((await getApi(`books/${bookId}/reading-attempts`)).items).toMatchObject([
+      { startedOn: dayKey(start), endedOn: dayKey(start + 86400), outcome: 'completed', totalSessions: 2 },
+      { startedOn: null, outcome: 'completed', totalSessions: 0 },
+    ]);
+  });
+
+  it('rolls back accepted pages and an opened reread together when session linking fails', async () => {
+    const { bookId, bookFileId, hash, upload } = await createRereadBook('retry');
+    const pages = cluster(Math.floor(Date.now() / 1000) - 3600, 10, 1);
+    const failure = vi.spyOn(ctx.app.get(ReadingAttemptRepository), 'linkDatedStats').mockRejectedValueOnce(new Error('simulated link failure'));
+    try {
+      expect((await postPageStats(pages, bookFileId, DEVICE_ID, hash)).statusCode).toBe(500);
+    } finally {
+      failure.mockRestore();
+    }
+    expect((await getApi(`books/${bookId}/sessions`)).total).toBe(0);
+    expect((await getApi(`books/${bookId}/reading-attempts`)).total).toBe(1);
+    expect((await upload(pages)).results[0]?.accepted).toBe(pages.length);
+    expect((await getApi(`books/${bookId}/reading-attempts`)).items[0]).toMatchObject({ outcome: null, totalSessions: 1 });
+  });
+
+  it('separates consecutive rereads even when one batch finishes an open attempt and contains the entire next read', async () => {
+    const { bookId, upload } = await createRereadBook('two rereads');
+    const day = 86400;
+    const start = Date.UTC(new Date().getUTCFullYear(), 0, 2, 14) / 1000;
+    const opening = (offset: number) => cluster(start + offset * day, 10, 1);
+    const finish = (offset: number) => cluster(start + offset * day, 10, TOTAL_PAGES - 9);
+    const goalBefore = await countGoal();
+    await upload(opening(0));
+    await upload([...finish(1), ...opening(10), ...finish(11)]);
+    const reads = await getApi(`books/${bookId}/reading-attempts`);
+    expect(reads.total).toBe(3);
+    expect(reads.items.slice(0, 2)).toMatchObject([
+      { startedOn: dayKey(start + 10 * day), endedOn: dayKey(start + 11 * day), totalSessions: 2, outcome: 'completed' },
+      { startedOn: dayKey(start), endedOn: dayKey(start + day), totalSessions: 2, outcome: 'completed' },
+    ]);
+    expect(await countGoal()).toBe(goalBefore + 2);
+  });
+
+  describe('a book that reaches the server already finished (#2656)', () => {
+    const year = new Date().getUTCFullYear() - 1;
+    const evening = (month: number, date: number) => Date.UTC(year, month, date, 19) / 1000;
+    const onDay = (month: number, date: number) => dayKey(evening(month, date));
+    const sitting = (month: number, date: number, firstPage: number, pages = 5): KoreaderPageEvent[] =>
+      Array.from({ length: pages }, (_, index) => ({
+        page: firstPage + index,
+        startTime: evening(month, date) + index * 60,
+        durationSeconds: 55,
+        totalPages: 100,
+      }));
+    /** Four evenings of 25 pages each, 2 to 5 January, ending on the last page. */
+    const fourEvenings = () => [0, 1, 2, 3].flatMap((offset) => sitting(0, 2 + offset, offset * 25 + 1, 25));
+
+    async function createBook(label: string) {
+      const path = await createEpubFixture(library.folderPath, `finished-${label}.epub`, { title: `Finished ${label}`, uid: randomUUID() });
+      await triggerAndWaitForLibraryScan(ctx, library.libraryId);
+      const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, path);
+      const [file] = await ctx.db.select({ hash: schema.bookFiles.fileHash }).from(schema.bookFiles).where(eq(schema.bookFiles.id, bookFileId));
+      const upload = (events: KoreaderPageEvent[]) => uploadPageStats(events, bookFileId, DEVICE_ID, file!.hash!);
+      return { bookId, hash: file!.hash!, upload };
+    }
+
+    async function completeOnDevice(hash: string, statusModified: string) {
+      const response = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/koreader/plugin/book-states',
+        headers: deviceHeaders(),
+        payload: { deviceId: DEVICE_ID, deviceModel: 'E2E', pluginVersion: '2.6.1', books: [{ hash, status: 'complete', statusModified }] },
+      });
+      expect(response.statusCode).toBe(201);
+    }
+
+    async function sendAttempt(method: 'POST' | 'PATCH', url: string, payload: Record<string, unknown>) {
+      const response = await ctx.app.inject({ method, url: `/api/v1/${url}`, headers: authHeader(ctx.adminToken), payload });
+      expect([200, 201]).toContain(response.statusCode);
+      return response.json() as { id: number };
+    }
+
+    async function historyOf(bookId: number) {
+      const history = await getApi(`reading-history?year=${year}&bookId=${bookId}`);
+      return history.items as { startedOn: string | null; endedOn: string | null; sessions: number; seconds: number }[];
+    }
+
+    async function projectedStart(bookId: number) {
+      const [row] = await ctx.db
+        .select({ startedAt: schema.userBookStatus.startedAt })
+        .from(schema.userBookStatus)
+        .where(and(eq(schema.userBookStatus.userId, ownerId), eq(schema.userBookStatus.bookId, bookId)));
+      return row?.startedAt ? row.startedAt.toISOString().slice(0, 10) : null;
+    }
+
+    async function unlinkedSessionDays(bookId: number) {
+      const rows = await ctx.db
+        .select({ startedAt: schema.readingSessions.startedAt })
+        .from(schema.readingSessions)
+        .where(and(eq(schema.readingSessions.bookId, bookId), isNull(schema.readingSessions.attemptId)))
+        .orderBy(asc(schema.readingSessions.startedAt));
+      return rows.map((row) => row.startedAt.toISOString().slice(0, 10));
+    }
+
+    /** A finished read stored the way earlier versions left it: no start and none of its sessions. */
+    async function storeUnrepairedRead(bookId: number, endedOn: string) {
+      const [read] = await ctx.db
+        .insert(schema.readingAttempts)
+        .values({ userId: ownerId, bookId, startedOn: null, endedOn, outcome: 'completed', origin: 'manual' })
+        .returning();
+      const status = { status: 'read' as const, source: 'manual' as const, startedAt: null, finishedAt: new Date(`${endedOn}T00:00:00.000Z`) };
+      await ctx.db
+        .insert(schema.userBookStatus)
+        .values({ userId: ownerId, bookId, ...status })
+        .onConflictDoUpdate({ target: [schema.userBookStatus.userId, schema.userBookStatus.bookId], set: status });
+      return read!;
+    }
+
+    it.each(['statistics first', 'finished status first'])('gives the read its sessions and start when the %s arrive', async (order) => {
+      const { bookId, hash, upload } = await createBook(order.replace(/ /g, '-'));
+
+      if (order === 'statistics first') {
+        await upload(fourEvenings());
+        await completeOnDevice(hash, onDay(0, 5));
+      } else {
+        await completeOnDevice(hash, onDay(0, 5));
+        await upload(fourEvenings());
+      }
+
+      const reads = await getApi(`books/${bookId}/reading-attempts`);
+      expect(reads.total).toBe(1);
+      expect(reads.items[0]).toMatchObject({ outcome: 'completed', startedOn: onDay(0, 2), endedOn: onDay(0, 5), totalSessions: 4 });
+      const [history] = await historyOf(bookId);
+      expect(history).toMatchObject({ startedOn: onDay(0, 2), endedOn: onDay(0, 5), sessions: 4 });
+      expect(history!.seconds).toBeGreaterThan(0);
+      expect(await projectedStart(bookId)).toBe(onDay(0, 2));
+      expect(await unlinkedSessionDays(bookId)).toEqual([]);
+    });
+
+    it('keeps the start empty when a lone visit on the finish day is all there is', async () => {
+      const { bookId, hash, upload } = await createBook('finish-day-visit');
+      await upload(sitting(0, 5, 96));
+      await completeOnDevice(hash, onDay(0, 5));
+
+      expect((await getApi(`books/${bookId}/reading-attempts`)).items[0]).toMatchObject({ startedOn: null, totalSessions: 1 });
+    });
+
+    it('takes its start from a read done in one day that began at the opening', async () => {
+      const { bookId, hash, upload } = await createBook('one-day-read');
+      await upload(sitting(0, 5, 1, 100));
+      await completeOnDevice(hash, onDay(0, 5));
+
+      expect((await getApi(`books/${bookId}/reading-attempts`)).items[0]).toMatchObject({ startedOn: onDay(0, 5), totalSessions: 1 });
+    });
+
+    it('takes only the days after the read before it ended and up to its own finish', async () => {
+      const { bookId, upload } = await createBook('bounded');
+      // An abandoned read bounds the window without the device's later sittings looking like a reread.
+      const earlier = await sendAttempt('POST', `books/${bookId}/reading-attempts`, {
+        startedOn: onDay(2, 1),
+        endedOn: onDay(2, 10),
+        outcome: 'abandoned',
+      });
+      await upload([
+        ...sitting(1, 20, 1),
+        ...sitting(2, 5, 6),
+        ...sitting(2, 12, 11),
+        ...sitting(2, 13, 16),
+        ...sitting(2, 14, 21),
+        ...sitting(2, 20, 26),
+      ]);
+
+      const finished = await sendAttempt('POST', `books/${bookId}/reading-attempts`, { endedOn: onDay(2, 15), outcome: 'completed' });
+
+      const reads = (await getApi(`books/${bookId}/reading-attempts`)).items as { id: number; startedOn: string; totalSessions: number }[];
+      expect(reads.find((read) => read.id === finished.id)).toMatchObject({ startedOn: onDay(2, 12), totalSessions: 3 });
+      expect(reads.find((read) => read.id === earlier.id)).toMatchObject({ startedOn: onDay(2, 1), totalSessions: 1 });
+      expect(await unlinkedSessionDays(bookId)).toEqual([onDay(1, 20), onDay(2, 20)]);
+    });
+
+    it('files the sessions when such a read is saved again from the Reading Log, keeping a start left empty', async () => {
+      const { bookId, upload } = await createBook('saved-again');
+      await upload(fourEvenings());
+      const read = await storeUnrepairedRead(bookId, onDay(0, 5));
+
+      await sendAttempt('PATCH', `books/${bookId}/reading-attempts/${read.id}`, { startedOn: null, endedOn: onDay(0, 5), outcome: 'completed' });
+
+      expect((await getApi(`books/${bookId}/reading-attempts`)).items[0]).toMatchObject({ startedOn: null, totalSessions: 4 });
+      expect((await historyOf(bookId))[0]).toMatchObject({ startedOn: null, sessions: 4 });
+    });
+
+    it('repairs reads stored before the fix once, and changes nothing when run again', async () => {
+      const { bookId, upload } = await createBook('backfilled');
+      await upload(fourEvenings());
+      await storeUnrepairedRead(bookId, onDay(0, 5));
+      const backfill = ctx.app.get(ReadingSessionLinkBackfillService);
+      const clearFlag = () => ctx.db.delete(schema.appSettings).where(eq(schema.appSettings.key, APP_SETTING_KEYS.READING_SESSIONS_LINKED_TO_READS));
+
+      await clearFlag();
+      const first = await backfill.runOnce();
+
+      expect(first).toMatchObject({ failed: 0 });
+      expect(first!.sessions).toBeGreaterThanOrEqual(4);
+      expect((await getApi(`books/${bookId}/reading-attempts`)).items[0]).toMatchObject({ startedOn: onDay(0, 2), totalSessions: 4 });
+      expect((await historyOf(bookId))[0]).toMatchObject({ startedOn: onDay(0, 2), sessions: 4 });
+      expect(await projectedStart(bookId)).toBe(onDay(0, 2));
+      await expect(backfill.runOnce()).resolves.toBeNull();
+
+      await clearFlag();
+      await expect(backfill.runOnce()).resolves.toMatchObject({ books: 0, sessions: 0, starts: 0, failed: 0 });
+      expect((await getApi(`books/${bookId}/reading-attempts`)).items[0]).toMatchObject({ startedOn: onDay(0, 2), totalSessions: 4 });
+    });
   });
 });

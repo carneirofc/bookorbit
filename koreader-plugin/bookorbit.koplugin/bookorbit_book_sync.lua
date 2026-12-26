@@ -10,15 +10,14 @@ ack-gated semantics of the full sweep, and both write the same state file
 under mutual exclusion, so sweep and snapshot never double-upload.
 ]]
 
-local InfoMessage = require("ui/widget/infomessage")
-local Notification = require("ui/widget/notification")
+local Toast = setmetatable({}, { __index = function(_t, key) return require("bookorbit_toast")[key] end })
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
 local lfs = require("libs/libkoreader-lfs")
 local ffiutil = require("ffi/util")
 local T = ffiutil.template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BookOrbitAnnotations = require("bookorbit_annotations")
 local BookOrbitApi = require("bookorbit_api")
@@ -144,6 +143,45 @@ function BookOrbitBookSync.capture(plugin)
     }
 end
 
+-- A snapshot of a closed book after its status or rating was changed outside the
+-- reader, read back from its sidecar. queued: the snapshot already waiting for
+-- this book, whose position goes along. Without one the position is left out: sent
+-- as of now it would outrank what has been read elsewhere since. A position that
+-- was never sent (automatic sync is off) stays for the next full sync to find.
+function BookOrbitBookSync.captureClosed(file, digest, queued)
+    local kept = BookOrbitSidecar.extract(file)
+    if not kept then return nil end
+    local snap = {}
+    for key, value in pairs(queued or {}) do snap[key] = value end
+    if not queued then
+        local metadata = BookOrbitStatsReader.primeIdentity(digest) or {}
+        local ambiguous = metadata.stats_ambiguous == true
+        snap.title = ambiguous and titleFromFile(file) or metadata.title or titleFromFile(file)
+        snap.authors = not ambiguous and metadata.authors or nil
+        snap.last_open = metadata.last_open
+        snap.stats_metadata_ambiguous = ambiguous
+        snap.stats_ids = metadata.ids or {}
+        snap.ts = os.time()
+    end
+    snap.digest = digest
+    snap.file = file
+    snap.status = kept.status
+    snap.status_modified = kept.status_modified
+    snap.rating = kept.rating
+    snap.review_note = kept.review_note
+    snap.review_modified = kept.status_modified
+    snap.annotations = kept.annotations
+    snap.ann_count = kept.annotations_count
+    snap.ann_max_datetime = kept.annotations_max_datetime
+    snap.ann_signature = kept.annotations_signature
+    snap.bookmarks = kept.bookmarks
+    snap.bm_signature = kept.bookmarks_signature
+    local known = BookOrbitStateManager.getBook(digest)
+    local position_sent = BookOrbitSidecar.positionSent(kept.percent_finished, snap.percentage or known and known.progressPushedPct)
+    snap.mtime_at_capture = position_sent and BookOrbitSidecar.sidecarMtime(file) or nil
+    return snap
+end
+
 local function isAuthError(err)
     return err == 401 or err == 403
 end
@@ -191,8 +229,7 @@ local function finish(ctx, err)
         elseif not err and ctx.plugin.recordSyncSuccess then
             ctx.plugin:recordSyncSuccess(
                 "book_sync",
-                T(_("%1 reading events, %2 highlights uploaded"),
-                    ctx.counts.page_stats, ctx.counts.annotations))
+                require("bookorbit_activity").detail("reading_upload", ctx.counts.page_stats, ctx.counts.annotations))
         end
     end
 
@@ -206,26 +243,24 @@ local function finish(ctx, err)
     end
 
     if err == "auth" then
-        if ctx.interactive and not ctx.quiet then
-            UIManager:show(InfoMessage:new{ text = _("BookOrbit sync: login failed. Check your credentials."), timeout = 4 })
-        elseif not ctx.quiet then
-            Notification:notify(_("BookOrbit sync: login failed"))
+        if not ctx.quiet then
+            Toast.error(_("BookOrbit sign-in failed. Check your account"))
         end
     elseif err == "network" then
         if ctx.interactive and not ctx.quiet then
-            UIManager:show(InfoMessage:new{ text = _("BookOrbit sync: server not reachable."), timeout = 4 })
+            Toast.error(_("BookOrbit server not reachable"))
         end
         logger.dbg("BookOrbit: book sync aborted, server not reachable")
     elseif err == "unmatched" then
         if ctx.interactive and not ctx.quiet then
-            UIManager:show(InfoMessage:new{ text = _("This book is not in your BookOrbit library."), timeout = 4 })
+            Toast.show(_("This book is not in your BookOrbit library"), { icon = "info" })
         end
         logger.dbg("BookOrbit: book sync skipped, book unmatched:", ctx.snap.digest)
     elseif err == "outbox" then
         logger.err("BookOrbit: lifecycle sync stopped because its durable state could not be updated")
     else
         if ctx.interactive and not ctx.quiet then
-            local text = T(_("BookOrbit: book synced. %1 reading events."), ctx.counts.page_stats)
+            local text = T(_.ngettext("1 reading event.", "%1 reading events.", ctx.counts.page_stats), ctx.counts.page_stats)
             if ctx.highlight_summary and BookOrbitHighlightSummary.hasCounts(ctx.highlight_summary) then
                 text = text .. "\n" .. BookOrbitHighlightSummary.message(ctx.highlight_summary)
             else
@@ -244,7 +279,7 @@ local function finish(ctx, err)
             if ctx.had_errors then
                 text = text .. "\n" .. _("Some uploads failed and will retry on the next sync.")
             end
-            UIManager:show(InfoMessage:new{ text = text, timeout = 4 })
+            require("bookorbit_dialog_ui").notice{ title = _("Book synced"), text = text }
         end
         logger.info(string.format(
             "BookOrbit: book sync done reason=%s pageStats=%d annotations=%d applied=%d deleted=%d errors=%s",
@@ -343,7 +378,7 @@ stepMatch = function(ctx)
 
     for _, match in ipairs(body.matches or {}) do
         if match.hash == ctx.snap.digest then
-            ctx.state:setMatched(match.hash, match.bookFileId, match.bookId, ctx.snap.file)
+            ctx.state:setMatched(match.hash, match.bookFileId, match.bookId, ctx.snap.file, nil, match.positionCompatible)
             bindStatsRow(ctx, ctx.state:getBook(ctx.snap.digest))
             if not acknowledge(ctx, "match") then return end
             return step(ctx, stepStats)
@@ -564,7 +599,8 @@ stepAnnotations = function(ctx)
         closed_book = apply_mode == "sidecar",
     })
     if not result.had_errors then
-        ctx.sidecar_ann_done = true
+        -- An incompatible copy exchanged nothing, so its sidecar is not marked as known.
+        if not result.incompatible then ctx.sidecar_ann_done = true end
         book.annCount = ctx.snap.ann_count
         -- Only park remote changes when the user actually wants them applied;
         -- with two-way highlights off there is nothing to come back for.
@@ -719,7 +755,11 @@ stepBookmarks = function(ctx)
         return step(ctx, stepState)
     end
 
-    if result.had_errors then ctx.had_errors = true else ctx.sidecar_bm_done = true end
+    if result.had_errors then
+        ctx.had_errors = true
+    elseif not result.incompatible then
+        ctx.sidecar_bm_done = true
+    end
     ctx.counts.bookmarks = (ctx.counts.bookmarks or 0) + result.uploaded
     ctx.highlight_summary = BookOrbitHighlightSummary.addBookmarks(ctx.highlight_summary, result)
     if not result.had_errors and result.remote_pending and ctx.on_remote_pending then
@@ -741,6 +781,14 @@ stepState = function(ctx)
     if not book then return finish(ctx, "unmatched") end
 
     local pending_state = ctx.remote_pending and ctx.remote_pending.state
+    if pending_state and (book.statusEdit or book.ratingEdit) then
+        -- The reader has changed the book since the server said this; it is asked again.
+        if ctx.on_remote_applied then
+            local ok, cleared = pcall(ctx.on_remote_applied, "state")
+            if not ok or cleared == false then return finish(ctx, "outbox") end
+        end
+        ctx.remote_pending.state, pending_state = nil, nil
+    end
     if pending_state then
         if not ctx.snap.file or lfs.attributes(ctx.snap.file, "mode") ~= "file" then
             return step(ctx, stepProgress)
@@ -872,7 +920,7 @@ end
 function BookOrbitBookSync.run(opts)
     if BookOrbitBookSync.running or BookOrbitSweep.isRunning() then
         if opts.interactive then
-            UIManager:show(InfoMessage:new{ text = _("BookOrbit sync is already running."), timeout = 2 })
+            Toast.show(_("BookOrbit sync is already running"), { icon = "hourglass" })
         end
         return false
     end
@@ -883,7 +931,7 @@ function BookOrbitBookSync.run(opts)
     local client = BookOrbitApi.new(opts.api)
     if not client:isConfigured() then
         if opts.interactive then
-            UIManager:show(InfoMessage:new{ text = _("Please configure the BookOrbit server and login first."), timeout = 3 })
+            Toast.error(_("Sign in to BookOrbit first"))
         end
         return false
     end

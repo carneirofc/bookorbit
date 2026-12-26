@@ -158,6 +158,23 @@ describe('useTableCellEditor', () => {
     })
   })
 
+  it('saves and clears ratings through the personal rating endpoint', async () => {
+    const editor = useTableCellEditor()
+    const onSuccess = vi.fn<(patch: Partial<BookCard>) => void>()
+
+    for (const rating of [3.5, null]) {
+      const result = { rating: rating === null ? null : 4, ratingExact: rating }
+      mocks.api.mockResolvedValueOnce(Response.json(result))
+      await editor.saveCell(1, 'rating', rating, onSuccess)
+
+      expect(mocks.api).toHaveBeenLastCalledWith(
+        '/api/v1/books/1/personal-rating',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ rating }) }),
+      )
+      expect(onSuccess).toHaveBeenLastCalledWith(result)
+    }
+  })
+
   it('saveCell falls back to synthetic readStatus payload when status response JSON parsing fails', async () => {
     ;(mocks.api as Mock).mockResolvedValue({
       ok: true,
@@ -229,6 +246,23 @@ describe('useTableCellEditor', () => {
     await editor.saveCell(1, 'publishedYear', null, vi.fn<(patch: Partial<BookCard>) => void>())
 
     expect(mocks.toastError).toHaveBeenCalledWith('Metadata fields are locked: publishedYear')
+  })
+
+  it('saveCell carries a year and a number over to the issue of a magazine', async () => {
+    ;(mocks.api as Mock).mockResolvedValue({ ok: true, json: async () => ({}) } as Response)
+    const issue = { date: '2024-03-01', precision: 'month', endDate: null, number: '7', numberEnd: '8' }
+    const onSuccess = vi.fn<(patch: Partial<BookCard>) => void>()
+    const save = (column: string, value: unknown, book: object) => useTableCellEditor().saveCell(1, column, value, onSuccess, book as BookCard)
+
+    await save('publishedYear', 2023, { id: 1, issue })
+    await save('seriesIndex', '9', { id: 1, issue })
+    await save('seriesIndex', '9', { id: 1 })
+
+    expect(onSuccess.mock.calls.map(([patch]) => patch.issue)).toMatchObject([
+      { date: '2023-01-01', precision: 'year', number: '7', numberEnd: '8' },
+      { date: '2024-03-01', number: '9', numberEnd: null },
+      undefined,
+    ])
   })
 
   it('saveCell shows error toast and clears cell on network error', async () => {

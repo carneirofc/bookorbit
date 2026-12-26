@@ -2,7 +2,7 @@ import { DrizzleQueryError } from 'drizzle-orm';
 import { DatabaseError } from 'pg';
 import { describe, expect, it } from 'vitest';
 
-import { isUniqueViolation, queryFailureReason } from './db-error.utils';
+import { isUniqueViolation, postgresErrorCode, queryFailureReason } from './db-error.utils';
 
 describe('isUniqueViolation', () => {
   it('matches the driver error raised straight off the pool', () => {
@@ -14,6 +14,17 @@ describe('isUniqueViolation', () => {
     // pg DatabaseError on `cause`. Reading only `error.code` here is what turned a 409 into a 500.
     const wrapped = new Error('Failed query', { cause: Object.assign(new Error('duplicate key'), { code: '23505' }) });
     expect(isUniqueViolation(wrapped)).toBe(true);
+  });
+
+  it('can restrict a match to specific constraints', () => {
+    const error = Object.assign(new DatabaseError('duplicate key', 0, 'error'), { code: '23505', constraint: 'users_username_lower_uidx' });
+    const wrapped = new DrizzleQueryError('insert into users', [], error);
+
+    expect(isUniqueViolation(error, ['users_username_lower_uidx'])).toBe(true);
+    expect(isUniqueViolation(wrapped, ['users_username_unique', 'users_username_lower_uidx'])).toBe(true);
+    expect(isUniqueViolation(wrapped, ['users_email_lower_uidx'])).toBe(false);
+    expect(isUniqueViolation({ code: '23505' }, ['users_username_lower_uidx'])).toBe(false);
+    expect(isUniqueViolation({ code: '23514', constraint: 'users_username_lower_uidx' }, ['users_username_lower_uidx'])).toBe(false);
   });
 
   it('ignores other Postgres failures', () => {
@@ -60,5 +71,32 @@ describe('queryFailureReason', () => {
     expect(queryFailureReason(checkViolation())).toBeNull();
     expect(queryFailureReason('Failed query')).toBeNull();
     expect(queryFailureReason(null)).toBeNull();
+  });
+});
+
+describe('postgresErrorCode', () => {
+  function statementTimeout(): DatabaseError {
+    return Object.assign(new DatabaseError('canceling statement due to statement timeout', 0, 'error'), { code: '57014' });
+  }
+
+  it('reads the SQLSTATE of a driver error Drizzle has wrapped', () => {
+    expect(postgresErrorCode(new DrizzleQueryError('select 1', [], statementTimeout()))).toBe('57014');
+  });
+
+  it('reads the SQLSTATE of a driver error raised straight off the pool', () => {
+    expect(postgresErrorCode(statementTimeout())).toBe('57014');
+  });
+
+  it('does not mistake a Node system error code for a SQLSTATE', () => {
+    const socketError = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    expect(postgresErrorCode(new DrizzleQueryError('select 1', [], socketError))).toBeNull();
+    expect(postgresErrorCode(socketError)).toBeNull();
+  });
+
+  it('returns null when there is no driver error', () => {
+    expect(postgresErrorCode(new DrizzleQueryError('select 1', []))).toBeNull();
+    expect(postgresErrorCode(new Error('query failed', { cause: { code: '23505' } }))).toBeNull();
+    expect(postgresErrorCode('57014')).toBeNull();
+    expect(postgresErrorCode(null)).toBeNull();
   });
 });

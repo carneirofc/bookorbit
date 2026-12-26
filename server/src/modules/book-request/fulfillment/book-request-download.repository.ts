@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, count, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
+import { aliasedTable, and, count, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import {
@@ -8,16 +8,19 @@ import {
   IN_FLIGHT_BOOK_REQUEST_DOWNLOAD_STATUSES,
   UNSETTLED_BOOK_REQUEST_DOWNLOAD_STATUSES,
 } from '@bookorbit/types';
-import type { BookRequestDownloadStatus, IndexerColor } from '@bookorbit/types';
+import type { BookRequestDownloadStatus, DownloadClientType, IndexerColor } from '@bookorbit/types';
 
 import { DB } from '../../../db';
 import * as schema from '../../../db/schema';
 import {
   bookRequestDownloads,
   bookRequests,
+  bookRequestUploadFiles,
   downloadClients,
   requestIndexers,
+  users,
   type BookRequestDownloadRow,
+  type BookRequestRow,
   type NewBookRequestDownloadRow,
 } from '../../../db/schema';
 import { publicReleaseGuid } from '../indexers/release-guid';
@@ -42,10 +45,33 @@ export interface BookRequestDownloadJoinedRow {
   download: BookRequestDownloadRow;
   downloadClientName: string | null;
   downloadClientColor: IndexerColor | null;
+  downloadClientAdapterType: DownloadClientType | null;
   /** Null once the indexer row is gone, or for a magnet somebody pasted by hand. */
   indexerName: string | null;
   indexerColor: IndexerColor | null;
+  /** An `upload` attempt's sender and file counts; null on every other source. */
+  uploadedByName?: string | null;
+  uploadFileCount?: number | null;
+  uploadFilesReceived?: number | null;
 }
+
+/** A request held for review and the attempt it waits on, keyed by the Book Dock file they point at. */
+export interface HeldDockFileRow {
+  fileId: number;
+  download: BookRequestDownloadRow;
+  request: BookRequestRow;
+}
+
+const laterAttempt = aliasedTable(bookRequestDownloads, 'later_attempt');
+const uploader = aliasedTable(users, 'uploader');
+
+/** Counted only for an upload, which is bounded by the plan's file limit. */
+const uploadFileCount = sql<
+  number | null
+>`case when ${bookRequestDownloads.source} = 'upload' then (select count(*)::int from ${bookRequestUploadFiles} where ${bookRequestUploadFiles.downloadId} = ${bookRequestDownloads.id}) end`;
+const uploadFilesReceived = sql<
+  number | null
+>`case when ${bookRequestDownloads.source} = 'upload' then (select count(*)::int from ${bookRequestUploadFiles} where ${bookRequestUploadFiles.downloadId} = ${bookRequestDownloads.id} and ${bookRequestUploadFiles.status} = 'received') end`;
 
 export interface ReconciliationAttemptRow {
   download: BookRequestDownloadRow;
@@ -117,7 +143,7 @@ export class BookRequestDownloadRepository {
   async failInFlightForRequest(requestId: number, reason: string): Promise<number> {
     const rows = await this.db
       .update(bookRequestDownloads)
-      .set({ status: 'failed', errorMessage: reason })
+      .set({ status: 'failed', errorMessage: reason, failureCode: 'removed' })
       .where(and(eq(bookRequestDownloads.requestId, requestId), inArray(bookRequestDownloads.status, [...IN_FLIGHT_BOOK_REQUEST_DOWNLOAD_STATUSES])))
       .returning({ id: bookRequestDownloads.id });
     return rows.length;
@@ -136,6 +162,31 @@ export class BookRequestDownloadRepository {
       .orderBy(desc(bookRequestDownloads.id))
       .limit(1);
     return row;
+  }
+
+  /**
+   * The requests held for review over these Book Dock files, each with the attempt it waits on:
+   * both in review, the attempt still the request's newest, and the request pointing at the same
+   * file or at none, the same two cases a review of the hold accepts.
+   */
+  async findHeldOverDockFiles(fileIds: readonly number[]): Promise<HeldDockFileRow[]> {
+    if (fileIds.length === 0) return [];
+    const rows = await this.db
+      .select({ download: bookRequestDownloads, request: bookRequests })
+      .from(bookRequestDownloads)
+      .innerJoin(bookRequests, eq(bookRequests.id, bookRequestDownloads.requestId))
+      .where(
+        and(
+          inArray(bookRequestDownloads.bookDockFileId, [...fileIds]),
+          eq(bookRequestDownloads.status, 'needs_review'),
+          eq(bookRequests.status, 'needs_review'),
+          or(isNull(bookRequests.bookDockFileId), eq(bookRequests.bookDockFileId, bookRequestDownloads.bookDockFileId)),
+          sql`not exists (select 1 from ${bookRequestDownloads} ${laterAttempt} where ${laterAttempt.requestId} = ${bookRequestDownloads.requestId} and ${laterAttempt.id} > ${bookRequestDownloads.id})`,
+        ),
+      );
+    return rows.flatMap(({ download, request }) =>
+      download.bookDockFileId === null ? [] : [{ fileId: download.bookDockFileId, download, request }],
+    );
   }
 
   /**
@@ -262,7 +313,7 @@ export class BookRequestDownloadRepository {
       return await this.db.transaction(async (tx) => {
         const [download] = await tx
           .update(bookRequestDownloads)
-          .set({ ...data, downloadClientId: clientId, errorMessage: null })
+          .set({ ...data, downloadClientId: clientId, errorMessage: null, failureCode: null })
           .where(
             and(eq(bookRequestDownloads.id, downloadId), eq(bookRequestDownloads.clientKey, clientKey), eq(bookRequestDownloads.status, 'failed')),
           )
@@ -378,13 +429,18 @@ export class BookRequestDownloadRepository {
         download: bookRequestDownloads,
         downloadClientName: downloadClients.name,
         downloadClientColor: downloadClients.color,
+        downloadClientAdapterType: downloadClients.adapterType,
         indexerName: sql<string | null>`coalesce(${requestIndexers.managerMetadata}->>'displayName', ${requestIndexers.name})`,
         indexerColor: requestIndexers.color,
+        uploadedByName: uploader.name,
+        uploadFileCount,
+        uploadFilesReceived,
       })
       .from(bookRequestDownloads)
       .innerJoin(newest, eq(newest.id, bookRequestDownloads.id))
       .leftJoin(downloadClients, eq(downloadClients.id, bookRequestDownloads.downloadClientId))
-      .leftJoin(requestIndexers, eq(requestIndexers.id, bookRequestDownloads.indexerId));
+      .leftJoin(requestIndexers, eq(requestIndexers.id, bookRequestDownloads.indexerId))
+      .leftJoin(uploader, eq(uploader.id, bookRequestDownloads.uploadedByUserId));
 
     return new Map(rows.map((row) => [row.download.requestId, row]));
   }
@@ -401,12 +457,17 @@ export class BookRequestDownloadRepository {
         download: bookRequestDownloads,
         downloadClientName: downloadClients.name,
         downloadClientColor: downloadClients.color,
+        downloadClientAdapterType: downloadClients.adapterType,
         indexerName: sql<string | null>`coalesce(${requestIndexers.managerMetadata}->>'displayName', ${requestIndexers.name})`,
         indexerColor: requestIndexers.color,
+        uploadedByName: uploader.name,
+        uploadFileCount,
+        uploadFilesReceived,
       })
       .from(bookRequestDownloads)
       .leftJoin(downloadClients, eq(downloadClients.id, bookRequestDownloads.downloadClientId))
       .leftJoin(requestIndexers, eq(requestIndexers.id, bookRequestDownloads.indexerId))
+      .leftJoin(uploader, eq(uploader.id, bookRequestDownloads.uploadedByUserId))
       .where(eq(bookRequestDownloads.requestId, requestId))
       .orderBy(desc(bookRequestDownloads.id))
       .limit(MAX_ATTEMPTS_PER_REQUEST);

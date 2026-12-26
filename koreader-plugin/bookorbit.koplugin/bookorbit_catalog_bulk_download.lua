@@ -18,7 +18,7 @@ local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local util = require("util")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BookOrbitStateManager = require("bookorbit_state_manager")
 local BulkCheckpoint = require("bookorbit_bulk_checkpoint")
@@ -113,10 +113,12 @@ local function bookTitle(book)
     return book and book.title or _("Untitled")
 end
 
+-- excludeIds is left out: it is derived from what is on the device, which the
+-- run itself changes, and the not_on_device_filter flag already names the list.
 local function sortedParamKey(params)
     local keys = {}
     for key in pairs(params or {}) do
-        if key ~= "page" and key ~= "size" then
+        if key ~= "page" and key ~= "size" and key ~= "excludeIds" then
             table.insert(keys, key)
         end
     end
@@ -225,7 +227,7 @@ function CatalogBulkDownload.install(Catalog)
     function Catalog:bulkDecorateTitle(title, subtitle)
         if not self.bulk_selection_mode then return title, subtitle end
         local count = self:bulkSelectedCount()
-        local selected_text = count == 1 and _("1 selected") or T(_("%1 selected"), count)
+        local selected_text = T(_.ngettext("1 selected", "%1 selected", count), count)
         if subtitle and subtitle ~= "" then
             subtitle = selected_text .. " - " .. subtitle
         else
@@ -342,7 +344,7 @@ function CatalogBulkDownload.install(Catalog)
         DialogUI.actions{
             title = T(_.ngettext("%1 book selected", "%1 books selected", count), count),
             rows = {
-                count > 0 and { icon = "download", label = _("Download selected"), opens = true, run = function()
+                count > 0 and not (self.current_context or {}).answered_here and { icon = "download", label = _("Download selected"), opens = true, run = function()
                     if self.bulk_select_all then return self:confirmBulkAllMatching() end
                     self:confirmBulkBooks(self:bulkSelectedBooks(), _("Selected books"), { clear_selection = true })
                 end } or false,
@@ -413,7 +415,7 @@ function CatalogBulkDownload.install(Catalog)
     function Catalog:showBulkExistingPolicyDialog(on_done)
         local current = self:bulkExistingPolicy().id
         local options = {}
-        for _, policy in ipairs(EXISTING_POLICIES) do
+        for _i, policy in ipairs(EXISTING_POLICIES) do
             table.insert(options, { label = policy.label, sub = policy.id == "overwrite" and _("Can move a book's place and highlights") or nil, selected = current == policy.id })
         end
         DialogUI.choose{
@@ -477,12 +479,11 @@ function CatalogBulkDownload.install(Catalog)
         end)
     end
 
-    function Catalog:confirmBulkBooks(books, label, opts)
+    function Catalog:bulkBooksSource(books, label, opts)
         books = dedupeBooks(books)
         local ids = {}
         for _, book in ipairs(books) do table.insert(ids, book.id) end
-        self:refreshOnDevice()
-        self:confirmBulkSource({
+        return {
             kind = "ids",
             label = label,
             total = #books,
@@ -490,7 +491,12 @@ function CatalogBulkDownload.install(Catalog)
             books = books,
             known_skips = self:bulkCountKnownSkips(books),
             clear_selection = opts and opts.clear_selection == true,
-        })
+        }
+    end
+
+    function Catalog:confirmBulkBooks(books, label, opts)
+        self:refreshOnDevice()
+        self:confirmBulkSource(self:bulkBooksSource(books, label, opts))
     end
 
     function Catalog:confirmBulkCurrentPage()
@@ -626,7 +632,8 @@ function CatalogBulkDownload.install(Catalog)
             for key, value in pairs(resumed.counts or {}) do
                 if ctx.counts[key] ~= nil then ctx.counts[key] = value end
             end
-            for _, failure in ipairs(resumed.failures or {}) do
+            ctx.failed_before = resumed.failures
+            for _i, failure in ipairs(resumed.failures or {}) do
                 if #ctx.failed_titles < FAILED_TITLES_LIMIT then
                     table.insert(ctx.failed_titles, failure.title or _("Untitled"))
                 end
@@ -1352,6 +1359,9 @@ function CatalogBulkDownload.install(Catalog)
         self.bulk_running = false
         self.bulk_ctx = nil
         self:refreshOnDevice()
+        if ctx.source.waiting and not ctx.cancelled and not ctx.enumeration_error then
+            self:waitingDownloaded(ctx.source, ctx.failed_books, ctx.failed_before)
+        end
         if self.markStackDirty then self:markStackDirty() end
         if self.updateItems and (self:bookMode() or self:dashboardMode()) then
             self:updateItems()

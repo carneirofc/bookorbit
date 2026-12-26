@@ -5,7 +5,7 @@ import type { RequestUser } from '../../common/types/request-user';
 import type { BookmarkExchangeAckDto, BookmarkExchangeDto } from './dto';
 import { KoreaderBookmarkExchangeService, buildBookmarkKey } from './koreader-bookmark-exchange.service';
 
-import { exchangeDeviceId } from './koreader-exchange-device';
+import { exchangeDeviceId } from '../../common/utils/koreader-exchange-device.utils';
 
 const DEVICE_ID = 'device-1234';
 const HASH_A = 'a'.repeat(32);
@@ -57,20 +57,23 @@ function makeBook(overrides: Partial<BookmarkExchangeDto['books'][number]> = {})
   return { hash: HASH_A, keys: [], keysComplete: false, changes: [], ...overrides } as BookmarkExchangeDto['books'][number];
 }
 
+let accessibleLibraryIds: ReturnType<typeof vi.fn>;
+const libraryScopeStub = () => ({ visibleIdsOrAll: accessibleLibraryIds, visibleIdsOrAllForUserId: accessibleLibraryIds });
+
 describe('KoreaderBookmarkExchangeService', () => {
-  let koreaderRepo: { getAccessibleLibraryIds: ReturnType<typeof vi.fn>; resolveBookFilesByHashes: ReturnType<typeof vi.fn> };
+  let koreaderRepo: { resolveBookFilesByHashes: ReturnType<typeof vi.fn> };
   let bookmarkRepo: Record<string, ReturnType<typeof vi.fn>>;
   let bookmarkSync: Record<string, ReturnType<typeof vi.fn>>;
   let positionConverter: Record<string, ReturnType<typeof vi.fn>>;
   let service: KoreaderBookmarkExchangeService;
 
   beforeEach(() => {
+    accessibleLibraryIds = vi.fn().mockResolvedValue([1]);
     vi.restoreAllMocks();
     vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
 
     koreaderRepo = {
-      getAccessibleLibraryIds: vi.fn().mockResolvedValue([1]),
       resolveBookFilesByHashes: vi.fn().mockResolvedValue(new Map([[HASH_A, { bookFileId: 10, bookId: 20, libraryId: 1 }]])),
     };
     bookmarkRepo = {
@@ -92,7 +95,13 @@ describe('KoreaderBookmarkExchangeService', () => {
       cfiPointToXpointer: vi.fn().mockResolvedValue({ status: 'exact', pos0: POS }),
     };
 
-    service = new KoreaderBookmarkExchangeService(koreaderRepo as never, bookmarkRepo as never, bookmarkSync as never, positionConverter as never);
+    service = new KoreaderBookmarkExchangeService(
+      koreaderRepo as never,
+      bookmarkRepo as never,
+      bookmarkSync as never,
+      positionConverter as never,
+      libraryScopeStub() as never,
+    );
   });
 
   describe('exchange', () => {
@@ -100,7 +109,23 @@ describe('KoreaderBookmarkExchangeService', () => {
       const result = await service.exchange(makeUser(), makeExchangeDto([makeBook({ hash: HASH_B })]));
 
       expect(result.unmatched).toEqual([HASH_B]);
+      expect(result.positionIncompatible).toEqual([]);
       expect(result.results).toEqual([]);
+      expect(bookmarkSync.listForSync).not.toHaveBeenCalled();
+    });
+
+    it('reports a matched copy whose bytes differ from the library file apart from unmatched books', async () => {
+      koreaderRepo.resolveBookFilesByHashes.mockResolvedValue(
+        new Map([[HASH_A, { bookFileId: 10, bookId: 20, libraryId: 1, progressCompatible: false }]]),
+      );
+
+      const result = await service.exchange(
+        makeUser(),
+        makeExchangeDto([makeBook({ changes: [{ datetime: DATETIME, pos: POS, pageno: 42, chapter: 'Chapter 3' }] }), makeBook({ hash: HASH_B })]),
+      );
+
+      expect(result).toEqual({ results: [], unmatched: [HASH_B], positionIncompatible: [HASH_A] });
+      expect(bookmarkSync.upsertFromDevice).not.toHaveBeenCalled();
       expect(bookmarkSync.listForSync).not.toHaveBeenCalled();
     });
 
@@ -258,6 +283,39 @@ describe('KoreaderBookmarkExchangeService', () => {
       expect(result.results[0].toApply.add).toEqual([]);
     });
 
+    it('never pushes a PDF page bookmark, converts it, or counts it as skipped', async () => {
+      bookmarkSync.listForSync.mockResolvedValue([
+        makeBookmarkRow({ id: 103, cfi: null, bookFileId: 10, pageIndex: 4 }),
+        makeBookmarkRow({ id: 104, cfi: null, bookFileId: 10, pageIndex: 0, devicePos: POS }),
+      ]);
+
+      const result = await service.exchange(makeUser(), makeExchangeDto([makeBook()]));
+
+      expect(result.results[0].toApply).toEqual({ add: [], delete: [] });
+      expect(result.results[0].skippedConversion).toBe(0);
+      expect(result.results[0].more).toBe(false);
+      expect(positionConverter.cfiPointToXpointer).not.toHaveBeenCalled();
+    });
+
+    it('never pushes a delete for a tombstoned PDF page bookmark', async () => {
+      bookmarkSync.listForSync.mockResolvedValue([
+        makeBookmarkRow({ id: 103, cfi: null, bookFileId: 10, pageIndex: 4, deletedAt: new Date('2026-06-05T10:00:00Z') }),
+      ]);
+
+      const result = await service.exchange(makeUser(), makeExchangeDto([makeBook({ keysComplete: true })]));
+
+      expect(result.results[0].toApply.delete).toEqual([]);
+      expect(bookmarkSync.tombstone).not.toHaveBeenCalled();
+    });
+
+    it('still pushes the CFI bookmark that sits beside a PDF page bookmark', async () => {
+      bookmarkSync.listForSync.mockResolvedValue([makeBookmarkRow({ id: 103, cfi: null, bookFileId: 10, pageIndex: 4 }), makeBookmarkRow()]);
+
+      const result = await service.exchange(makeUser(), makeExchangeDto([makeBook()]));
+
+      expect(result.results[0].toApply.add.map((entry: { serverId: number }) => entry.serverId)).toEqual([100]);
+    });
+
     it('pushes a delete for a tombstone this device still holds', async () => {
       bookmarkSync.listForSync.mockResolvedValue([makeBookmarkRow({ deletedAt: new Date('2026-06-05T10:00:00Z') })]);
       bookmarkRepo.findLinksForBookmarks.mockResolvedValue([makeLinkRow()]);
@@ -373,6 +431,20 @@ describe('KoreaderBookmarkExchangeService', () => {
       return { deviceId: DEVICE_ID, deviceModel: 'Kobo', pluginVersion: '0.5.0', books } as BookmarkExchangeAckDto;
     }
 
+    it('acknowledges nothing for a copy whose bytes differ from the library file', async () => {
+      koreaderRepo.resolveBookFilesByHashes.mockResolvedValue(
+        new Map([[HASH_A, { bookFileId: 10, bookId: 20, libraryId: 1, progressCompatible: false }]]),
+      );
+
+      const result = await service.exchangeAck(
+        makeUser(),
+        makeAckDto([{ hash: HASH_A, applied: [{ serverId: 100, status: 'applied', key: 'f'.repeat(32), datetime: DATETIME }], deleted: [] }]),
+      );
+
+      expect(result).toEqual({ results: [], unmatched: [], positionIncompatible: [HASH_A] });
+      expect(bookmarkRepo.upsertLink).not.toHaveBeenCalled();
+    });
+
     it('links an applied bookmark under the identity the device reported', async () => {
       bookmarkSync.listForSync.mockResolvedValue([makeBookmarkRow()]);
 
@@ -428,6 +500,17 @@ describe('KoreaderBookmarkExchangeService', () => {
       await service.exchangeAck(
         makeUser(),
         makeAckDto([{ hash: HASH_A, applied: [{ serverId: 999, status: 'applied', key: 'f'.repeat(32) }], deleted: [] }]),
+      );
+
+      expect(bookmarkRepo.upsertLink).not.toHaveBeenCalled();
+    });
+
+    it('never links a PDF page bookmark a device claims to have applied', async () => {
+      bookmarkSync.listForSync.mockResolvedValue([]);
+
+      await service.exchangeAck(
+        makeUser(),
+        makeAckDto([{ hash: HASH_A, applied: [{ serverId: 103, status: 'applied', key: 'f'.repeat(32) }], deleted: [] }]),
       );
 
       expect(bookmarkRepo.upsertLink).not.toHaveBeenCalled();

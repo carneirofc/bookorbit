@@ -1,3 +1,4 @@
+import type { BookRequestVerificationReason } from "./book-request-review";
 import type { BookRequestDownloadItem } from "./download-client";
 import { AUDIO_FORMAT_LIST, COMIC_FORMAT_LIST, EBOOK_FORMAT_LIST } from "./book";
 
@@ -23,6 +24,19 @@ export type StoredBookRequestMediaKind = BookRequestMediaKind | LegacyBookReques
 
 export function isBookRequestMediaKind(value: string): value is BookRequestMediaKind {
   return (BOOK_REQUEST_MEDIA_KINDS as readonly string[]).includes(value);
+}
+
+/**
+ * Whether a library lets in any format of a medium, judged by its own format list, where an empty
+ * list lets in everything. A book in a library limited to other formats cannot take that medium as
+ * a second format: the Library Dock would refuse the files when they arrive, and the request would
+ * stop at review instead of landing anywhere.
+ */
+export function libraryTakesMedium(allowedFormats: readonly string[], mediaKind: string): boolean {
+  const allowed = allowedFormats.map((format) => format.trim().toLowerCase()).filter(Boolean);
+  if (allowed.length === 0) return true;
+  if (!isBookRequestMediaKind(mediaKind)) return false;
+  return BOOK_REQUEST_FORMATS_BY_MEDIA_KIND[mediaKind].some((format) => allowed.includes(format));
 }
 
 /** Bounds exact indexer passes before the title-and-author fallback. */
@@ -260,6 +274,10 @@ export const BOOK_REQUEST_HANDBACK_CODES = [
   "MEDIUM_UNCOVERED",
   /** A release profile is active for this medium and nothing the search returned fell in a tier. */
   "PROFILE_EXCLUDED_ALL",
+  /** Releases were good enough, but none of them names the narrator asked for. Carries `narrator`. */
+  "NARRATOR_NOT_FOUND",
+  /** Several recordings were good enough and nobody said which narrator to take. Carries `count`. */
+  "NARRATOR_UNDECIDED",
   /** Everything good enough has already been tried for this request. */
   "ALL_TRIED",
   /** Nothing cleared the operator's score floor. Carries `floor`. */
@@ -271,9 +289,27 @@ export const BOOK_REQUEST_HANDBACK_CODES = [
    * so it stops holding the dedupe claim on a work nobody is actually fetching.
    */
   "ABANDONED",
+  /**
+   * Not automation either: the download finished, but BookOrbit could not read what it left on
+   * disk, so nothing was imported. Carries `path`, the location BookOrbit tried to read.
+   */
+  "DOWNLOAD_UNREADABLE",
 ] as const;
 
 export type BookRequestHandbackCode = (typeof BOOK_REQUEST_HANDBACK_CODES)[number];
+
+/**
+ * Why a finished download is waiting on a person, carried in the needs-review notification's `meta`
+ * so a client can word it. Reasons without a code stay as the server's English text.
+ */
+export type BookRequestReviewNoticeCode =
+  BookRequestVerificationReason | "held_on_request" | "multiple_books" | "release_too_large" | "no_destination_folder";
+
+export interface BookRequestReviewNotice {
+  reviewCode: BookRequestReviewNoticeCode;
+  /** Separate books found, with `multiple_books`. */
+  count?: number;
+}
 
 /** Values a handback message interpolates. Deliberately flat: these are message parameters. */
 export type BookRequestFailureMeta = Record<string, string | number>;
@@ -431,12 +467,16 @@ export interface BookRequestItem extends BookRequestWorkSnapshot {
   mediaKind: StoredBookRequestMediaKind;
   status: BookRequestStatus;
   preferredFormats: string[];
+  /** Who should read an audiobook, when the requester said. Always null on an ebook. */
+  narrator: string | null;
   note: string | null;
   targetLibraryId: number | null;
   targetLibraryName: string | null;
   targetFolderId: number | null;
   decidedByUserId: number | null;
   decidedByUsername: string | null;
+  /** The decider's display name. Null when nobody has decided, or when that account is gone. */
+  decidedByName: string | null;
   decidedAt: string | null;
   decisionNote: string | null;
   matchedBookId: number | null;
@@ -455,7 +495,8 @@ export interface BookRequestItem extends BookRequestWorkSnapshot {
   statusReason: string | null;
   /**
    * Set only where a failure has been classified, which today means automation handing a request
-   * back. Null elsewhere, and the UI falls back to `statusReason` when it is.
+   * back or a finished download that could not be read. Null elsewhere, and the UI falls back to
+   * `statusReason` when it is.
    */
   failureCode: BookRequestHandbackCode | null;
   failureMeta: BookRequestFailureMeta | null;
@@ -506,6 +547,8 @@ export interface CreateBookRequestPayload extends Partial<BookRequestWorkSnapsho
   targetLibraryId?: number | null;
   targetFolderId?: number | null;
   preferredFormats?: string[];
+  /** Who should read it. Only kept on an audiobook. Advertised by the `book-request-narrator` server feature. */
+  narrator?: string | null;
   note?: string | null;
   /**
    * Fulfil this one yourself instead of queueing it. Refused server-side without
@@ -534,6 +577,11 @@ export interface BookRequestPairHalfPayload {
   coverUrl?: string | null;
 }
 
+export interface BookRequestPairAudiobookPayload extends BookRequestPairHalfPayload {
+  /** Who should read it. Advertised by the `book-request-narrator` server feature. */
+  narrator?: string | null;
+}
+
 /**
  * An ebook and an audiobook of one work, asked for together. Each half is submitted under the same
  * rules a single request is, so either one may join a request that already exists or arrive
@@ -545,7 +593,7 @@ export interface CreateBookRequestPairPayload extends Partial<BookRequestWorkSna
   selfServe?: boolean;
   userId?: number;
   ebook?: BookRequestPairHalfPayload;
-  audiobook?: BookRequestPairHalfPayload;
+  audiobook?: BookRequestPairAudiobookPayload;
 }
 
 export interface BookRequestPairSubmitResult {
@@ -650,4 +698,73 @@ export interface BookRequestBulkFailure {
 export interface BookRequestBulkResult {
   updated: BookRequestItem[];
   failed: BookRequestBulkFailure[];
+  /**
+   * Requests the action took off the caller's list entirely (a deletion, or leaving a request
+   * somebody else made), which have no item left to report. Absent on the actions that existed
+   * before it, so a released client that decodes only the two lists above is unaffected.
+   */
+  removed?: number[];
+}
+
+/**
+ * The sections a request list can be narrowed to, as the page names them rather than as the
+ * pipeline does. `hidden` holds only the rows the viewer hid; every other view leaves them out.
+ * Optional on the list routes: a caller that sends none gets the list it always got.
+ */
+export const BOOK_REQUEST_LIST_VIEWS = ["needs_action", "in_progress", "finished", "closed", "hidden"] as const;
+export type BookRequestListView = (typeof BOOK_REQUEST_LIST_VIEWS)[number];
+
+/** The statuses behind each view other than `hidden`, shared so the counts and the list agree. */
+export const BOOK_REQUEST_VIEW_STATUSES: Record<Exclude<BookRequestListView, "hidden">, readonly BookRequestStatus[]> = {
+  needs_action: ["pending", "approved", "needs_review", "failed"],
+  in_progress: ["searching", "grabbed", "downloading", "importing"],
+  finished: ["available"],
+  closed: ["rejected", "cancelled"],
+};
+
+/** The longest list search the routes accept. */
+export const BOOK_REQUEST_SEARCH_MAX_LENGTH = 200;
+
+/**
+ * Row counts for one list under the filters it was asked with, one per view. `active` is every row
+ * that is not hidden. `awaitingManualPick` counts the approved rows automation handed back because
+ * automatic grabbing is off, which is what the list's banner reports instead of every row repeating it.
+ */
+export interface BookRequestViewCounts {
+  active: number;
+  needs_action: number;
+  in_progress: number;
+  finished: number;
+  closed: number;
+  hidden: number;
+  awaitingManualPick: number;
+}
+
+/** The most requests "select all matching" will gather; a larger match is reported as truncated. */
+export const BOOK_REQUEST_SELECT_ALL_LIMIT = 5000;
+
+/**
+ * One request matched by a list's filters, with just enough to decide which bulk actions reach it.
+ * `rowId` is the list row it sits in: its own id, or the id of the ebook half a pair folds into.
+ */
+export interface BookRequestSelectionEntry {
+  id: number;
+  rowId: number;
+  title: string;
+  mediaKind: StoredBookRequestMediaKind;
+  status: BookRequestStatus;
+  userId: number;
+  fulfillerUserId: number | null;
+  /** Hidden by the caller. */
+  dismissed: boolean;
+  /** The caller follows this request without having made it. */
+  subscribed: boolean;
+}
+
+export interface BookRequestSelection {
+  items: BookRequestSelectionEntry[];
+  /** Rows (not requests) the filters match, the same figure the list reports as its total. */
+  totalRows: number;
+  /** More matched than `BOOK_REQUEST_SELECT_ALL_LIMIT`; `items` holds the first of them in list order. */
+  truncated: boolean;
 }

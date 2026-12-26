@@ -32,6 +32,12 @@ describe('ProwlarrClient', () => {
               { name: 'torrentBaseSettings.seedRatio', value: '2.5' },
               { name: 'torrentBaseSettings.seedTime', value: 7200 },
             ],
+            capabilities: {
+              categories: [
+                { id: 7000, subCategories: [{ id: 7010 }] },
+                { id: 3000, subCategories: [{ id: 3030 }] },
+              ],
+            },
           },
           { id: 8, name: 'Usenet source', protocol: 'usenet', enable: false, priority: 20 },
           { id: 9, name: 'Unsupported source', protocol: 'http', enable: true },
@@ -51,6 +57,7 @@ describe('ProwlarrClient', () => {
         priority: 10,
         seedRatioGoal: 2.5,
         seedTimeMinutes: 7200,
+        categories: { ebook: [7000], audiobook: [3030] },
       },
       {
         id: 8,
@@ -61,6 +68,7 @@ describe('ProwlarrClient', () => {
         priority: 20,
         seedRatioGoal: null,
         seedTimeMinutes: null,
+        categories: { ebook: [7020, 7030], audiobook: [3030] },
       },
     ]);
     expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual(expect.objectContaining({ 'X-Api-Key': 'secret-key' }));
@@ -87,6 +95,147 @@ describe('ProwlarrClient', () => {
     await expect(new ProwlarrClient().indexers(connection)).resolves.toEqual([
       expect.objectContaining({ id: 4, seedRatioGoal: 1.5, seedTimeMinutes: null }),
     ]);
+  });
+
+  it('uses exact Prowlarr book categories when the source advertises them', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
+          {
+            id: 4,
+            name: 'Book source',
+            protocol: 'torrent',
+            enable: true,
+            capabilities: { categories: [{ id: 7000, subCategories: [{ id: 7020 }] }, { id: 3030 }] },
+          },
+        ]),
+      ),
+    );
+
+    await expect(new ProwlarrClient().indexers(connection)).resolves.toEqual([
+      expect.objectContaining({ categories: { ebook: [7020], audiobook: [3030] } }),
+    ]);
+  });
+
+  it('searches comics beside ebooks when the source files them under 7030', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
+          {
+            id: 4,
+            name: 'Manga source',
+            protocol: 'torrent',
+            enable: true,
+            capabilities: { categories: [{ id: 7000, subCategories: [{ id: 7020 }, { id: 7030 }] }, { id: 3030 }] },
+          },
+        ]),
+      ),
+    );
+
+    await expect(new ProwlarrClient().indexers(connection)).resolves.toEqual([
+      expect.objectContaining({ categories: { ebook: [7020, 7030], audiobook: [3030] } }),
+    ]);
+  });
+
+  it('leaves the parent book category alone because it already reaches comics', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
+          {
+            id: 4,
+            name: 'Parent-only source',
+            protocol: 'torrent',
+            enable: true,
+            capabilities: { categories: [{ id: 7000, subCategories: [{ id: 7030 }] }] },
+          },
+        ]),
+      ),
+    );
+
+    await expect(new ProwlarrClient().indexers(connection)).resolves.toEqual([
+      expect.objectContaining({ categories: { ebook: [7000], audiobook: [] } }),
+    ]);
+  });
+
+  it('keeps an uncategorised ebook search rather than narrowing it to comics', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([{ id: 4, name: 'Comics-only source', protocol: 'torrent', enable: true, capabilities: { categories: [{ id: 7030 }] } }]),
+      ),
+    );
+
+    await expect(new ProwlarrClient().indexers(connection)).resolves.toEqual([expect.objectContaining({ categories: { ebook: [], audiobook: [] } })]);
+  });
+
+  describe('audiobooks an indexer splits by language', () => {
+    async function audiobookCategories(categories: unknown[]): Promise<number[]> {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify([{ id: 4, name: 'Split source', protocol: 'usenet', enable: true, capabilities: { categories } }])),
+      );
+      return (await new ProwlarrClient().indexers(connection))[0].categories.audiobook;
+    }
+
+    const audio = {
+      id: 3000,
+      name: 'Audio',
+      subCategories: [
+        { id: 3030, name: 'Audio/Audiobook' },
+        { id: 3050, name: 'Audio/Other' },
+      ],
+    };
+
+    it('searches the custom category Prowlarr publishes beside 3030', async () => {
+      await expect(
+        audiobookCategories([
+          audio,
+          { id: 103000, name: 'Audio' },
+          { id: 103030, name: 'Audio/Audiobook' },
+          { id: 103040, name: 'Audio/Lossless' },
+          { id: 103130, name: 'Audio/Audiobook - DE' },
+          { id: 103140, name: 'Audio/Lossless - DE' },
+        ]),
+      ).resolves.toEqual([3030, 103130]);
+    });
+
+    it('leaves out a tracker category outside the Audio range, which Prowlarr already maps to 3030', async () => {
+      await expect(audiobookCategories([audio, { id: 100013, name: 'AudioBooks' }, { id: 100039, name: 'Audiobooks - Crime' }])).resolves.toEqual([
+        3030,
+      ]);
+    });
+
+    it('keeps the parent category alone because it already reaches every split', async () => {
+      await expect(
+        audiobookCategories([
+          { id: 3000, name: 'Audio' },
+          { id: 103130, name: 'Audio/Audiobook - DE' },
+        ]),
+      ).resolves.toEqual([3000]);
+    });
+
+    it('bounds how many it takes and ignores one without a name', async () => {
+      const splits = Array.from({ length: 60 }, (_, index) => ({ id: 103100 + index, name: `Audio/Audiobook - ${index}` }));
+      const found = await audiobookCategories([audio, { id: 103099 }, ...splits]);
+      expect(found).toHaveLength(30);
+      expect(found.slice(0, 2)).toEqual([3030, 103100]);
+    });
+  });
+
+  it('searches without a category when Prowlarr advertises no compatible book category', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
+          {
+            id: 4,
+            name: 'Uncategorised source',
+            protocol: 'torrent',
+            enable: true,
+            capabilities: { categories: [{ id: 5000 }] },
+          },
+        ]),
+      ),
+    );
+
+    await expect(new ProwlarrClient().indexers(connection)).resolves.toEqual([expect.objectContaining({ categories: { ebook: [], audiobook: [] } })]);
   });
 
   it('rejects invalid discovery payloads and oversized responses', async () => {

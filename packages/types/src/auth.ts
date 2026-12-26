@@ -1,3 +1,16 @@
+export const INVITATION_LIFETIMES_MINUTES = [15, 1440, 10080] as const;
+export type InvitationLifetimeMinutes = (typeof INVITATION_LIFETIMES_MINUTES)[number];
+
+export interface InvitationLifetimeSetting {
+  minutes: InvitationLifetimeMinutes;
+}
+
+export interface PasswordResetLink {
+  resetUrl: string;
+  /** Older servers return only the URL. */
+  resetLinkExpiresAt?: string;
+}
+
 export enum LoginErrorCode {
   ACCOUNT_LOCKED = "account_locked",
   PASSWORD_AUTH_DISABLED = "password_auth_disabled",
@@ -9,6 +22,7 @@ export const AuthenticationMethod = {
   MagicLink: "magic_link",
   Setup: "setup",
   Legacy: "legacy",
+  ApiKey: "api_key",
 } as const;
 
 export type AuthenticationMethod = (typeof AuthenticationMethod)[keyof typeof AuthenticationMethod];
@@ -32,9 +46,13 @@ export const ProvisioningMethod = {
 
 export type ProvisioningMethod = (typeof ProvisioningMethod)[keyof typeof ProvisioningMethod];
 
+export const CLOCK_FORMATS = ["12h", "24h"] as const;
+export type ClockFormat = (typeof CLOCK_FORMATS)[number];
+
 export interface UserSettings {
   metadataReminderPreferences?: import("./metadata-reminders").MetadataReminderPreferences;
   showBookRequests?: boolean;
+  discoveryAcknowledged?: boolean;
   syncReaderPreferences?: boolean;
   syncThemePreferences?: boolean;
   statisticsConfig?: import("./statistics").StatisticsSettings;
@@ -49,10 +67,16 @@ export interface UserSettings {
   sidebarConfig?: import("./sidebar").SidebarConfig;
   /** Separate from sidebarConfig so an older client rewriting that key cannot wipe the layout. */
   sidebarLayout?: import("./sidebar").SidebarLayout | null;
+  /** Separate key so an older client rewriting dashboardConfig cannot wipe it. */
+  libraryVisibility?: import("./library-visibility").LibraryVisibilitySettings;
   achievementPreferences?: {
     enabled?: boolean;
   };
   timezone?: string;
+  /** How the web app writes clock times. Absent or null means Automatic: the interface language decides. */
+  clockFormat?: ClockFormat | null;
+  /** Show CAWPILE scoring beside the stars. Absent means off; turning it off keeps saved scores. */
+  cawpileRatings?: boolean;
 }
 
 export interface AuthUser {
@@ -68,6 +92,8 @@ export interface AuthUser {
   provisioningMethod: ProvisioningMethod;
   authenticationMethod?: AuthenticationMethod;
   permissions: string[];
+  /** This session is a public demo visitor: browse, read and listen only. Absent for every other session. */
+  publicDemo?: boolean;
 }
 
 export interface OidcPublicConfig {
@@ -92,6 +118,8 @@ export interface LoginOptionsResponse {
   passwordLoginEnabled: boolean;
   allowRegistration: boolean;
   oidcProviders: OidcProviderPublic[];
+  magicLinkTurnstileSiteKey?: string;
+  publicDemo?: boolean;
 }
 
 export interface OidcProviderConfig {

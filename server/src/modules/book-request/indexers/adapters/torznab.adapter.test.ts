@@ -1,4 +1,4 @@
-import { DEFAULT_INDEXER_CATEGORIES } from '@bookorbit/types';
+import { DEFAULT_INDEXER_CATEGORIES, MAX_INDEXER_RELEASE_GUID_LENGTH } from '@bookorbit/types';
 
 /**
  * Grabbing a .torrent pins the connection to the address that passed policy, and that path goes
@@ -133,7 +133,7 @@ describe('TorznabAdapter', () => {
     expect(url.pathname).toBe('/api/v2.0/indexers/all/results/torznab/api');
     expect(url.searchParams.get('t')).toBe('search');
     expect(url.searchParams.get('apikey')).toBe('secret-key');
-    expect(url.searchParams.get('cat')).toBe('7020');
+    expect(url.searchParams.get('cat')).toBe('7020,7030');
     // The ISBN is not in the query text: trackers do not index it, and it is a scoring signal.
     expect(url.searchParams.get('q')).toBe('Dune Frank Herbert');
   });
@@ -202,6 +202,21 @@ describe('TorznabAdapter', () => {
     expect(release.leechers).toBe(8);
   });
 
+  it.each([
+    ['MyAnonamouse', 'Dune by Frank Herbert [EN / EPUB] [VIP]', true],
+    ['MyAnonamouse', 'Dune [VIP] by Frank Herbert [EN / EPUB]', undefined],
+    ['Cardigann', 'Dune by Frank Herbert [EN / EPUB] [VIP]', undefined],
+    [undefined, 'Dune by Frank Herbert [EN / EPUB] [VIP]', undefined],
+  ] as const)('reads the trailing VIP flag only on managed MAM feeds (%s, %s)', async (managerImplementation, title, vipOnly) => {
+    fetchMock.mockResolvedValue(new Response(feed(ITEM.replace('Dune - Frank Herbert (retail) [EPUB]', title))));
+
+    const [release] = await new TorznabAdapter().search(query(), config({ managerImplementation }), AbortSignal.timeout(1000));
+
+    expect(release.title).toBe(title);
+    expect(release.vipOnly).toBe(vipOnly);
+    expect(release.freeleech).toBe(true);
+  });
+
   /**
    * Jackett reuses the tracker's download link as the guid for some trackers, and a private
    * tracker's download link carries the passkey. The guid is what the picker holds on to, so it
@@ -250,6 +265,44 @@ describe('TorznabAdapter', () => {
 
     expect(release.magnet).toBe('magnet:?xt=urn:btih:abc');
     expect(release.downloadUrl).toBeUndefined();
+  });
+
+  it('falls back to a magnet guid when the Prowlarr download link exceeds the field bound', async () => {
+    const infoHash = 'C9E15763F722F23E98A29DECDFAE341B98D53056';
+    const magnet = `magnet:?xt=urn:btih:${infoHash}&dn=Dune`;
+    const link = `https://prowlarr.example.com/download?payload=${'x'.repeat(MAX_INDEXER_RELEASE_GUID_LENGTH)}`;
+    const item = `<item><title>Dune</title><guid><![CDATA[${magnet}]]></guid><link><![CDATA[${link}]]></link><torznab:attr name="infohash" value="${infoHash}" /></item>`;
+    fetchMock.mockResolvedValue(new Response(feed(item)));
+
+    const [release] = await new TorznabAdapter().search(query(), config(), AbortSignal.timeout(1000));
+
+    expect(release).toMatchObject({ magnet, infoHash: infoHash.toLowerCase() });
+    expect(release.downloadUrl).toBeUndefined();
+  });
+
+  it('builds a magnet from the infohash when no bounded download link or magnet guid is available', async () => {
+    const infoHash = 'C9E15763F722F23E98A29DECDFAE341B98D53056';
+    const link = `https://prowlarr.example.com/download?payload=${'x'.repeat(MAX_INDEXER_RELEASE_GUID_LENGTH)}`;
+    const item = `<item><title>Dune EPUB</title><guid>release-1</guid><link><![CDATA[${link}]]></link><torznab:attr name="infohash" value="${infoHash}" /></item>`;
+    fetchMock.mockResolvedValue(new Response(feed(item)));
+
+    const [release] = await new TorznabAdapter().search(query(), config(), AbortSignal.timeout(1000));
+
+    expect(release.magnet).toBe(`magnet:?xt=urn:btih:${infoHash.toLowerCase()}&dn=Dune%20EPUB`);
+    expect(release.downloadUrl).toBeUndefined();
+  });
+
+  it('keeps a bounded download link instead of replacing it with a magnet guid fallback', async () => {
+    const infoHash = 'C9E15763F722F23E98A29DECDFAE341B98D53056';
+    const magnet = `magnet:?xt=urn:btih:${infoHash}&dn=Dune`;
+    const link = 'https://tracker.example.com/download/1.torrent?passkey=abc';
+    const item = `<item><title>Dune</title><guid><![CDATA[${magnet}]]></guid><link>${link}</link><torznab:attr name="infohash" value="${infoHash}" /></item>`;
+    fetchMock.mockResolvedValue(new Response(feed(item)));
+
+    const [release] = await new TorznabAdapter().search(query(), config(), AbortSignal.timeout(1000));
+
+    expect(release.downloadUrl).toBe(link);
+    expect(release.magnet).toBeUndefined();
   });
 
   /**
@@ -323,6 +376,23 @@ describe('TorznabAdapter', () => {
     expect(release.seedRatioGoal).toBe(1);
     // Torznab states seconds; 259200 is the 72 hours the tracker asks for.
     expect(release.seedTimeMinutes).toBe(4320);
+  });
+
+  it('reads how many grabs completed, and states nothing where the feed does not count them', async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        feed(
+          ITEM.replace(
+            '<torznab:attr name="seeders" value="42" />',
+            '<torznab:attr name="seeders" value="42" /><torznab:attr name="grabs" value="1240" />',
+          ) + ITEM.replace('/1<', '/2<'),
+        ),
+      ),
+    );
+
+    const [counted, uncounted] = await new TorznabAdapter().search(query(), config(), AbortSignal.timeout(1000));
+    expect(counted.grabs).toBe(1240);
+    expect(uncounted).not.toHaveProperty('grabs');
   });
 
   it('leaves the seed requirements and booktitle unset when the indexer states none', async () => {

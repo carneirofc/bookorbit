@@ -3,8 +3,11 @@ import { PDFDocument } from 'pdf-lib';
 
 import { BOOKORBIT_NS_PREFIX } from '../../../common/bookorbit-ns';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
+import { splitPdfInfoList } from '../../../common/utils/pdf-info.utils';
 import { parsePdfFileInWorker } from './pdf-parse-worker-runner';
+import { pickSingleIsbn } from './isbn-detect';
 import { extractPdfCover } from './pdf-cover';
+import { readPdfIsbnHits } from './pdf-isbn-scan';
 import { extractPopplerPdfMetadata, type PopplerPdfMetadata } from './pdf-poppler-metadata';
 import { extractXmpXml, parseXmp, type XmpParsed } from './pdf-xmp-reader';
 
@@ -50,6 +53,8 @@ export interface PdfParseWarning {
 
 export interface PdfParseOptions {
   extractCover?: boolean;
+  /** False leaves the pages unread when the metadata names no ISBN. */
+  scanIsbn?: boolean;
   onWarning?: (warning: PdfParseWarning) => void;
 }
 
@@ -59,23 +64,6 @@ function clean(value: string | undefined): string | null {
   if (!value) return null;
   const s = value.trim();
   return s.length > 0 ? s : null;
-}
-
-function splitCommaList(value: string | null): string[] {
-  if (!value) return [];
-  return value
-    .split(/[,;]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function splitAuthorList(value: string | null): { name: string; sortName: string | null }[] {
-  if (!value) return [];
-  return value
-    .split(/[,;]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((name) => ({ name, sortName: null }));
 }
 
 function createWarning(code: PdfParseWarning['code'], absolutePath: string, error: unknown): PdfParseWarning {
@@ -101,6 +89,7 @@ export async function parsePdfFile(absolutePath: string, options: PdfParseOption
       const result = await parsePdfFileInWorker({
         absolutePath,
         extractCover: options.extractCover === true,
+        scanIsbn: options.scanIsbn !== false,
       });
       for (const warning of result.warnings) {
         options.onWarning?.(warning);
@@ -140,9 +129,17 @@ export async function parsePdfBuffer(absolutePath: string, buf: Buffer, options:
   const infoCreator = popplerMetadata ? popplerMetadata.creator : canTrustPdfLibInfo ? clean(doc.getCreator()) : null;
   const infoProducer = popplerMetadata ? popplerMetadata.producer : canTrustPdfLibInfo ? clean(doc.getProducer()) : null;
   const infoSubject = popplerMetadata ? popplerMetadata.subject : canTrustPdfLibInfo ? clean(doc.getSubject()) : null;
-  const infoKeywords = splitCommaList(popplerMetadata ? popplerMetadata.keywords : canTrustPdfLibInfo ? clean(doc.getKeywords()) : null);
+  const infoKeywords = splitPdfInfoList(popplerMetadata ? popplerMetadata.keywords : canTrustPdfLibInfo ? clean(doc.getKeywords()) : null);
   const isBookorbitInfo = infoCreator === BOOKORBIT_NS_PREFIX;
-  const infoAuthors = splitAuthorList(infoAuthorRaw);
+  const infoAuthors = splitPdfInfoList(infoAuthorRaw).map((name) => ({ name, sortName: null }));
+
+  // With no ISBN in the XMP, the one ISBN the first and last pages print, if they print exactly one.
+  const isbn =
+    xmp?.isbn10 || xmp?.isbn13
+      ? { isbn10: xmp.isbn10 ?? null, isbn13: xmp.isbn13 ?? null }
+      : options.scanIsbn === false
+        ? { isbn10: null, isbn13: null }
+        : pickSingleIsbn((await readPdfIsbnHits(absolutePath, popplerMetadata?.pageCount ?? doc.getPageCount())) ?? []);
 
   let coverBuffer: Buffer | null = null;
   if (options.extractCover === true) {
@@ -165,13 +162,13 @@ export async function parsePdfBuffer(absolutePath: string, buf: Buffer, options:
     genres: xmp?.genres?.length ? xmp.genres : [],
     // Info Dict keywords are genres+tags mixed; only use as tags when XMP is absent.
     tags: hasXmp ? xmp.tags : infoKeywords,
-    isbn10: xmp?.isbn10 ?? null,
-    isbn13: xmp?.isbn13 ?? null,
+    isbn10: isbn.isbn10,
+    isbn13: isbn.isbn13,
     seriesName: xmp?.seriesName ?? null,
     seriesIndex: xmp?.seriesIndex ?? null,
     rating: xmp?.rating ?? null,
     pageCount: hasXmp
-      ? (xmp.pageCount ?? (isBookorbitInfo ? null : (popplerMetadata?.pageCount ?? doc.getPageCount())))
+      ? (xmp.pageCount ?? (xmp.pageCountCleared || isBookorbitInfo ? null : (popplerMetadata?.pageCount ?? doc.getPageCount())))
       : (popplerMetadata?.pageCount ?? doc.getPageCount()),
     googleBooksId: xmp?.googleBooksId ?? null,
     goodreadsId: xmp?.goodreadsId ?? null,

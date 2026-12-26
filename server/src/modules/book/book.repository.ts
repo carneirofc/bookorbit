@@ -1,10 +1,12 @@
+import { patternSeriesMemberships } from '../../db/book-pattern-series';
 import { recordBookFileHashHistory, deleteBookFilesWithHashInvalidation, deleteBooksWithHashInvalidation } from '../../db/book-file-hash-history';
 import { BadRequestException, Inject, Injectable, Optional } from '@nestjs/common';
-import { SQL, and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from 'drizzle-orm';
+import { SQL, and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from 'drizzle-orm';
 import { SUPPORTED_BOOK_FORMATS } from '../upload/upload-validator.service';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import type {
+  CawpileRating,
   ContentFilterRules,
   CustomMetadataFieldTypeMap,
   JumpBucketKind,
@@ -15,29 +17,58 @@ import type {
   TagFacetSort,
   TemporalJumpBucketPrecision,
   TemporalJumpBucketUnit,
+  TitleOrderMode,
 } from '@bookorbit/types';
-import type { UnscopedBookRecommendation } from '@bookorbit/types';
-import { READ_ALONG_FORMAT_PRIORITY, isAudioFormat, isComicFormat, normalizeCoverAspectRatio } from '@bookorbit/types';
+import type { BookCardLinkInfo, UnscopedBookRecommendation } from '@bookorbit/types';
+import {
+  CAWPILE_SORT_FIELDS,
+  PLAIN_EPUB_FILTER_FORMAT,
+  READ_ALONG_FORMAT_PRIORITY,
+  STORY_GUIDE_FEATURE,
+  getBookMediaKind,
+  isAudioFormat,
+  isComicFormat,
+  normalizeCoverAspectRatio,
+} from '@bookorbit/types';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
+import { chunk } from '../../common/utils/batch.utils';
+import { ratingColumns } from '../../common/utils/rating.utils';
+import { cawpileColumns, cawpileFromColumns, cawpileSelection, cawpileSetSql, type CawpileInput } from '../../common/utils/cawpile.utils';
 import { rankFileRowsByBook } from '../../common/utils/primary-file-selection.utils';
+import type { PatternSeriesMembership } from '../../common/utils/pattern-tokens.utils';
 import { accentInsensitiveIlike, buildSearchPattern } from '../../common/utils/accent-insensitive-search.utils';
 import { advanceIsoTimestamp } from '../../common/utils/iso-timestamp.utils';
 import { parsePgTimestamptz } from '../../common/utils/pg-timestamp.utils';
 import { scanStateInvalidationPaths } from '../../common/utils/scan-state-paths.utils';
-import { seriesIndexSortKeySql } from '../../common/utils/series-index-sql.utils';
+import { magazineIssue, magazineIssueColumns, touchesPublishedDate, withIssueDetails } from '../../common/utils/published-date-precision.utils';
+import type { CardSeriesMembershipRow } from './utils/assemble-book-cards';
+import { seriesLatestOrderBySql, seriesLeadOrderBySql } from '../../common/utils/series-index-sql.utils';
 import { hasReachedProgressThreshold } from '../../common/utils/progress-threshold.utils';
 import { SeriesIdentityService } from '../../common/services/series-identity.service';
 import { SeriesMembershipService } from '../../common/services/series-membership.service';
 import { BookQueryBuilder } from './book-query-builder.service';
+import { cawpileSortColumn } from './book-sort-builder.service';
 import { letterJumpBucketExpr } from './jump-bucket-expr';
+import { KEY_COLLATION, bookSeriesText, bookTitleKey, bookTitleText, titleOrderColumns } from '../../common/utils/title-order-sql.utils';
+import { captureSortInputs, refreshSortTitlesForBooks, setSortTitleOverride, touchesSortInputs } from '../../db/book-sort-title';
+import { LINK_FOLDED_BY_PREFERENCE_SQL, LINK_FOLDED_BY_SORT_SQL, LINK_FOLDED_COUNT_SQL, linkMembersCte } from '../../db/link-collapse-sql';
+import { preserveOutgoingChapters } from '../../db/preserve-audiobook-revision';
 import { DB } from '../../db';
+import { runCancellable } from '../../db/cancellable-query';
+import { bookLastReadAtSql, bookLastReadJoinSql, bookLastReadOnSql, bookLastReadRowsSql } from '../../db/book-last-read';
+import { workCountSql } from '../../db/book-work-key';
+import { postgresTimeZone } from '../../db/postgres-timezone';
 import * as schema from '../../db/schema';
 import {
+  aiArtifacts,
   authors,
   bookAuthors,
+  bookFileAudioTimelines,
   bookCommunityRatings,
   bookFiles,
+  bookFileTexts,
   bookGenres,
+  bookLinks,
   bookMetadata,
   bookNarrators,
   bookSeries,
@@ -65,10 +96,11 @@ import {
   tags,
   userBookStatus,
 } from '../../db/schema';
+import type { BookFileAudioTimelineRow, NewBookFileAudioTimelineRow } from '../../db/schema';
 
 type Db = NodePgDatabase<typeof schema>;
 type DbTransaction = Parameters<Parameters<Db['transaction']>[0]>[0];
-type MetadataUpdateExecutor = Pick<Db, 'delete' | 'insert' | 'select' | 'update'>;
+type MetadataUpdateExecutor = Pick<Db, 'delete' | 'execute' | 'insert' | 'select' | 'update'>;
 type MetadataReadExecutor = Pick<Db, 'select'>;
 type JsonObj = Record<string, unknown>;
 type BookRepositoryTx = Parameters<Parameters<NodePgDatabase<typeof schema>['transaction']>[0]>[0];
@@ -90,6 +122,7 @@ type CollapsedRawRow = {
   published_year: number | null;
   language: string | null;
   rating: number | null;
+  rating_exact: number | null;
   metadata_score: number | null;
   cover_source: string | null;
   locked_fields: string[] | null;
@@ -98,6 +131,7 @@ type CollapsedRawRow = {
   hardcover_id: string | null;
   hardcover_edition_id: string | null;
   publisher: string | null;
+  edition_name: string | null;
   page_count: number | null;
   sort_title: string | null;
   sort_series: string | null;
@@ -109,7 +143,10 @@ type CollapsedRawRow = {
   first_volume_book_id: number | null;
   latest_volume_book_id: number | null;
   first_unread_book_id: number | null;
+  first_issue_year: number | null;
+  last_issue_year: number | null;
   total_count: string;
+  work_total: string;
   book_total: string;
 };
 type PatternMetadataRow = {
@@ -120,6 +157,8 @@ type PatternMetadataRow = {
   publisher: string | null;
   publishedDate: string | null;
   publishedYear: number | null;
+  originalPublishedYear: number | null;
+  seriesMemberships: PatternSeriesMembership[] | null;
   language: string | null;
   seriesId: number | null;
   seriesName: string | null;
@@ -151,14 +190,22 @@ function parseDateByBookId(value: JsonObj | null | undefined): Record<number, Da
 const PROGRESS_EPSILON = 0.0001;
 
 // Shared between the collapsed listing query and the collapsed jump-buckets
-// query: both must pick the exact same series representative or bucket indexes
-// drift from listing offsets. Guarded by the jump-buckets invariant e2e test.
-const COLLAPSE_GROUP_KEY_SQL = `base.library_id, COALESCE(base.series_id::text, 'book_' || base.id::text)`;
-const COLLAPSE_REPRESENTATIVE_PICK_SQL = `${COLLAPSE_GROUP_KEY_SQL},
-          ${seriesIndexSortKeySql('base.series_index')} ASC NULLS LAST,
-          base.series_index COLLATE "C" ASC NULLS LAST,
-          base.added_at ASC,
-          base.id ASC`;
+// queries: all must pick the exact same series representative, the first book in
+// series lead order, or bucket indexes drift from listing offsets. Guarded by the
+// jump-buckets invariant e2e test. A book outside a series represents itself, so
+// only series books are sorted to find the lead: sorting every row of a large
+// library to pick among a handful of series dominated the collapsed queries.
+const IS_PERIODICAL_SQL = sql.raw(`coalesce(lead_series.kind = 'periodical', false)`);
+const LEAD_SERIES_JOIN_SQL = sql.raw('LEFT JOIN book_series lead_series ON lead_series.id = book_metadata.series_id');
+const SERIES_LEAD_CTE_SQL = sql.raw(`series_lead AS (
+        SELECT DISTINCT ON (base.library_id, base.series_id) base.id
+        FROM base_rows base
+        WHERE base.series_id IS NOT NULL
+        ORDER BY base.library_id, base.series_id, ${seriesLeadOrderBySql('base')}
+      ),`);
+const COLLAPSE_REPRESENTATIVE_WHERE_SQL = sql.raw('base.series_id IS NULL OR base.id IN (SELECT series_lead.id FROM series_lead)');
+// The reader's CAWPILE sort columns, which buildCollapseOrderBy reads off both representatives CTEs.
+const COLLAPSE_CAWPILE_COLUMNS_SQL = CAWPILE_SORT_FIELDS.map((field) => `ubr.${cawpileSortColumn(field)}`).join(', ');
 
 type JumpBucketRawRow = {
   bucket: string;
@@ -198,17 +245,35 @@ type TemporalSourceParts = {
   representativeExtraSelect: SQL;
 };
 
-function flatDiscreteSourceParts(field: SortField, userId: number): FlatDiscreteSourceParts | null {
+/**
+ * The columns both collapsed queries add to their base rows so a representative carries what the
+ * reader's title order files it under: the book's own comparison key and text, and those of its lead
+ * series. A series stack takes its series' place, a standalone book its own.
+ */
+function collapsedOrderBaseSelectSql(mode: TitleOrderMode | undefined): SQL {
+  const cols = titleOrderColumns(mode);
+  return sql.raw(`book_metadata.${cols.titleKey} AS title_order_key,
+          lead_series.${cols.seriesKey} AS series_order_key,
+          ${cols.titleText} AS title_order_text,
+          ${cols.seriesText('lead_series')} AS series_order_text`);
+}
+
+const COLLAPSED_ORDER_REPRESENTATIVE_SQL = sql.raw(`COALESCE(base.series_order_key, base.title_order_key) AS sort_title,
+          base.series_order_key AS sort_series,
+          COALESCE(base.series_order_text, base.title_order_text) AS sort_title_text,
+          base.series_order_text AS sort_series_text`);
+
+function flatDiscreteSourceParts(field: SortField, userId: number, mode?: TitleOrderMode): FlatDiscreteSourceParts | null {
   const empty = sql.raw('');
   const direct = (value: SQL): FlatDiscreteSourceParts => ({ prefixCte: empty, join: empty, value });
 
   switch (field) {
     case 'title':
-      return direct(sql`${bookMetadata.title}`);
+      return direct(bookTitleText(mode));
     case 'author':
       return direct(sql`${books.primaryAuthorSortName}`);
     case 'series':
-      return direct(sql`${bookMetadata.seriesName}`);
+      return direct(bookSeriesText(mode));
     case 'publisher':
       return direct(sql`${bookMetadata.publisher}`);
     case 'language':
@@ -242,10 +307,10 @@ function collapsedDiscreteSourceParts(field: SortField, userId: number): Collaps
 
   switch (field) {
     case 'title':
-      return direct(sql.raw('r.sort_title'));
+      return direct(sql.raw('r.sort_title_text'));
     // Standalone books have no series letter, matching the flat rail.
     case 'series':
-      return direct(sql.raw('r.sort_series'));
+      return direct(sql.raw('r.sort_series_text'));
     case 'author':
       return direct(sql.raw('r.author_sort_name'));
     case 'publisher':
@@ -310,7 +375,8 @@ function discreteBucketsQuery(opts: { prefixCte: SQL; orderedRows: SQL; maxBucke
   `;
 }
 
-function temporalSourceParts(field: SortField, userId: number, timeZone: string, collapsed: boolean): TemporalSourceParts | null {
+function temporalSourceParts(field: SortField, userId: number, readerTimeZone: string, collapsed: boolean): TemporalSourceParts | null {
+  const timeZone = postgresTimeZone(readerTimeZone);
   const empty = sql.raw('');
   const direct = (value: SQL): TemporalSourceParts => ({
     prefixCte: empty,
@@ -319,6 +385,16 @@ function temporalSourceParts(field: SortField, userId: number, timeZone: string,
     baseExtraSelect: empty,
     representativeExtraSelect: empty,
   });
+
+  if (field === 'lastReadAt') {
+    return {
+      prefixCte: empty,
+      join: bookLastReadJoinSql(books.id, userId),
+      value: collapsed ? sql`timezone(${timeZone}, r.rail_temporal_value)` : sql`timezone(${timeZone}, ${bookLastReadAtSql()})`,
+      baseExtraSelect: collapsed ? sql`, ${bookLastReadAtSql()} AS rail_temporal_value` : empty,
+      representativeExtraSelect: collapsed ? sql`, base.rail_temporal_value` : empty,
+    };
+  }
 
   if (collapsed) {
     switch (field) {
@@ -341,20 +417,6 @@ function temporalSourceParts(field: SortField, userId: number, timeZone: string,
           representativeExtraSelect: sql`, base.rail_temporal_value`,
         };
       }
-      case 'lastReadAt':
-        return {
-          prefixCte: sql`rail_last_read AS MATERIALIZED (
-            SELECT rail_bf.book_id, max(rail_rp.last_read_at) AS value
-            FROM ${readingProgress} rail_rp
-            INNER JOIN ${bookFiles} rail_bf ON rail_bf.id = rail_rp.book_file_id
-            WHERE rail_rp.user_id = ${userId}
-            GROUP BY rail_bf.book_id
-          ),`,
-          join: sql`LEFT JOIN rail_last_read ON rail_last_read.book_id = books.id`,
-          value: sql`timezone(${timeZone}, r.rail_temporal_value)`,
-          baseExtraSelect: sql`, rail_last_read.value AS rail_temporal_value`,
-          representativeExtraSelect: sql`, base.rail_temporal_value`,
-        };
       default:
         return null;
     }
@@ -380,20 +442,6 @@ function temporalSourceParts(field: SortField, userId: number, timeZone: string,
         representativeExtraSelect: empty,
       };
     }
-    case 'lastReadAt':
-      return {
-        prefixCte: sql`rail_last_read AS MATERIALIZED (
-          SELECT rail_bf.book_id, max(rail_rp.last_read_at) AS value
-          FROM ${readingProgress} rail_rp
-          INNER JOIN ${bookFiles} rail_bf ON rail_bf.id = rail_rp.book_file_id
-          WHERE rail_rp.user_id = ${userId}
-          GROUP BY rail_bf.book_id
-        ),`,
-        join: sql`LEFT JOIN rail_last_read ON rail_last_read.book_id = ${books.id}`,
-        value: sql`timezone(${timeZone}, rail_last_read.value)`,
-        baseExtraSelect: empty,
-        representativeExtraSelect: empty,
-      };
     default:
       return null;
   }
@@ -537,6 +585,12 @@ function temporalBucketsQuery(opts: {
   `;
 }
 
+const SERIES_METADATA_FIELDS = ['seriesName', 'seriesIndex', 'seriesUnit', 'seriesVolumeIndex'] as const;
+
+function touchesSeriesFields(fields: Partial<typeof bookMetadata.$inferInsert>): boolean {
+  return SERIES_METADATA_FIELDS.some((field) => Object.prototype.hasOwnProperty.call(fields, field));
+}
+
 @Injectable()
 export class BookRepository {
   constructor(
@@ -549,51 +603,73 @@ export class BookRepository {
     return where ? and(where, ne(books.status, 'processing'))! : ne(books.status, 'processing');
   }
 
+  private linkCollapseParts(
+    visibleWhere: SQL,
+    collapseLinked: boolean,
+    userId: number,
+    orderBy?: SQL[],
+  ): { prefixCte: SQL; where: SQL; addFolded: SQL } {
+    if (!collapseLinked) return { prefixCte: sql``, where: visibleWhere, addFolded: sql`` };
+    return {
+      prefixCte: linkMembersCte(visibleWhere, userId, orderBy),
+      where: sql`${visibleWhere} AND ${orderBy ? LINK_FOLDED_BY_SORT_SQL : LINK_FOLDED_BY_PREFERENCE_SQL}`,
+      addFolded: sql` + ${LINK_FOLDED_COUNT_SQL}`,
+    };
+  }
+
   async withTransaction<T>(callback: (tx: DbTransaction) => Promise<T>): Promise<T> {
     return this.db.transaction((tx) => callback(tx));
   }
 
-  async findCards(opts: { where: SQL | undefined; orderBy: SQL[]; limit: number; offset: number; userId: number }) {
-    const { where, orderBy, limit, offset, userId } = opts;
+  /** Aborting `signal` stops the listing in the database, here and in the collapsed variants. */
+  async findCards(opts: { where: SQL | undefined; orderBy: SQL[]; limit: number; offset: number; userId: number; signal?: AbortSignal }) {
+    const { where, orderBy, limit, offset, userId, signal } = opts;
     const visibleWhere = this.visibleWhere(where);
 
-    const rows = await this.db
-      .select({
-        id: books.id,
-        libraryId: books.libraryId,
-        status: books.status,
-        coverAspectRatio: libraries.coverAspectRatio,
-        primaryFileId: books.primaryFileId,
-        folderPath: books.folderPath,
-        addedAt: books.addedAt,
-        updatedAt: books.updatedAt,
-        title: bookMetadata.title,
-        seriesId: bookMetadata.seriesId,
-        seriesName: bookMetadata.seriesName,
-        seriesIndex: bookMetadata.seriesIndex,
-        publishedDate: bookMetadata.publishedDate,
-        publishedYear: bookMetadata.publishedYear,
-        language: bookMetadata.language,
-        rating: userBookRatings.rating,
-        coverSource: bookMetadata.coverSource,
-        lockedFields: bookMetadata.lockedFields,
-        subtitle: bookMetadata.subtitle,
-        publisher: bookMetadata.publisher,
-        pageCount: bookMetadata.pageCount,
-        isbn13: bookMetadata.isbn13,
-        hardcoverId: bookMetadata.hardcoverId,
-        hardcoverEditionId: bookMetadata.hardcoverEditionId,
-        metadataScore: bookMetadata.metadataScore,
-        _total: sql<number>`count(*) over()`.as('_total'),
-      })
-      .from(books)
-      .innerJoin(libraries, eq(libraries.id, books.libraryId))
-      .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
-      .leftJoin(userBookRatings, and(eq(userBookRatings.bookId, books.id), eq(userBookRatings.userId, userId)))
-      .where(visibleWhere)
-      .orderBy(...orderBy)
-      .limit(limit)
-      .offset(offset);
+    const rows = await runCancellable(this.db, signal, (executor) =>
+      executor
+        .select({
+          id: books.id,
+          libraryId: books.libraryId,
+          status: books.status,
+          coverAspectRatio: libraries.coverAspectRatio,
+          primaryFileId: books.primaryFileId,
+          folderPath: books.folderPath,
+          addedAt: books.addedAt,
+          updatedAt: books.updatedAt,
+          title: bookMetadata.title,
+          seriesId: bookMetadata.seriesId,
+          seriesName: bookMetadata.seriesName,
+          seriesIndex: bookMetadata.seriesIndex,
+          seriesUnit: bookMetadata.seriesUnit,
+          seriesVolumeIndex: bookMetadata.seriesVolumeIndex,
+          publishedDate: bookMetadata.publishedDate,
+          publishedYear: bookMetadata.publishedYear,
+          language: bookMetadata.language,
+          rating: userBookRatings.rating,
+          ratingExact: userBookRatings.ratingExact,
+          coverSource: bookMetadata.coverSource,
+          lockedFields: bookMetadata.lockedFields,
+          subtitle: bookMetadata.subtitle,
+          publisher: bookMetadata.publisher,
+          editionName: bookMetadata.editionName,
+          pageCount: bookMetadata.pageCount,
+          isbn13: bookMetadata.isbn13,
+          hardcoverId: bookMetadata.hardcoverId,
+          hardcoverEditionId: bookMetadata.hardcoverEditionId,
+          metadataScore: bookMetadata.metadataScore,
+          _total: sql<number>`count(*) over()`.as('_total'),
+        })
+        .from(books)
+        .innerJoin(libraries, eq(libraries.id, books.libraryId))
+        .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
+        .leftJoin(userBookRatings, and(eq(userBookRatings.bookId, books.id), eq(userBookRatings.userId, userId)))
+        .leftJoin(bookLastReadRowsSql(userId), bookLastReadOnSql(books.id))
+        .where(visibleWhere)
+        .orderBy(...orderBy)
+        .limit(limit)
+        .offset(offset),
+    );
 
     const total = rows.length > 0 ? rows[0]._total : await this.countWhere(visibleWhere);
 
@@ -603,6 +679,165 @@ export class BookRepository {
     return { rows, ...enrichment, total: Number(total) };
   }
 
+  /**
+   * Whether two or more books of one link group match `where`. When none do, folding linked books
+   * changes nothing, so the listing runs its normal query. Bounded by the number of linked books.
+   */
+  async hasCollapsibleLinks(where: SQL | undefined): Promise<boolean> {
+    const result = await this.db.execute<{ found: boolean }>(sql`
+      SELECT EXISTS (
+        SELECT 1
+        FROM book_links bl
+        INNER JOIN books ON books.id = bl.book_id
+        LEFT JOIN book_metadata ON book_metadata.book_id = books.id
+        WHERE ${this.visibleWhere(where)}
+        GROUP BY bl.group_id
+        HAVING count(*) > 1
+      ) AS found
+    `);
+    return result.rows[0]?.found === true;
+  }
+
+  /**
+   * `findCards` with linked books folded into one card per group. Filtering comes first, so only
+   * matching members compete. The card shows the group's representative (`linkMembersCte`) at the
+   * position of the member the sort puts first, or its own position for Last Read. The window
+   * functions run over matching linked books only, and an anti-join drops the folded ones.
+   */
+  async findCardsLinkCollapsed(opts: {
+    where: SQL | undefined;
+    orderBy: SQL[];
+    sortByRepresentative?: boolean;
+    limit: number;
+    offset: number;
+    userId: number;
+    signal?: AbortSignal;
+  }): Promise<Awaited<ReturnType<BookRepository['findCards']>> & { bookTotal: number }> {
+    const { where, orderBy, limit, offset, userId, signal } = opts;
+    const visibleWhere = this.visibleWhere(where);
+    const link = this.linkCollapseParts(visibleWhere, true, userId, opts.sortByRepresentative ? undefined : orderBy);
+    const page = await runCancellable(this.db, signal, (executor) =>
+      executor.execute<{ card_id: number; total_count: string; folded_count: string }>(sql`
+      WITH ${link.prefixCte}
+      folded AS (SELECT ${LINK_FOLDED_COUNT_SQL} AS folded_count)
+      SELECT
+        coalesce(rep.id, books.id) AS card_id,
+        count(*) OVER () AS total_count,
+        folded.folded_count
+      FROM books
+      LEFT JOIN book_metadata ON book_metadata.book_id = books.id
+      LEFT JOIN link_members member ON member.id = books.id AND member.matched_members > 1
+      LEFT JOIN link_members rep ON rep.group_id = member.group_id AND rep.pref_rn = 1
+      ${bookLastReadJoinSql(sql`books.id`, userId)}
+      CROSS JOIN folded
+      WHERE ${link.where}
+      ORDER BY ${sql.join(orderBy, sql`, `)}
+      LIMIT ${limit} OFFSET ${offset}
+    `),
+    );
+
+    const first = page.rows[0];
+    if (!first) {
+      const counts = await this.db.execute<{ book_total: string; folded_count: string }>(sql`
+        WITH ${linkMembersCte(visibleWhere, userId)}
+        counted AS (
+          SELECT count(*) AS book_total
+          FROM books
+          LEFT JOIN book_metadata ON book_metadata.book_id = books.id
+          WHERE ${visibleWhere}
+        )
+        SELECT counted.book_total, ${LINK_FOLDED_COUNT_SQL} AS folded_count FROM counted
+      `);
+      const bookTotal = Number(counts.rows[0]?.book_total ?? 0);
+      const empty = await this.findCardsByBookIds([], userId);
+      return { ...empty, total: bookTotal - Number(counts.rows[0]?.folded_count ?? 0), bookTotal };
+    }
+
+    const total = Number(first.total_count);
+    const cardIds = page.rows.map((row) => Number(row.card_id));
+    const cards = await this.findCards({ where: inArray(books.id, cardIds), orderBy: [], limit: cardIds.length, offset: 0, userId });
+    const position = new Map(cardIds.map((id, index) => [id, index]));
+    const rows = cards.rows.slice().sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0));
+    return { ...cards, rows, total, bookTotal: total + Number(first.folded_count) };
+  }
+
+  /** Which of these books belong to a link group. */
+  async findLinkedBookIds(bookIds: number[]): Promise<number[]> {
+    if (bookIds.length === 0) return [];
+    const rows = await this.db.select({ bookId: bookLinks.bookId }).from(bookLinks).where(inArray(bookLinks.bookId, bookIds));
+    return rows.map((row) => row.bookId);
+  }
+
+  /**
+   * Which of these books have a file whose text has a built story guide: one query for the page, the
+   * same test as the `storyGuide` filter. Shown to anyone who sees the book, as the guide's status is.
+   */
+  async findBookIdsWithStoryGuide(bookIds: number[]): Promise<Set<number>> {
+    if (bookIds.length === 0) return new Set();
+    const rows = await this.db
+      .selectDistinct({ bookId: bookFiles.bookId })
+      .from(bookFiles)
+      .innerJoin(bookFileTexts, eq(bookFileTexts.fileId, bookFiles.id))
+      .innerJoin(aiArtifacts, and(eq(aiArtifacts.feature, STORY_GUIDE_FEATURE), eq(aiArtifacts.subjectKey, bookFileTexts.textKey)))
+      .where(inArray(bookFiles.bookId, bookIds));
+    return new Set(rows.map((row) => row.bookId));
+  }
+
+  /**
+   * What each card is linked with: the other present members of its group that pass `accessWhere`
+   * (the viewer's libraries and content filters), with the distinct formats of their content files,
+   * primary first. Cards with no such member are left out, so a hidden member leaves no trace.
+   */
+  async findCardLinks(bookIds: number[], accessWhere: SQL | undefined): Promise<Map<number, BookCardLinkInfo>> {
+    const links = new Map<number, BookCardLinkInfo>();
+    if (bookIds.length === 0) return links;
+    const result = await this.db.execute<{
+      card_book_id: number;
+      group_id: number;
+      book_id: number;
+      library_id: number;
+      formats: string[] | null;
+    }>(sql`
+      SELECT
+        mine.book_id AS card_book_id,
+        mine.group_id,
+        books.id AS book_id,
+        books.library_id,
+        (
+          SELECT array_agg(file_formats.format ORDER BY file_formats.rank_key)
+          FROM (
+            SELECT
+              lower(bf.format) AS format,
+              min(ARRAY[CASE WHEN bf.id = books.primary_file_id THEN 0 ELSE 1 END, coalesce(bf.sort_order, 2147483647), bf.id]) AS rank_key
+            FROM book_files bf
+            WHERE bf.book_id = books.id AND bf.role = 'content' AND bf.format IS NOT NULL
+            GROUP BY lower(bf.format)
+          ) file_formats
+        ) AS formats
+      FROM book_links mine
+      INNER JOIN book_links bl ON bl.group_id = mine.group_id AND bl.book_id <> mine.book_id
+      INNER JOIN books ON books.id = bl.book_id
+      LEFT JOIN book_metadata ON book_metadata.book_id = books.id
+      WHERE mine.book_id IN (${sql.join(
+        bookIds.map((id) => sql`${id}`),
+        sql`, `,
+      )})
+        AND books.status = 'present'
+        AND ${accessWhere ?? sql`true`}
+      ORDER BY mine.book_id, books.id
+    `);
+
+    for (const row of result.rows) {
+      const cardBookId = Number(row.card_book_id);
+      const formats = row.formats ?? [];
+      const info = links.get(cardBookId) ?? { groupId: Number(row.group_id), books: [], memberCount: 1 };
+      info.books.push({ bookId: Number(row.book_id), libraryId: Number(row.library_id), formats, mediaKind: getBookMediaKind(formats[0]) });
+      info.memberCount = info.books.length + 1;
+      links.set(cardBookId, info);
+    }
+    return links;
+  }
+
   async findCardIds(opts: { where: SQL | undefined; orderBy: SQL[]; limit: number; offset: number; userId: number }): Promise<number[]> {
     const rows = await this.db
       .select({ id: books.id })
@@ -610,6 +845,7 @@ export class BookRepository {
       .innerJoin(libraries, eq(libraries.id, books.libraryId))
       .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
       .leftJoin(userBookRatings, and(eq(userBookRatings.bookId, books.id), eq(userBookRatings.userId, opts.userId)))
+      .leftJoin(bookLastReadRowsSql(opts.userId), bookLastReadOnSql(books.id))
       .where(this.visibleWhere(opts.where))
       .orderBy(...opts.orderBy)
       .limit(opts.limit)
@@ -668,14 +904,7 @@ export class BookRepository {
           updatedAt: Date;
         }[],
         narratorRows: [] as { bookId: number; name: string }[],
-        seriesMembershipRows: [] as {
-          bookId: number;
-          seriesId: number;
-          seriesName: string;
-          seriesIndex: string | null;
-          displayOrder: number;
-          expectedBookCount: number | null;
-        }[],
+        seriesMembershipRows: [] as CardSeriesMembershipRow[],
       };
     }
 
@@ -695,6 +924,7 @@ export class BookRepository {
           format: bookFiles.format,
           role: bookFiles.role,
           sizeBytes: bookFiles.sizeBytes,
+          relPath: bookFiles.relPath,
           mediaOverlayAvailable: bookFiles.mediaOverlayAvailable,
           mediaOverlayDurationSeconds: bookFiles.mediaOverlayDurationSeconds,
           mediaOverlayCheckedAt: bookFiles.mediaOverlayCheckedAt,
@@ -729,11 +959,22 @@ export class BookRepository {
           seriesId: bookSeriesMemberships.seriesId,
           seriesName: bookSeries.name,
           seriesIndex: bookSeriesMemberships.seriesIndex,
+          unit: bookSeriesMemberships.seriesUnit,
+          volumeIndex: bookSeriesMemberships.seriesVolumeIndex,
           displayOrder: bookSeriesMemberships.displayOrder,
           expectedBookCount: bookSeries.expectedBookCount,
+          kind: bookSeries.kind,
+          publishedDate: bookMetadata.publishedDate,
+          publishedYear: bookMetadata.publishedYear,
+          publishedDatePrecision: bookMetadata.publishedDatePrecision,
+          issueEndDate: bookMetadata.issueEndDate,
+          issueNumberEnd: bookMetadata.issueNumberEnd,
+          issueLabel: bookMetadata.issueLabel,
+          issueSpecial: bookMetadata.issueSpecial,
         })
         .from(bookSeriesMemberships)
         .innerJoin(bookSeries, eq(bookSeries.id, bookSeriesMemberships.seriesId))
+        .innerJoin(bookMetadata, eq(bookMetadata.bookId, bookSeriesMemberships.bookId))
         .where(inArray(bookSeriesMemberships.bookId, bookIds))
         .orderBy(asc(bookSeriesMemberships.bookId), asc(bookSeriesMemberships.displayOrder), asc(bookSeriesMemberships.seriesId)),
     ]);
@@ -826,6 +1067,10 @@ export class BookRepository {
     customFieldTypes?: CustomMetadataFieldTypeMap;
     defaultCollectionId?: number;
     randomSeed?: number;
+    /** Fold linked books to their representative before series are grouped, so no series counts one twice. */
+    collapseLinked?: boolean;
+    titleOrder?: TitleOrderMode;
+    signal?: AbortSignal;
   }): Promise<{
     rows: Array<{
       id: number;
@@ -843,11 +1088,13 @@ export class BookRepository {
       publishedYear: number | null;
       language: string | null;
       rating: number | null;
+      ratingExact?: number | null;
       metadataScore: number | null;
       coverSource: string | null;
       lockedFields: string[] | null;
       subtitle: string | null;
       publisher: string | null;
+      editionName: string | null;
       pageCount: number | null;
       isbn13: string | null;
       hardcoverId: string | null;
@@ -860,6 +1107,8 @@ export class BookRepository {
       firstVolumeBookId: number | null;
       latestVolumeBookId: number | null;
       firstUnreadBookId: number | null;
+      firstIssueYear: number | null;
+      lastIssueYear: number | null;
     }>;
     authorRows: { bookId: number; name: string }[];
     fileRows: {
@@ -884,22 +1133,18 @@ export class BookRepository {
       updatedAt: Date;
     }[];
     narratorRows: { bookId: number; name: string }[];
-    seriesMembershipRows: {
-      bookId: number;
-      seriesId: number;
-      seriesName: string;
-      seriesIndex: string | null;
-      displayOrder: number;
-      expectedBookCount: number | null;
-    }[];
+    seriesMembershipRows: CardSeriesMembershipRow[];
     total: number;
+    /** `bookTotal` with linked editions counted once when the listing folds them. */
+    workTotal: number;
     bookTotal: number;
   }> {
     const { where, sort, limit, offset, userId, defaultCollectionId } = opts;
     if (defaultCollectionId !== undefined && (!Number.isSafeInteger(defaultCollectionId) || defaultCollectionId <= 0)) {
       throw new BadRequestException('Invalid default collection id');
     }
-    const whereFragment = this.visibleWhere(where);
+    const visibleWhere = this.visibleWhere(where);
+    const link = this.linkCollapseParts(visibleWhere, opts.collapseLinked === true, userId);
     const orderBy = BookQueryBuilder.buildCollapseOrderBy(sort, userId, opts.customFieldTypes, { randomSeed: opts.randomSeed });
     // The collectionOrder branch of the order by names sort_collection_position, so the column has
     // to exist even for the library and smart scope queries that can never sort on it.
@@ -913,8 +1158,10 @@ export class BookRepository {
               AND ${collectionBooks.bookId} = ${books.id}
           )`;
 
-    const result = await this.db.execute<CollapsedRawRow>(sql`
-      WITH base_rows AS (
+    const result = await runCancellable(this.db, opts.signal, (executor) =>
+      executor.execute<CollapsedRawRow>(sql`
+      WITH ${link.prefixCte}
+      base_rows AS (
         SELECT
           books.id,
           books.library_id,
@@ -929,12 +1176,18 @@ export class BookRepository {
           book_metadata.series_id,
           book_metadata.series_name,
           book_metadata.series_index,
+          book_metadata.series_unit,
+          book_metadata.series_volume_index,
+          book_metadata.series_order_date,
+          ${IS_PERIODICAL_SQL} AS is_periodical,
           book_metadata.published_date,
           book_metadata.published_year,
+          book_metadata.original_published_year,
           book_metadata.language,
           book_metadata.cover_source,
           book_metadata.locked_fields,
           book_metadata.publisher,
+          book_metadata.edition_name,
           book_metadata.page_count,
           book_metadata.subtitle,
           book_metadata.isbn13,
@@ -942,11 +1195,12 @@ export class BookRepository {
           book_metadata.hardcover_edition_id,
           book_metadata.metadata_score,
           ${collectionPosition} AS collection_position,
-          NULLIF(lower(btrim(book_metadata.series_name)), '') AS norm_series
+          ${collapsedOrderBaseSelectSql(opts.titleOrder)}
         FROM books
         INNER JOIN libraries ON libraries.id = books.library_id
         LEFT JOIN book_metadata ON book_metadata.book_id = books.id
-        WHERE ${whereFragment}
+        ${LEAD_SERIES_JOIN_SQL}
+        WHERE ${link.where}
       ),
       series_agg AS (
         SELECT
@@ -955,7 +1209,9 @@ export class BookRepository {
           COUNT(*) AS book_count,
           SUM(CASE WHEN user_book_status.status = 'read' THEN 1 ELSE 0 END) AS read_count,
           MAX(base.added_at) AS latest_added_at,
-          MIN(base.collection_position) AS first_collection_position
+          MIN(base.collection_position) AS first_collection_position,
+          EXTRACT(YEAR FROM MIN(base.series_order_date))::int AS first_issue_year,
+          EXTRACT(YEAR FROM MAX(base.series_order_date))::int AS last_issue_year
         FROM base_rows base
         LEFT JOIN user_book_status ON user_book_status.book_id = base.id AND user_book_status.user_id = ${userId}
         WHERE base.series_id IS NOT NULL
@@ -966,12 +1222,9 @@ export class BookRepository {
           base.series_id,
           base.library_id,
           base.id,
-          base.series_index,
-          base.added_at,
           ROW_NUMBER() OVER (
             PARTITION BY base.series_id, base.library_id
-            ORDER BY ${sql.raw(seriesIndexSortKeySql('base.series_index'))} ASC NULLS LAST,
-              base.series_index COLLATE "C" ASC NULLS LAST, base.added_at ASC, base.id ASC
+            ORDER BY ${sql.raw(seriesLeadOrderBySql('base'))}
           ) AS rn
         FROM base_rows base
         WHERE base.series_id IS NOT NULL
@@ -981,8 +1234,7 @@ export class BookRepository {
           scc.series_id,
           scc.library_id,
           COALESCE(
-            ARRAY_AGG(scc.id ORDER BY ${sql.raw(seriesIndexSortKeySql('scc.series_index'))} ASC NULLS LAST,
-              scc.series_index COLLATE "C" ASC NULLS LAST, scc.added_at ASC, scc.id ASC) FILTER (WHERE scc.rn <= 4),
+            ARRAY_AGG(scc.id ORDER BY scc.rn) FILTER (WHERE scc.rn <= 4),
             ARRAY[]::int[]
           ) AS cover_book_ids
         FROM series_cover_candidates scc
@@ -1002,8 +1254,7 @@ export class BookRepository {
             base.id,
             ROW_NUMBER() OVER (
               PARTITION BY base.series_id, base.library_id
-              ORDER BY ${sql.raw(seriesIndexSortKeySql('base.series_index'))} DESC NULLS LAST,
-                base.series_index COLLATE "C" DESC NULLS LAST, base.added_at DESC, base.id DESC
+              ORDER BY ${sql.raw(seriesLatestOrderBySql('base'))}
             ) AS rn
           FROM base_rows base
           WHERE base.series_id IS NOT NULL
@@ -1019,8 +1270,7 @@ export class BookRepository {
             base.id,
             ROW_NUMBER() OVER (
               PARTITION BY base.series_id, base.library_id
-              ORDER BY ${sql.raw(seriesIndexSortKeySql('base.series_index'))} ASC NULLS LAST,
-                base.series_index COLLATE "C" ASC NULLS LAST, base.added_at ASC, base.id ASC
+              ORDER BY ${sql.raw(seriesLeadOrderBySql('base'))}
             ) AS rn
           FROM base_rows base
           LEFT JOIN user_book_status ubs ON ubs.book_id = base.id AND ubs.user_id = ${userId}
@@ -1056,7 +1306,7 @@ export class BookRepository {
         GROUP BY scvi.series_id, scvi.library_id
       ),
       representatives AS (
-        SELECT DISTINCT ON (${sql.raw(COLLAPSE_GROUP_KEY_SQL)})
+        SELECT
           base.id,
           base.library_id,
           base.status,
@@ -1069,13 +1319,20 @@ export class BookRepository {
           base.series_id,
           base.series_name,
           base.series_index,
+          base.series_unit,
+          base.series_volume_index,
+          base.series_order_date,
           base.published_date,
           base.published_year,
+          base.original_published_year,
           base.language,
           ubr.rating,
+          ubr.rating_exact,
+          ${sql.raw(COLLAPSE_CAWPILE_COLUMNS_SQL)},
           base.cover_source,
           base.locked_fields,
           base.publisher,
+          base.edition_name,
           base.page_count,
           base.subtitle,
           base.isbn13,
@@ -1083,8 +1340,7 @@ export class BookRepository {
           base.hardcover_edition_id,
           base.metadata_score,
           base.primary_author_sort_name AS author_sort_name,
-          COALESCE(base.norm_series, lower(base.title)) AS sort_title,
-          base.norm_series AS sort_series,
+          ${COLLAPSED_ORDER_REPRESENTATIVE_SQL},
           COALESCE(sa.latest_added_at, base.added_at) AS sort_added_at,
           COALESCE(sa.first_collection_position, base.collection_position) AS sort_collection_position,
           sa.book_count,
@@ -1093,7 +1349,9 @@ export class BookRepository {
           scv.cover_updated_at_by_book_id,
           sfv.first_volume_book_id,
           slv2.latest_volume_book_id,
-          sfu2.first_unread_book_id
+          sfu2.first_unread_book_id,
+          sa.first_issue_year,
+          sa.last_issue_year
         FROM base_rows base
         LEFT JOIN user_book_ratings ubr ON ubr.book_id = base.id AND ubr.user_id = ${userId}
         LEFT JOIN series_agg sa
@@ -1114,27 +1372,32 @@ export class BookRepository {
         LEFT JOIN series_first_unread sfu2
           ON sfu2.series_id = base.series_id
           AND sfu2.library_id = base.library_id
-        ORDER BY ${sql.raw(COLLAPSE_REPRESENTATIVE_PICK_SQL)}
+        WHERE base.series_id IS NULL OR sfv.first_volume_book_id = base.id
       ),
       totals AS (
         SELECT
           COUNT(*) AS total_count,
-          COALESCE(SUM(COALESCE(book_count, 1)), 0) AS book_total
+          COALESCE(SUM(COALESCE(book_count, 1)), 0) AS work_total,
+          COALESCE(SUM(COALESCE(book_count, 1)), 0)${link.addFolded} AS book_total
         FROM representatives
       )
-      SELECT r.*, totals.total_count, totals.book_total
+      SELECT r.*, totals.total_count, totals.work_total, totals.book_total
       FROM totals
       LEFT JOIN LATERAL (
         SELECT r.*
         FROM representatives r
-        ORDER BY ${sql.raw(orderBy)}
+        ${bookLastReadJoinSql(sql`r.id`, userId)}
+        ORDER BY ${orderBy}
         LIMIT ${limit} OFFSET ${offset}
       ) r ON true
-      ORDER BY ${sql.raw(orderBy)}
-    `);
+      ${bookLastReadJoinSql(sql`r.id`, userId)}
+      ORDER BY ${orderBy}
+    `),
+    );
 
     const queryRows = result.rows as CollapsedRawRow[];
     const total = Number(queryRows[0]?.total_count ?? 0);
+    const workTotal = Number(queryRows[0]?.work_total ?? 0);
     const bookTotal = Number(queryRows[0]?.book_total ?? 0);
     const rawRows = queryRows.filter((row): row is CollapsedRawRow & { id: number } => row.id !== null);
 
@@ -1155,11 +1418,13 @@ export class BookRepository {
       publishedYear: r.published_year,
       language: r.language,
       rating: r.rating,
+      ratingExact: r.rating_exact,
       metadataScore: r.metadata_score !== null ? Number(r.metadata_score) : null,
       coverSource: r.cover_source,
       lockedFields: r.locked_fields,
       subtitle: r.subtitle,
       publisher: r.publisher,
+      editionName: r.edition_name,
       pageCount: r.page_count !== null ? Number(r.page_count) : null,
       isbn13: r.isbn13,
       hardcoverId: r.hardcover_id,
@@ -1172,12 +1437,14 @@ export class BookRepository {
       firstVolumeBookId: r.first_volume_book_id ?? null,
       latestVolumeBookId: r.latest_volume_book_id ?? null,
       firstUnreadBookId: r.first_unread_book_id ?? null,
+      firstIssueYear: r.first_issue_year ?? null,
+      lastIssueYear: r.last_issue_year ?? null,
     }));
 
     const bookRefs = mappedRows.map((row) => ({ id: row.id, primaryFileId: row.primaryFileId ?? null }));
     const enrichment = await this.enrichBookIds(bookRefs, userId);
 
-    return { rows: mappedRows, ...enrichment, total, bookTotal };
+    return { rows: mappedRows, ...enrichment, total, workTotal, bookTotal };
   }
 
   async findJumpBuckets(opts: {
@@ -1187,15 +1454,27 @@ export class BookRepository {
     userId: number;
     maxBuckets: number;
     orderBy: SQL[];
+    collapseLinked?: boolean;
+    sortByRepresentative?: boolean;
+    titleOrder?: TitleOrderMode;
   }): Promise<JumpBucketsResponse> {
-    const source = flatDiscreteSourceParts(opts.field, opts.userId);
+    const source = flatDiscreteSourceParts(opts.field, opts.userId, opts.titleOrder);
     if (!source) return { buckets: [], total: 0, kind: opts.kind, granularity: null };
     const visibleWhere = this.visibleWhere(opts.where);
-    const bucketExpr = opts.kind === 'letter' ? letterJumpBucketExpr(source.value) : sql`coalesce((${source.value})::text, '__unknown__')`;
+    const link = this.linkCollapseParts(
+      visibleWhere,
+      opts.collapseLinked === true,
+      opts.userId,
+      opts.sortByRepresentative ? undefined : opts.orderBy,
+    );
+    const bucketExpr =
+      opts.kind === 'letter'
+        ? letterJumpBucketExpr(source.value, opts.field === 'title' || opts.field === 'series')
+        : sql`coalesce((${source.value})::text, '__unknown__')`;
     const isUnknownExpr = opts.kind === 'category' ? sql`${source.value} IS NULL` : sql`false`;
     const result = await this.db.execute<DiscreteJumpBucketRawRow>(
       discreteBucketsQuery({
-        prefixCte: source.prefixCte,
+        prefixCte: sql`${source.prefixCte} ${link.prefixCte}`,
         orderedRows: sql`
         SELECT
           ${bucketExpr} AS bucket,
@@ -1204,7 +1483,8 @@ export class BookRepository {
         FROM ${books}
         LEFT JOIN ${bookMetadata} ON ${bookMetadata.bookId} = ${books.id}
         ${source.join}
-        WHERE ${visibleWhere}
+        ${bookLastReadJoinSql(books.id, opts.userId)}
+        WHERE ${link.where}
       `,
         maxBuckets: opts.maxBuckets,
       }),
@@ -1221,21 +1501,24 @@ export class BookRepository {
     userId: number;
     timeZone: string;
     maxBuckets: number;
+    /** The listing's order, or null to fold at the representative. */
+    linkCollapseOrderBy?: SQL[] | null;
   }): Promise<JumpBucketsResponse> {
     const source = temporalSourceParts(opts.field, opts.userId, opts.timeZone, false);
     if (!source) return { buckets: [], total: 0, kind: 'temporal', granularity: null };
 
     const visibleWhere = this.visibleWhere(opts.where);
+    const link = this.linkCollapseParts(visibleWhere, opts.linkCollapseOrderBy !== undefined, opts.userId, opts.linkCollapseOrderBy ?? undefined);
     const temporalRows = sql`
       SELECT ${source.value} AS value
       FROM ${books}
       LEFT JOIN ${bookMetadata} ON ${bookMetadata.bookId} = ${books.id}
       ${source.join}
-      WHERE ${visibleWhere}
+      WHERE ${link.where}
     `;
     const result = await this.db.execute<TemporalJumpBucketRawRow>(
       temporalBucketsQuery({
-        prefixCte: source.prefixCte,
+        prefixCte: sql`${source.prefixCte} ${link.prefixCte}`,
         temporalRows,
         precision: opts.precision,
         direction: opts.direction,
@@ -1259,17 +1542,23 @@ export class BookRepository {
     maxBuckets: number;
     customFieldTypes?: CustomMetadataFieldTypeMap;
     randomSeed?: number;
+    collapseLinked?: boolean;
+    titleOrder?: TitleOrderMode;
   }): Promise<JumpBucketsResponse> {
     const source = collapsedDiscreteSourceParts(opts.field, opts.userId);
     if (!source) return { buckets: [], total: 0, kind: opts.kind, granularity: null };
-    const whereFragment = this.visibleWhere(opts.where);
+    const link = this.linkCollapseParts(this.visibleWhere(opts.where), opts.collapseLinked === true, opts.userId);
     const orderBy = BookQueryBuilder.buildCollapseOrderBy(opts.sort, opts.userId, opts.customFieldTypes, { randomSeed: opts.randomSeed });
-    const bucketExpr = opts.kind === 'letter' ? letterJumpBucketExpr(source.value) : sql`coalesce((${source.value})::text, '__unknown__')`;
+    const bucketExpr =
+      opts.kind === 'letter'
+        ? letterJumpBucketExpr(source.value, opts.field === 'title' || opts.field === 'series')
+        : sql`coalesce((${source.value})::text, '__unknown__')`;
     const isUnknownExpr = opts.kind === 'category' ? sql`${source.value} IS NULL` : sql`false`;
     const result = await this.db.execute<DiscreteJumpBucketRawRow>(
       discreteBucketsQuery({
         prefixCte: sql`
       ${source.prefixCte}
+      ${link.prefixCte}
       base_rows AS MATERIALIZED (
         SELECT
           books.id,
@@ -1282,17 +1571,23 @@ export class BookRepository {
           book_metadata.series_id,
           book_metadata.series_name,
           book_metadata.series_index,
+          book_metadata.series_unit,
+          book_metadata.series_volume_index,
+          book_metadata.series_order_date,
+          ${IS_PERIODICAL_SQL} AS is_periodical,
           book_metadata.published_date,
           book_metadata.published_year,
+          book_metadata.original_published_year,
           book_metadata.publisher,
           book_metadata.page_count,
           book_metadata.metadata_score,
-          NULLIF(lower(btrim(book_metadata.series_name)), '') AS norm_series
+          ${collapsedOrderBaseSelectSql(opts.titleOrder)}
           ${source.baseExtraSelect}
         FROM books
         LEFT JOIN book_metadata ON book_metadata.book_id = books.id
+        ${LEAD_SERIES_JOIN_SQL}
         ${source.baseJoin}
-        WHERE ${whereFragment}
+        WHERE ${link.where}
       ),
       series_latest AS (
         SELECT
@@ -1303,21 +1598,26 @@ export class BookRepository {
         WHERE base.series_id IS NOT NULL
         GROUP BY base.series_id, base.library_id
       ),
+      ${SERIES_LEAD_CTE_SQL}
       representatives AS (
-        SELECT DISTINCT ON (${sql.raw(COLLAPSE_GROUP_KEY_SQL)})
+        SELECT
           base.id,
           base.primary_file_id,
           base.updated_at,
           base.series_index,
+          base.series_unit,
+          base.series_volume_index,
+          base.series_order_date,
           base.published_date,
           base.published_year,
+          base.original_published_year,
           base.publisher,
           base.page_count,
           base.metadata_score,
           ubr.rating,
+          ${sql.raw(COLLAPSE_CAWPILE_COLUMNS_SQL)},
           base.primary_author_sort_name AS author_sort_name,
-          COALESCE(base.norm_series, lower(base.title)) AS sort_title,
-          base.norm_series AS sort_series,
+          ${COLLAPSED_ORDER_REPRESENTATIVE_SQL},
           COALESCE(sl.latest_added_at, base.added_at) AS sort_added_at
           ${source.representativeExtraSelect}
         FROM base_rows base
@@ -1325,15 +1625,16 @@ export class BookRepository {
         LEFT JOIN series_latest sl
           ON sl.series_id = base.series_id
           AND sl.library_id = base.library_id
-        ORDER BY ${sql.raw(COLLAPSE_REPRESENTATIVE_PICK_SQL)}
+        WHERE ${COLLAPSE_REPRESENTATIVE_WHERE_SQL}
       ),
       `,
         orderedRows: sql`
         SELECT
           ${bucketExpr} AS bucket,
           ${isUnknownExpr} AS is_unknown,
-          (ROW_NUMBER() OVER (ORDER BY ${sql.raw(orderBy)}) - 1) AS item_index
+          (ROW_NUMBER() OVER (ORDER BY ${orderBy}) - 1) AS item_index
         FROM representatives r
+        ${bookLastReadJoinSql(sql`r.id`, opts.userId)}
       `,
         maxBuckets: opts.maxBuckets,
       }),
@@ -1350,11 +1651,12 @@ export class BookRepository {
     userId: number;
     timeZone: string;
     maxBuckets: number;
+    collapseLinked?: boolean;
   }): Promise<JumpBucketsResponse> {
     const source = temporalSourceParts(opts.field, opts.userId, opts.timeZone, true);
     if (!source) return { buckets: [], total: 0, kind: 'temporal', granularity: null };
 
-    const whereFragment = this.visibleWhere(opts.where);
+    const link = this.linkCollapseParts(this.visibleWhere(opts.where), opts.collapseLinked === true, opts.userId);
     const empty = sql.raw('');
     const usesSeriesLatest = opts.field === 'addedAt';
     const seriesLatestCte = usesSeriesLatest
@@ -1371,6 +1673,7 @@ export class BookRepository {
     const sortAddedAt = usesSeriesLatest ? sql`coalesce(sl.latest_added_at, base.added_at)` : sql`base.added_at`;
     const prefixCte = sql`
       ${source.prefixCte}
+      ${link.prefixCte}
       base_rows AS MATERIALIZED (
         SELECT
           ${books.id} AS id,
@@ -1379,17 +1682,23 @@ export class BookRepository {
           ${books.updatedAt} AS updated_at,
           ${bookMetadata.seriesId} AS series_id,
           ${bookMetadata.seriesIndex} AS series_index,
+          ${bookMetadata.seriesUnit} AS series_unit,
+          ${bookMetadata.seriesVolumeIndex} AS series_volume_index,
+          ${bookMetadata.seriesOrderDate} AS series_order_date,
+          ${IS_PERIODICAL_SQL} AS is_periodical,
           ${bookMetadata.publishedDate} AS published_date,
           ${bookMetadata.publishedYear} AS published_year
           ${source.baseExtraSelect}
         FROM ${books}
         LEFT JOIN ${bookMetadata} ON ${bookMetadata.bookId} = ${books.id}
+        ${LEAD_SERIES_JOIN_SQL}
         ${source.join}
-        WHERE ${whereFragment}
+        WHERE ${link.where}
       ),
       ${seriesLatestCte}
+      ${SERIES_LEAD_CTE_SQL}
       representatives AS (
-        SELECT DISTINCT ON (${sql.raw(COLLAPSE_GROUP_KEY_SQL)})
+        SELECT
           base.id,
           base.updated_at,
           base.published_date,
@@ -1398,7 +1707,7 @@ export class BookRepository {
           ${source.representativeExtraSelect}
         FROM base_rows base
         ${seriesLatestJoin}
-        ORDER BY ${sql.raw(COLLAPSE_REPRESENTATIVE_PICK_SQL)}
+        WHERE ${COLLAPSE_REPRESENTATIVE_WHERE_SQL}
       ),
     `;
     const result = await this.db.execute<TemporalJumpBucketRawRow>(
@@ -1461,8 +1770,12 @@ export class BookRepository {
         .innerJoin(authors, eq(authors.id, bookAuthors.authorId))
         .where(eq(bookAuthors.bookId, id))
         .orderBy(bookAuthors.displayOrder),
-      this.db.select({ name: genres.name }).from(bookGenres).innerJoin(genres, eq(genres.id, bookGenres.genreId)).where(eq(bookGenres.bookId, id)),
-      this.db.select({ name: tags.name }).from(bookTags).innerJoin(tags, eq(tags.id, bookTags.tagId)).where(eq(bookTags.bookId, id)),
+      this.db
+        .select({ id: genres.id, name: genres.name })
+        .from(bookGenres)
+        .innerJoin(genres, eq(genres.id, bookGenres.genreId))
+        .where(eq(bookGenres.bookId, id)),
+      this.db.select({ id: tags.id, name: tags.name }).from(bookTags).innerJoin(tags, eq(tags.id, bookTags.tagId)).where(eq(bookTags.bookId, id)),
       this.db
         .select({
           id: bookFiles.id,
@@ -1493,8 +1806,11 @@ export class BookRepository {
           seriesId: bookSeriesMemberships.seriesId,
           seriesName: bookSeries.name,
           seriesIndex: bookSeriesMemberships.seriesIndex,
+          unit: bookSeriesMemberships.seriesUnit,
+          volumeIndex: bookSeriesMemberships.seriesVolumeIndex,
           displayOrder: bookSeriesMemberships.displayOrder,
           expectedBookCount: bookSeries.expectedBookCount,
+          kind: bookSeries.kind,
         })
         .from(bookSeriesMemberships)
         .innerJoin(bookSeries, eq(bookSeries.id, bookSeriesMemberships.seriesId))
@@ -1517,11 +1833,20 @@ export class BookRepository {
 
   async findRatingByBookAndUser(bookId: number, userId: number): Promise<number | null> {
     const [row] = await this.db
-      .select({ rating: userBookRatings.rating })
+      .select({ rating: userBookRatings.rating, ratingExact: userBookRatings.ratingExact })
       .from(userBookRatings)
       .where(and(eq(userBookRatings.bookId, bookId), eq(userBookRatings.userId, userId)))
       .limit(1);
-    return row?.rating ?? null;
+    return row?.ratingExact ?? row?.rating ?? null;
+  }
+
+  async findCawpileByBookAndUser(bookId: number, userId: number): Promise<CawpileRating | null> {
+    const [row] = await this.db
+      .select(cawpileSelection(userBookRatings))
+      .from(userBookRatings)
+      .where(and(eq(userBookRatings.bookId, bookId), eq(userBookRatings.userId, userId)))
+      .limit(1);
+    return row ? cawpileFromColumns(row) : null;
   }
 
   async findCollectionsByBookId(bookId: number, userId: number): Promise<{ id: number; name: string }[]> {
@@ -1594,6 +1919,7 @@ export class BookRepository {
         role: bookFiles.role,
         bookId: bookFiles.bookId,
         libraryId: books.libraryId,
+        readOnly: libraries.readOnly,
         libraryFolderPath: libraryFolders.path,
         fileHash: bookFiles.fileHash,
         updatedAt: bookFiles.updatedAt,
@@ -1604,6 +1930,7 @@ export class BookRepository {
       })
       .from(bookFiles)
       .innerJoin(books, eq(books.id, bookFiles.bookId))
+      .innerJoin(libraries, eq(libraries.id, books.libraryId))
       .innerJoin(libraryFolders, eq(libraryFolders.id, bookFiles.libraryFolderId))
       .where(eq(bookFiles.id, fileId))
       .limit(1);
@@ -1611,7 +1938,7 @@ export class BookRepository {
   }
 
   async deleteBookFile(fileId: number): Promise<void> {
-    await deleteBookFilesWithHashInvalidation(this.db, eq(bookFiles.id, fileId));
+    await this.db.transaction((tx) => deleteBookFilesWithHashInvalidation(tx, eq(bookFiles.id, fileId), { keepReadingSessions: true }));
   }
 
   async updateBookFile(
@@ -1633,6 +1960,107 @@ export class BookRepository {
       .where(eq(bookFiles.id, fileId));
   }
 
+  async isFilePathTaken(absolutePath: string): Promise<boolean> {
+    const [row] = await this.db.select({ id: bookFiles.id }).from(bookFiles).where(eq(bookFiles.absolutePath, absolutePath)).limit(1);
+    return row !== undefined;
+  }
+
+  async findBookIdAtFolderPath(libraryId: number, folderPath: string): Promise<number | null> {
+    const [row] = await this.db
+      .select({ id: books.id })
+      .from(books)
+      .where(and(eq(books.libraryId, libraryId), eq(books.folderPath, folderPath)))
+      .limit(1);
+    return row?.id ?? null;
+  }
+
+  /** Moves a file row to a new path and, when `bookKey` is given, re-keys its book in the same transaction. */
+  async moveBookFilePath(
+    fileId: number,
+    path: { absolutePath: string; relPath: string | null },
+    bookKey: { bookId: number; folderPath: string } | null,
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(bookFiles)
+        .set({ absolutePath: path.absolutePath, relPath: path.relPath, updatedAt: new Date() })
+        .where(eq(bookFiles.id, fileId));
+      if (bookKey) {
+        await tx.update(books).set({ folderPath: bookKey.folderPath }).where(eq(books.id, bookKey.bookId));
+      }
+    });
+  }
+
+  async findAudioTimeline(fileId: number): Promise<BookFileAudioTimelineRow | null> {
+    const [row] = await this.db.select().from(bookFileAudioTimelines).where(eq(bookFileAudioTimelines.fileId, fileId)).limit(1);
+    return row ?? null;
+  }
+
+  findMediaOverlayRecheckCandidates(before: Date, afterId: number, limit: number) {
+    return this.db
+      .select({
+        id: bookFiles.id,
+        absolutePath: bookFiles.absolutePath,
+        rootPath: libraryFolders.path,
+        updatedAt: sql<string>`${bookFiles.updatedAt}::text`,
+      })
+      .from(bookFiles)
+      .innerJoin(libraryFolders, eq(bookFiles.libraryFolderId, libraryFolders.id))
+      .where(
+        and(
+          gt(bookFiles.id, afterId),
+          eq(bookFiles.format, 'epub'),
+          eq(bookFiles.mediaOverlayAvailable, true),
+          or(isNull(bookFiles.mediaOverlayCheckedAt), lt(bookFiles.mediaOverlayCheckedAt, before)),
+        ),
+      )
+      .orderBy(asc(bookFiles.id))
+      .limit(limit);
+  }
+
+  async recordMediaOverlayRecheck(
+    file: { id: number; absolutePath: string; updatedAt: string },
+    before: Date,
+    result: { available: boolean; durationSeconds: number | null; incompleteAudio: boolean },
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(bookFiles)
+        .set({
+          mediaOverlayAvailable: result.available,
+          mediaOverlayDurationSeconds: result.durationSeconds,
+          mediaOverlayCheckedAt: new Date(),
+          updatedAt: sql`case
+            when ${bookFiles.mediaOverlayAvailable} = ${result.available}
+              and ${bookFiles.mediaOverlayDurationSeconds} is not distinct from ${result.durationSeconds}
+            then ${bookFiles.updatedAt} else now() end`,
+        })
+        .where(
+          and(
+            eq(bookFiles.id, file.id),
+            eq(bookFiles.absolutePath, file.absolutePath),
+            sql`${bookFiles.updatedAt} = ${file.updatedAt}::timestamptz`,
+            eq(bookFiles.mediaOverlayAvailable, true),
+            or(isNull(bookFiles.mediaOverlayCheckedAt), lt(bookFiles.mediaOverlayCheckedAt, before)),
+          ),
+        )
+        .returning({ id: bookFiles.id });
+      if (updated && result.incompleteAudio) await tx.delete(bookFileAudioTimelines).where(eq(bookFileAudioTimelines.fileId, file.id));
+      return updated !== undefined;
+    });
+  }
+
+  async saveAudioTimeline(row: NewBookFileAudioTimelineRow): Promise<void> {
+    const measuredAt = new Date();
+    await this.db
+      .insert(bookFileAudioTimelines)
+      .values({ ...row, measuredAt })
+      .onConflictDoUpdate({
+        target: bookFileAudioTimelines.fileId,
+        set: { sizeBytes: row.sizeBytes, mtimeMs: row.mtimeMs, totalSeconds: row.totalSeconds ?? null, measuredAt },
+      });
+  }
+
   async updateBookPrimaryFile(bookId: number, primaryFileId: number | null): Promise<void> {
     await this.db.update(books).set({ primaryFileId, updatedAt: new Date() }).where(eq(books.id, bookId));
   }
@@ -1650,6 +2078,17 @@ export class BookRepository {
       .where(eq(bookFiles.bookId, bookId));
   }
 
+  async findReadAloudAudioSource(bookId: number, fileId: number) {
+    const jobs = schema.readAloudJobs;
+    const [row] = await this.db
+      .select({ id: jobs.id, input: jobs.input, map: jobs.audioSourceMap })
+      .from(jobs)
+      .where(and(eq(jobs.bookId, bookId), eq(jobs.outputFileId, fileId), inArray(jobs.status, ['completed', 'completed_with_warnings'])))
+      .orderBy(desc(jobs.completedAt), desc(jobs.id))
+      .limit(1);
+    return row ?? null;
+  }
+
   async findAudioEbookProgressSyncFiles(bookId: number) {
     const [book] = await this.db.select({ primaryFileId: books.primaryFileId }).from(books).where(eq(books.id, bookId)).limit(1);
     if (!book) return null;
@@ -1661,9 +2100,11 @@ export class BookRepository {
         format: bookFiles.format,
         role: bookFiles.role,
         sortOrder: bookFiles.sortOrder,
+        fileHash: bookFiles.fileHash,
         durationSeconds: bookFiles.durationSeconds,
         mediaOverlayAvailable: bookFiles.mediaOverlayAvailable,
         mediaOverlayDurationSeconds: bookFiles.mediaOverlayDurationSeconds,
+        mediaOverlayCheckedAt: bookFiles.mediaOverlayCheckedAt,
       })
       .from(bookFiles)
       .where(eq(bookFiles.bookId, bookId))
@@ -1701,6 +2142,9 @@ export class BookRepository {
         koboLocationValue: readingProgress.koboLocationValue,
         koboContentSourceProgressPercent: readingProgress.koboContentSourceProgressPercent,
         koreaderProgress: readingProgress.koreaderProgress,
+        narrationPercentage: readingProgress.narrationPercentage,
+        narrationUpdatedAt: readingProgress.narrationUpdatedAt,
+        textUpdatedAt: readingProgress.textUpdatedAt,
         updatedAt: readingProgress.updatedAt,
         lastReadAt: readingProgress.lastReadAt,
       })
@@ -1755,6 +2199,7 @@ export class BookRepository {
         capturedAt: sourceUpdatedAt,
         operationId: null,
         manifestRevision: null,
+        clientKind: null,
         updatedAt: now,
       })
       .onConflictDoUpdate({
@@ -1767,6 +2212,7 @@ export class BookRepository {
           capturedAt: sourceUpdatedAt,
           operationId: null,
           manifestRevision: null,
+          clientKind: null,
           updatedAt: now,
         },
         setWhere: lte(audiobookProgress.capturedAt, sourceUpdatedAt),
@@ -1822,7 +2268,7 @@ export class BookRepository {
     return rows.map((r) => r.name);
   }
 
-  async searchAcrossLibraries(libraryIds: number[], q: string, limit: number, contentFilters?: ContentFilterRules) {
+  async searchAcrossLibraries(libraryIds: number[], q: string, limit: number, contentFilters?: ContentFilterRules, titleOrder?: TitleOrderMode) {
     if (libraryIds.length === 0) return [];
 
     const pattern = '%' + q + '%';
@@ -1872,7 +2318,7 @@ export class BookRepository {
           ...contentFilterClauses,
         ),
       )
-      .orderBy(bookMetadata.title)
+      .orderBy(sql`${bookTitleKey(titleOrder)} ${sql.raw(KEY_COLLATION)} ASC NULLS LAST`, asc(books.id))
       .limit(limit);
 
     const bookIds = rows.map((r) => r.id);
@@ -1938,6 +2384,17 @@ export class BookRepository {
     return Number(total);
   }
 
+  /** Books matching `where`, and how many works they are once linked editions count as one. */
+  async countBooksAndWorks(where: SQL | undefined): Promise<{ bookCount: number; workCount: number }> {
+    const [counts] = await this.db
+      .select({ bookCount: sql<number>`count(*)::int`, workCount: workCountSql })
+      .from(books)
+      .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
+      .leftJoin(bookLinks, eq(bookLinks.bookId, books.id))
+      .where(this.visibleWhere(where));
+    return counts!;
+  }
+
   /**
    * Tag occurrence counts over the books matching `where`. The matching set stays a subquery so
    * Postgres aggregates `book_tags` once instead of shipping book ids back and forth. One extra
@@ -1987,18 +2444,25 @@ export class BookRepository {
    * the way the `format` filter matches. The joined files are aliased so a `format` rule's correlated
    * `book_files` subquery inside `where` visibly binds to its own rows, never to this join.
    */
-  async countFormatFacets<F extends string>(where: SQL | undefined, formats: readonly F[]): Promise<Array<{ format: F; count: number }>> {
+  async countFormatFacets<F extends string>(
+    where: SQL | undefined,
+    formats: readonly F[],
+  ): Promise<Array<{ format: F; count: number; workCount: number }>> {
     if (formats.length === 0) return [];
-    const result = await this.db.execute<{ format: F; count: string | number }>(sql`
-      SELECT facet_key.format AS format, count(DISTINCT ${books.id}) AS count
+    const result = await this.db.execute<{ format: F; count: string | number; work_count: number }>(sql`
+      SELECT facet_key.format AS format, count(DISTINCT ${books.id}) AS count, ${workCountSql} AS work_count
       FROM ${books}
       LEFT JOIN ${bookMetadata} ON ${bookMetadata.bookId} = ${books.id}
+      LEFT JOIN ${bookLinks} ON ${bookLinks.bookId} = ${books.id}
       INNER JOIN ${bookFiles} AS facet_file ON facet_file.book_id = ${books.id}
       CROSS JOIN LATERAL (
         SELECT facet_file.format AS format
         UNION ALL
         SELECT ${READ_ALONG_FORMAT_PRIORITY}
         WHERE facet_file.format = 'epub' AND facet_file.media_overlay_available = true
+        UNION ALL
+        SELECT ${PLAIN_EPUB_FILTER_FORMAT}
+        WHERE facet_file.format = 'epub' AND facet_file.media_overlay_available = false
       ) AS facet_key
       WHERE ${this.visibleWhere(where)}
         AND facet_key.format IN (${sql.join(
@@ -2007,21 +2471,44 @@ export class BookRepository {
         )})
       GROUP BY facet_key.format
     `);
-    return result.rows.map((row) => ({ format: row.format, count: Number(row.count) }));
+    return result.rows.map((row) => ({ format: row.format, count: Number(row.count), workCount: Number(row.work_count) }));
   }
 
-  async findLibraryIdsByBookIds(bookIds: number[]): Promise<{ id: number; libraryId: number }[]> {
+  async findLibraryIdsByBookIds(bookIds: number[], contentFilters?: ContentFilterRules): Promise<{ id: number; libraryId: number }[]> {
     if (bookIds.length === 0) return [];
-    return this.db.select({ id: books.id, libraryId: books.libraryId }).from(books).where(inArray(books.id, bookIds));
+    const filterClauses = contentFilters ? buildContentFilterClauses(contentFilters, this.db) : [];
+    return this.db
+      .select({ id: books.id, libraryId: books.libraryId })
+      .from(books)
+      .where(and(inArray(books.id, bookIds), ...filterClauses));
   }
 
-  async findDeletionAuditBooksByIds(bookIds: number[]): Promise<{ id: number; title: string | null }[]> {
-    if (bookIds.length === 0) return [];
+  async findDeletionFiles(bookIds: number[]) {
+    if (!bookIds.length) return [];
+    return this.db
+      .select({
+        absolutePath: bookFiles.absolutePath,
+        libraryId: libraries.id,
+        readOnly: sql<boolean>`${libraries.readOnly} OR ${books.libraryId} <> ${libraryFolders.libraryId}`,
+      })
+      .from(bookFiles)
+      .innerJoin(books, eq(books.id, bookFiles.bookId))
+      .innerJoin(libraryFolders, eq(libraryFolders.id, bookFiles.libraryFolderId))
+      .innerJoin(libraries, eq(libraries.id, libraryFolders.libraryId))
+      .where(inArray(bookFiles.bookId, bookIds));
+  }
+
+  findDeletionAuditBooksByIds(bookIds: number[]): Promise<{ id: number; title: string | null }[]> {
+    return this.findTitlesByIds(bookIds);
+  }
+
+  findTitlesByIds(bookIds: number[], scope?: SQL): Promise<{ id: number; title: string | null }[]> {
+    if (bookIds.length === 0) return Promise.resolve([]);
     return this.db
       .select({ id: books.id, title: bookMetadata.title })
       .from(books)
       .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
-      .where(inArray(books.id, bookIds));
+      .where(and(inArray(books.id, bookIds), scope));
   }
 
   async findRecommendationTitlesByBookIds(bookIds: number[]): Promise<UnscopedBookRecommendation[]> {
@@ -2036,10 +2523,12 @@ export class BookRepository {
           updatedAt: books.updatedAt,
           coverSource: bookMetadata.coverSource,
           primaryFormat: bookFiles.format,
+          ...magazineIssueColumns,
         })
         .from(books)
         .innerJoin(libraries, eq(libraries.id, books.libraryId))
         .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
+        .leftJoin(bookSeries, eq(bookSeries.id, bookMetadata.seriesId))
         .leftJoin(bookFiles, eq(bookFiles.id, books.primaryFileId))
         .where(inArray(books.id, bookIds)),
       this.db
@@ -2065,6 +2554,7 @@ export class BookRepository {
       authors: authorsByBook.get(r.id) ?? [],
       isAudiobook: r.primaryFormat != null ? isAudioFormat(r.primaryFormat) : false,
       isComic: r.primaryFormat != null ? isComicFormat(r.primaryFormat) : false,
+      ...magazineIssue(r),
     }));
   }
 
@@ -2081,6 +2571,8 @@ export class BookRepository {
           publisher: bookMetadata.publisher,
           publishedDate: bookMetadata.publishedDate,
           publishedYear: bookMetadata.publishedYear,
+          originalPublishedYear: bookMetadata.originalPublishedYear,
+          seriesMemberships: patternSeriesMemberships,
           language: bookMetadata.language,
           seriesId: bookMetadata.seriesId,
           seriesName: bookMetadata.seriesName,
@@ -2130,7 +2622,19 @@ export class BookRepository {
     return rows.map((r) => r.id);
   }
 
-  async findIdsByWhere(where: SQL | undefined): Promise<number[]> {
+  /** With `collapseLinkedForUserId`, linked editions count as the one their folded card shows to that user. */
+  async findIdsByWhere(where: SQL | undefined, opts: { collapseLinkedForUserId?: number } = {}): Promise<number[]> {
+    if (opts.collapseLinkedForUserId !== undefined) {
+      const link = this.linkCollapseParts(this.visibleWhere(where), true, opts.collapseLinkedForUserId);
+      const result = await this.db.execute<{ id: number }>(sql`
+        WITH ${link.prefixCte}
+        picked AS (
+          SELECT books.id FROM books LEFT JOIN book_metadata ON book_metadata.book_id = books.id WHERE ${link.where}
+        )
+        SELECT id FROM picked
+      `);
+      return result.rows.map((row) => Number(row.id));
+    }
     const rows = await this.db
       .select({ id: books.id })
       .from(books)
@@ -2261,21 +2765,25 @@ export class BookRepository {
   }
 
   async deleteByIds(bookIds: number[]): Promise<void> {
-    await deleteBooksWithHashInvalidation(this.db, inArray(books.id, bookIds));
+    await this.db.transaction((tx) => deleteBooksWithHashInvalidation(tx, inArray(books.id, bookIds), { keepFinishedReads: true }));
   }
 
-  async deleteByIdsAndInvalidateScanState(bookIds: number[]): Promise<void> {
+  /**
+   * Returns the ids it deleted. With `onlyMissing`, a book a scan restored after the caller checked it
+   * is kept: the status is read under the same row lock as the delete.
+   */
+  async deleteByIdsAndInvalidateScanState(bookIds: number[], options: { onlyMissing?: boolean } = {}): Promise<number[]> {
     const uniqueBookIds = [...new Set(bookIds)].sort((a, b) => a - b);
-    if (uniqueBookIds.length === 0) return;
+    if (uniqueBookIds.length === 0) return [];
 
-    await this.db.transaction(async (tx) => {
+    return this.db.transaction(async (tx) => {
       const rows = await tx
         .select({ id: books.id, libraryFolderId: books.libraryFolderId, folderPath: books.folderPath })
         .from(books)
-        .where(inArray(books.id, uniqueBookIds))
+        .where(options.onlyMissing ? and(inArray(books.id, uniqueBookIds), eq(books.status, 'missing')) : inArray(books.id, uniqueBookIds))
         .orderBy(asc(books.id))
         .for('update');
-      if (rows.length === 0) return;
+      if (rows.length === 0) return [];
 
       const libraryFolderIds = [...new Set(rows.map((row) => row.libraryFolderId))].sort((a, b) => a - b);
       await tx
@@ -2315,26 +2823,70 @@ export class BookRepository {
         }
       }
 
-      await deleteBooksWithHashInvalidation(
-        tx,
-        inArray(
-          books.id,
-          rows.map((row) => row.id),
-        ),
-      );
+      const deletedIds = rows.map((row) => row.id);
+      await deleteBooksWithHashInvalidation(tx, inArray(books.id, deletedIds), { keepFinishedReads: true });
+      return deletedIds;
     });
   }
 
-  async bulkSetRating(bookIds: number[], rating: number | null, userId: number): Promise<void> {
+  /**
+   * A book's rating is its latest completed read's, so that read takes the same stars. A CAWPILE
+   * rating travels with the stars it set; without one, the scores already stored stay.
+   */
+  async bulkSetRating(bookIds: number[], rating: number | null, userId: number, cawpile?: CawpileInput): Promise<void> {
     if (bookIds.length === 0) return;
 
-    await this.db
-      .insert(userBookRatings)
-      .values(bookIds.map((bookId) => ({ userId, bookId, rating })))
-      .onConflictDoUpdate({
-        target: [userBookRatings.userId, userBookRatings.bookId],
-        set: { rating, updatedAt: new Date() },
-      });
+    const updatedAt = new Date();
+    const stars = ratingColumns(rating);
+    const columns = cawpile ? { ...stars, ...cawpileColumns(cawpile) } : stars;
+    await this.db.transaction(async (tx) => {
+      for (const ids of chunk(bookIds, 1000)) {
+        await tx
+          .insert(userBookRatings)
+          .values(ids.map((bookId) => ({ userId, bookId, ...columns, updatedAt })))
+          .onConflictDoUpdate({
+            target: [userBookRatings.userId, userBookRatings.bookId],
+            set: { ...columns, updatedAt },
+          });
+        await tx.execute(sql`
+          update ${schema.readingAttempts} set rating = ${stars.rating}, rating_exact = ${stars.ratingExact}${cawpile ? sql`, ${cawpileSetSql(cawpile)}` : sql``}
+          where ${schema.readingAttempts.id} in (${this.latestCompletedReadIds(userId, ids)})
+        `);
+      }
+    });
+  }
+
+  /** Removes the CAWPILE scores from each book and its latest completed read. Stars and `updated_at` stay. */
+  async bulkClearCawpile(bookIds: number[], userId: number): Promise<void> {
+    if (bookIds.length === 0) return;
+
+    await this.db.transaction(async (tx) => {
+      for (const ids of chunk(bookIds, 1000)) {
+        await tx.execute(sql`
+          update ${userBookRatings} set ${cawpileSetSql(null)}
+          where ${userBookRatings.userId} = ${userId} and ${userBookRatings.bookId} in (${sql.join(
+            ids.map((bookId) => sql`${bookId}`),
+            sql`, `,
+          )}) and ${userBookRatings.cawpileVariant} is not null
+        `);
+        await tx.execute(sql`
+          update ${schema.readingAttempts} set ${cawpileSetSql(null)}
+          where ${schema.readingAttempts.id} in (${this.latestCompletedReadIds(userId, ids)}) and ${schema.readingAttempts.cawpileVariant} is not null
+        `);
+      }
+    });
+  }
+
+  /** The latest completed read of each book, the one whose rating is the book's. */
+  private latestCompletedReadIds(userId: number, bookIds: number[]): SQL {
+    return sql`
+      select distinct on (ra.book_id) ra.id from ${schema.readingAttempts} ra
+      where ra.user_id = ${userId} and ra.book_id in (${sql.join(
+        bookIds.map((bookId) => sql`${bookId}`),
+        sql`, `,
+      )})
+        and ra.outcome = 'completed' and ra.deleted_at is null
+      order by ra.book_id, ra.ended_on desc nulls last, ra.id desc`;
   }
 
   async findTagsByBookIds(bookIds: number[], executor: MetadataReadExecutor = this.db): Promise<Map<number, string[]>> {
@@ -2408,12 +2960,23 @@ export class BookRepository {
     fields: Partial<typeof bookMetadata.$inferInsert>,
     executor: MetadataUpdateExecutor = this.db,
   ): Promise<void> {
-    const shouldSyncSeries =
-      Object.prototype.hasOwnProperty.call(fields, 'seriesName') || Object.prototype.hasOwnProperty.call(fields, 'seriesIndex');
-    const patch = (await this.seriesIdentity?.resolveMetadataPatch(fields, executor)) ?? fields;
+    if (executor === this.db && Object.prototype.hasOwnProperty.call(fields, 'chapters')) {
+      return this.db.transaction((tx) => this.updateMetadataFields(bookId, fields, tx));
+    }
+    const shouldSyncSeries = touchesSeriesFields(fields);
+    const sortInputsBefore = touchesSortInputs(fields) ? await captureSortInputs(executor, [bookId]) : undefined;
+    const patch = await preserveOutgoingChapters(
+      executor,
+      bookId,
+      (await this.seriesIdentity?.resolveMetadataPatch(withIssueDetails(fields), executor, { bookIds: [bookId] })) ?? fields,
+      fields.chaptersSource !== 'manual',
+    );
     await executor.update(bookMetadata).set(patch).where(eq(bookMetadata.bookId, bookId));
+    if (sortInputsBefore) await refreshSortTitlesForBooks(executor, [bookId], sortInputsBefore);
     if (shouldSyncSeries) {
       await this.seriesMemberships?.syncPrimaryFromMetadata(bookId, executor);
+    } else if (touchesPublishedDate(fields)) {
+      await this.seriesMemberships?.syncOrderDates([bookId], executor);
     }
     await executor.update(books).set({ updatedAt: new Date() }).where(eq(books.id, bookId));
   }
@@ -2460,14 +3023,33 @@ export class BookRepository {
     executor: MetadataUpdateExecutor = this.db,
   ): Promise<void> {
     if (bookIds.length === 0) return;
-    const shouldSyncSeries =
-      Object.prototype.hasOwnProperty.call(fields, 'seriesName') || Object.prototype.hasOwnProperty.call(fields, 'seriesIndex');
-    const patch = (await this.seriesIdentity?.resolveMetadataPatch(fields, executor)) ?? fields;
+    const shouldSyncSeries = touchesSeriesFields(fields);
+    const sortInputsBefore = touchesSortInputs(fields) ? await captureSortInputs(executor, bookIds) : undefined;
+    const patch = (await this.seriesIdentity?.resolveMetadataPatch(withIssueDetails(fields), executor, { bookIds })) ?? fields;
     await executor.update(bookMetadata).set(patch).where(inArray(bookMetadata.bookId, bookIds));
+    if (sortInputsBefore) await refreshSortTitlesForBooks(executor, bookIds, sortInputsBefore);
     if (shouldSyncSeries) {
       await this.seriesMemberships?.syncPrimaryFromMetadataForBooks(bookIds, executor);
+    } else if (touchesPublishedDate(fields)) {
+      await this.seriesMemberships?.syncOrderDates(bookIds, executor);
     }
     await executor.update(books).set({ updatedAt: new Date() }).where(inArray(books.id, bookIds));
+  }
+
+  /** Sets a manual Sort Title, or with null or blank returns the book to an automatic one. */
+  async setSortTitleOverride(bookId: number, value: string | null | undefined, executor: MetadataUpdateExecutor = this.db): Promise<void> {
+    await setSortTitleOverride(executor, bookId, value);
+  }
+
+  /** For edits that change what a book lists (authors, genres, tags, narrators) without writing a metadata column. */
+  async touchUpdatedAt(bookIds: readonly number[], executor: MetadataUpdateExecutor = this.db): Promise<void> {
+    const uniqueIds = [...new Set(bookIds)];
+    if (uniqueIds.length === 0) return;
+
+    const updatedAt = new Date();
+    for (const ids of chunk(uniqueIds, 1000)) {
+      await executor.update(books).set({ updatedAt }).where(inArray(books.id, ids));
+    }
   }
 
   async upsertProgress(
@@ -2492,7 +3074,8 @@ export class BookRepository {
     narration?: { percentage: number; updatedAt: Date } | null,
     /** Set when this write moved the text position, so clients can tell which one is fresher. */
     textUpdatedAt?: Date | null,
-  ) {
+    editedAt?: Date,
+  ): Promise<boolean> {
     const now = new Date();
     const normalizedKoboLocationSource = this.normalizeKoboLocationPart(koboLocationSource);
     const normalizedKoboLocationType = this.normalizeKoboLocationPart(koboLocationType);
@@ -2510,7 +3093,8 @@ export class BookRepository {
       ...(mediaOverlayFragment !== undefined ? { mediaOverlayFragment } : {}),
       ...(mediaOverlaySectionIndex !== undefined ? { mediaOverlaySectionIndex } : {}),
     };
-    await this.db
+    const positionStamp = narration ? readingProgress.narrationUpdatedAt : readingProgress.textUpdatedAt;
+    const upsert = this.db
       .insert(readingProgress)
       .values({
         userId,
@@ -2532,6 +3116,10 @@ export class BookRepository {
       })
       .onConflictDoUpdate({
         target: [readingProgress.bookFileId, readingProgress.userId],
+        // Clients get milliseconds through JSON, including for older rows stamped by Postgres.
+        setWhere: editedAt
+          ? sql`extract(epoch from date_trunc('milliseconds', greatest(${readingProgress.updatedAt}, ${positionStamp}))) * 1000 <= ${editedAt.getTime()}`
+          : undefined,
         set: {
           cfi,
           pageNumber,
@@ -2550,10 +3138,18 @@ export class BookRepository {
         },
       });
 
+    if (editedAt) {
+      const rows = await upsert.returning({ fileId: readingProgress.bookFileId });
+      if (rows.length === 0) return false;
+    } else {
+      await upsert;
+    }
+
     // Reading in BookOrbit is fresher intent than the reset that came before it, and it is
     // the way out for a device that never pulls and would otherwise have every push held
     // back indefinitely.
     await this.db.delete(koreaderProgressResets).where(and(eq(koreaderProgressResets.userId, userId), eq(koreaderProgressResets.bookFileId, fileId)));
+    return true;
   }
 
   async upsertSyncedEpubProgressIfNewer(params: {
@@ -2958,7 +3554,7 @@ export class BookRepository {
   private normalizeKoreaderProgress(value: string | null | undefined): string | null {
     if (typeof value !== 'string') return null;
     const trimmed = value.trim();
-    return trimmed.startsWith('/body/DocFragment[') ? trimmed : null;
+    return /^\/body(?:\[1\])?\/DocFragment\[/.test(trimmed) ? trimmed : null;
   }
 
   private asJsonObj(value: unknown): JsonObj | null {

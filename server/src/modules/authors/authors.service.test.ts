@@ -43,6 +43,8 @@ describe('AuthorsService', () => {
     findById: vi.fn(),
     findBookIdsPage: vi.fn(),
     buildBooksWhere: vi.fn(),
+    buildBookOrderBy: vi.fn(),
+    buildVisibleBooksWhere: vi.fn(),
     updateAuthorById: vi.fn(),
     findVisibleAuthorIds: vi.fn(),
     countDistinctBooks: vi.fn(),
@@ -59,11 +61,13 @@ describe('AuthorsService', () => {
   const bookReadService = {
     findCardsByBookIds: vi.fn(),
     findCardsCollapsed: vi.fn(),
-    countWhere: vi.fn(),
+    findCardsLinkCollapsed: vi.fn(),
+    attachCardLinks: vi.fn(),
+    attachCardGuides: vi.fn(),
+    countBooksAndWorks: vi.fn(),
   };
 
   const libraryService = {
-    findAll: vi.fn(),
     findAccessibleLibraryIds: vi.fn(),
     findEditableLibraryIds: vi.fn(),
   };
@@ -71,7 +75,6 @@ describe('AuthorsService', () => {
   const authorMetadataFetchService = {
     listProviders: vi.fn(),
     search: vi.fn(),
-    lookupById: vi.fn(),
     lookupByIdDetailed: vi.fn(),
     stream: vi.fn(),
     quickSearch: vi.fn(),
@@ -103,6 +106,9 @@ describe('AuthorsService', () => {
   const metadataScoreService = {
     calculateAndSaveMany: vi.fn(),
   };
+  const bookChanges = { notify: vi.fn() };
+  const userPreferences = { getTitleOrderMode: vi.fn() };
+  const coverStore = { enrichCardFaces: vi.fn(), versionsFor: vi.fn() };
 
   let service: AuthorsService;
 
@@ -118,9 +124,13 @@ describe('AuthorsService', () => {
       enrichmentExecutor as any,
       enrichmentOrchestrator as any,
       metadataScoreService as any,
-      { enrichCardFaces: vi.fn().mockResolvedValue(undefined) } as any,
+      coverStore as any,
+      bookChanges as any,
+      userPreferences as any,
     );
-    libraryService.findAll.mockResolvedValue([{ id: 1 }, { id: 2 }]);
+    userPreferences.getTitleOrderMode.mockResolvedValue('library');
+    coverStore.enrichCardFaces.mockResolvedValue(undefined);
+    coverStore.versionsFor.mockResolvedValue(new Map());
     libraryService.findAccessibleLibraryIds.mockResolvedValue([1, 2]);
     libraryService.findEditableLibraryIds.mockResolvedValue([1, 2]);
     authorImageStorage.getThumbnailUrlIfExists.mockResolvedValue(null);
@@ -344,7 +354,7 @@ describe('AuthorsService', () => {
   });
 
   it('findAll returns an empty page when user has no accessible libraries', async () => {
-    libraryService.findAll.mockResolvedValue([]);
+    libraryService.findAccessibleLibraryIds.mockResolvedValue([]);
 
     const page = await service.findAll(reqUser(), {});
 
@@ -392,12 +402,50 @@ describe('AuthorsService', () => {
     );
   });
 
+  describe('findAll cover versions', () => {
+    const author = (id: number, coverBookId: number | null) => ({
+      id,
+      name: `Author ${id}`,
+      sortName: null,
+      description: null,
+      bookCount: 1,
+      lastAddedAt: null,
+      coverBookId,
+    });
+
+    it('names the cover version of each author cover book, in one lookup for the page', async () => {
+      authorsRepo.findPage.mockResolvedValue({ items: [author(1, 11), author(2, 12), author(3, null)], total: 3, page: 0, size: 50 });
+      coverStore.versionsFor.mockResolvedValue(
+        new Map([
+          [11, 'ebook:2026-12-06T00:00:00.000Z:-'],
+          [12, 'legacy:2026-01-01T00:00:00.000Z'],
+        ]),
+      );
+
+      const page = await service.findAll(reqUser(), {});
+
+      expect(coverStore.versionsFor).toHaveBeenCalledTimes(1);
+      expect(coverStore.versionsFor).toHaveBeenCalledWith([11, 12]);
+      expect(page.items.map((item) => item.coverVersion)).toEqual(['ebook:2026-12-06T00:00:00.000Z:-', 'legacy:2026-01-01T00:00:00.000Z', undefined]);
+      expect(page.items.map((item) => item.coverBookId)).toEqual([11, 12, null]);
+    });
+
+    it('leaves the version out for a cover book the cover store cannot resolve', async () => {
+      authorsRepo.findPage.mockResolvedValue({ items: [author(1, 11)], total: 1, page: 0, size: 50 });
+
+      const page = await service.findAll(reqUser(), {});
+
+      expect(page.items[0]).not.toHaveProperty('coverVersion');
+      expect(page.items[0]!.coverBookId).toBe(11);
+    });
+  });
+
   it('findAll rejects excessively deep offsets', async () => {
     await expect(service.findAll(reqUser(), { page: 2_000_000, size: 100 })).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('findBooks returns empty page when user has no accessible libraries', async () => {
-    libraryService.findAll.mockResolvedValue([]);
+    libraryService.findAccessibleLibraryIds.mockResolvedValue([]);
 
     const page = await service.findBooks(reqUser(), 99, {});
 
@@ -445,7 +493,7 @@ describe('AuthorsService', () => {
       };
     }
 
-    function emptyCollapsedResult(rows: ReturnType<typeof collapsedRow>[], total: number, bookTotal = total) {
+    function emptyCollapsedResult(rows: ReturnType<typeof collapsedRow>[], total: number, bookTotal = total, workTotal = bookTotal) {
       return {
         rows,
         authorRows: [],
@@ -457,6 +505,7 @@ describe('AuthorsService', () => {
         narratorRows: [],
         seriesMembershipRows: [],
         total,
+        workTotal,
         bookTotal,
       };
     }
@@ -478,6 +527,18 @@ describe('AuthorsService', () => {
       expect(result.items[0]!.collapsedSeries).toEqual(expect.objectContaining({ bookCount: 41 }));
     });
 
+    it('marks the cards of a collapsed page with the story guide lookup', async () => {
+      bookReadService.findCardsCollapsed.mockResolvedValue(emptyCollapsedResult([collapsedRow(1, 'Discworld', 1)], 1));
+      bookReadService.attachCardGuides.mockImplementationOnce((cards: Array<{ hasStoryGuide?: true }>) => {
+        cards[0]!.hasStoryGuide = true;
+        return Promise.resolve();
+      });
+
+      const result = await service.findBooks(reqUser(), 10, { collapseSeries: true });
+
+      expect(result.items[0]!.hasStoryGuide).toBe(true);
+    });
+
     it('reports rows as total and books as bookTotal', async () => {
       bookReadService.findCardsCollapsed.mockResolvedValue(emptyCollapsedResult([collapsedRow(1, 'Discworld', 41)], 30, 200));
 
@@ -487,13 +548,24 @@ describe('AuthorsService', () => {
       expect(result.bookTotal).toBe(200);
     });
 
+    it('reports the works behind the rows only when linked editions fold too', async () => {
+      bookReadService.findCardsCollapsed.mockResolvedValue(emptyCollapsedResult([], 30, 200, 180));
+
+      await expect(service.findBooks(reqUser(), 10, { collapseSeries: true, collapseLinked: true })).resolves.toMatchObject({
+        total: 30,
+        bookTotal: 200,
+        workTotal: 180,
+      });
+      await expect(service.findBooks(reqUser(), 10, { collapseSeries: true })).resolves.not.toHaveProperty('workTotal');
+    });
+
     it('uses counts returned with the collapsed rows without a second query', async () => {
       bookReadService.findCardsCollapsed.mockResolvedValue(emptyCollapsedResult([], 30, 200));
 
       const result = await service.findBooks(reqUser(), 10, { collapseSeries: true, page: 20 });
 
       expect(result).toEqual({ items: [], total: 30, bookTotal: 200, page: 20, size: 50 });
-      expect(bookReadService.countWhere).not.toHaveBeenCalled();
+      expect(bookReadService.countBooksAndWorks).not.toHaveBeenCalled();
     });
 
     it('maps the author sort onto the collapsed sort spec', async () => {
@@ -508,7 +580,7 @@ describe('AuthorsService', () => {
 
     it('scopes the collapsed query by author id, libraries, and content filters', async () => {
       bookReadService.findCardsCollapsed.mockResolvedValue(emptyCollapsedResult([], 0));
-      libraryService.findAll.mockResolvedValue([{ id: 3 }]);
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([3]);
 
       await service.findBooks({ ...reqUser(), contentFilters: EMPTY_CONTENT_FILTER_RULES }, 10, { collapseSeries: true });
 
@@ -531,6 +603,35 @@ describe('AuthorsService', () => {
     });
   });
 
+  describe('findBooks with collapseLinked alone', () => {
+    it('marks the cards of the folded page with the story guide lookup', async () => {
+      authorsRepo.findById.mockResolvedValue({ id: 10, name: 'Author', bookCount: 2 });
+      authorsRepo.buildBooksWhere.mockReturnValue({ fake: 'where' });
+      bookReadService.findCardsLinkCollapsed.mockResolvedValue({
+        rows: [makeBookRow(1, 'A')],
+        authorRows: [],
+        fileRows: [],
+        genreRows: [],
+        progressRows: [],
+        statusRows: [],
+        narratorRows: [],
+        tagRows: [],
+        seriesMembershipRows: [],
+        total: 1,
+        bookTotal: 2,
+      });
+      bookReadService.attachCardGuides.mockImplementationOnce((cards: Array<{ hasStoryGuide?: true }>) => {
+        cards[0]!.hasStoryGuide = true;
+        return Promise.resolve();
+      });
+
+      const result = await service.findBooks(reqUser(), 10, { collapseLinked: true });
+
+      expect(bookReadService.attachCardGuides).toHaveBeenCalledOnce();
+      expect(result.items[0]!.hasStoryGuide).toBe(true);
+    });
+  });
+
   it('findBooks passes sort, order, size, and libraryId to findBookIdsPage', async () => {
     authorsRepo.findById.mockResolvedValue({ id: 10, name: 'Author', bookCount: 3 });
     authorsRepo.findBookIdsPage.mockResolvedValue({ bookIds: [], total: 0, page: 0, size: 10 });
@@ -548,6 +649,55 @@ describe('AuthorsService', () => {
         contentFilters: undefined,
       }),
     );
+  });
+
+  describe("title order of an author's books", () => {
+    beforeEach(() => {
+      authorsRepo.findById.mockResolvedValue({ id: 10, name: 'Author', bookCount: 3 });
+      authorsRepo.findBookIdsPage.mockResolvedValue({ bookIds: [], total: 0, page: 0, size: 50 });
+      authorsRepo.buildBooksWhere.mockReturnValue({ fake: 'where' });
+      authorsRepo.buildBookOrderBy.mockReturnValue([]);
+      bookReadService.findCardsLinkCollapsed.mockResolvedValue({
+        rows: [],
+        authorRows: [],
+        fileRows: [],
+        genreRows: [],
+        progressRows: [],
+        statusRows: [],
+        narratorRows: [],
+        tagRows: [],
+        seriesMembershipRows: [],
+        total: 0,
+        bookTotal: 0,
+      });
+    });
+
+    it.each(['library', 'original'] as const)('hands the reader %s order to a flat title sort', async (mode) => {
+      userPreferences.getTitleOrderMode.mockResolvedValue(mode);
+
+      await service.findBooks(reqUser(7), 10, { sort: 'title' });
+
+      expect(userPreferences.getTitleOrderMode).toHaveBeenCalledWith(7);
+      expect(authorsRepo.findBookIdsPage).toHaveBeenCalledWith(expect.objectContaining({ sort: 'title', titleOrder: mode }));
+    });
+
+    it('hands the reader order to the sort of a list that folds linked editions', async () => {
+      userPreferences.getTitleOrderMode.mockResolvedValue('original');
+
+      await service.findBooks(reqUser(), 10, { sort: 'title', order: 'asc', collapseLinked: true });
+
+      expect(authorsRepo.buildBookOrderBy).toHaveBeenCalledWith('title', 'asc', 'original');
+    });
+
+    it('reads no preference for the sorts the mode does not touch', async () => {
+      await service.findBooks(reqUser(), 10, { sort: 'publishedYear' });
+      await service.findBooks(reqUser(), 10, {});
+      await service.findBooks(reqUser(), 10, { collapseLinked: true });
+
+      expect(userPreferences.getTitleOrderMode).not.toHaveBeenCalled();
+      expect(authorsRepo.findBookIdsPage.mock.calls[0]![0]).not.toHaveProperty('titleOrder');
+      expect(authorsRepo.buildBookOrderBy).toHaveBeenCalledWith('addedAt', 'desc', undefined);
+    });
   });
 
   it('findBooks assembles and returns books in bookIds page order', async () => {
@@ -571,6 +721,32 @@ describe('AuthorsService', () => {
     expect(bookReadService.findCardsByBookIds).toHaveBeenCalledWith([3, 1, 2], 7);
     expect(result.total).toBe(3);
     expect(result.items.map((b) => b.id)).toEqual([3, 1, 2]);
+  });
+
+  it('findBooks marks the books that have a story guide, whichever page they come on', async () => {
+    authorsRepo.findById.mockResolvedValue({ id: 5, name: 'Author', bookCount: 2 });
+    authorsRepo.findBookIdsPage.mockResolvedValue({ bookIds: [1, 2], total: 2, page: 0, size: 50 });
+    bookReadService.findCardsByBookIds.mockResolvedValue({
+      rows: [makeBookRow(1, 'A'), makeBookRow(2, 'B')],
+      authorRows: [],
+      fileRows: [],
+      genreRows: [],
+      progressRows: [],
+      statusRows: [],
+      narratorRows: [],
+      tagRows: [],
+      seriesMembershipRows: [],
+      total: 2,
+    });
+    bookReadService.attachCardGuides.mockImplementationOnce((cards: Array<{ id: number; hasStoryGuide?: true }>) => {
+      for (const card of cards) if (card.id === 2) card.hasStoryGuide = true;
+      return Promise.resolve();
+    });
+
+    const result = await service.findBooks(reqUser(), 5, {});
+
+    expect(bookReadService.attachCardGuides).toHaveBeenCalledOnce();
+    expect(result.items.map((card) => card.hasStoryGuide)).toEqual([undefined, true]);
   });
 
   it('findBooks preserves per-user status and all card enrichments', async () => {
@@ -653,7 +829,7 @@ describe('AuthorsService', () => {
   });
 
   it('findBooks scopes results to user-accessible libraries only', async () => {
-    libraryService.findAll.mockResolvedValue([{ id: 3 }]);
+    libraryService.findAccessibleLibraryIds.mockResolvedValue([3]);
     authorsRepo.findById.mockResolvedValue({ id: 8, name: 'Author', bookCount: 2 });
     authorsRepo.findBookIdsPage.mockResolvedValue({ bookIds: [], total: 0, page: 0, size: 50 });
 
@@ -737,21 +913,39 @@ describe('AuthorsService', () => {
   });
 
   it('lookupMetadata forwards provider key and id', async () => {
-    authorMetadataFetchService.lookupById.mockResolvedValue({ provider: 'audnexus', providerId: 'A1', name: 'John Smith' });
+    authorMetadataFetchService.lookupByIdDetailed.mockResolvedValue({
+      candidate: { provider: 'audnexus', providerId: 'A1', name: 'John Smith' },
+      failure: null,
+    });
 
     await expect(service.lookupMetadata({ provider: 'audnexus', id: 'A1', region: 'ca' })).resolves.toEqual({
       provider: 'audnexus',
       providerId: 'A1',
       name: 'John Smith',
     });
-    expect(authorMetadataFetchService.lookupById).toHaveBeenCalledWith('audnexus', 'A1', 'ca', {
+    expect(authorMetadataFetchService.lookupByIdDetailed).toHaveBeenCalledWith('audnexus', 'A1', 'ca', {
       directive: { policy: 'default', allowFallback: true },
     });
 
     await service.lookupMetadata({ provider: 'audnexus', id: 'A1', cache: 'refresh' });
-    expect(authorMetadataFetchService.lookupById).toHaveBeenLastCalledWith('audnexus', 'A1', undefined, {
+    expect(authorMetadataFetchService.lookupByIdDetailed).toHaveBeenLastCalledWith('audnexus', 'A1', undefined, {
       directive: { policy: 'refresh', allowFallback: true },
     });
+  });
+
+  it('lookupMetadata reports a provider challenge as unavailable', async () => {
+    authorMetadataFetchService.lookupByIdDetailed.mockResolvedValue({ candidate: null, failure: { httpStatus: 202 } });
+
+    await expect(service.lookupMetadata({ provider: 'goodreads', id: '933601' })).rejects.toMatchObject({
+      status: 503,
+      response: { errorCode: 'AUTHOR_METADATA_PROVIDER_UNAVAILABLE' },
+    });
+  });
+
+  it.each([null, { httpStatus: 404 }])('lookupMetadata returns null for a missing author with failure %j', async (failure) => {
+    authorMetadataFetchService.lookupByIdDetailed.mockResolvedValue({ candidate: null, failure });
+
+    await expect(service.lookupMetadata({ provider: 'goodreads', id: '999999999' })).resolves.toBeNull();
   });
 
   it('streamMetadata proxies through provider stream options', () => {
@@ -806,8 +1000,17 @@ describe('AuthorsService', () => {
       authorsRepo.findById.mockResolvedValue({ id: 32, name: 'John Reid', sortName: null, description: null, bookCount: 3, lastAddedAt: null });
     });
 
+    it('update reports changed books only for the fields a smart scope can ask about', async () => {
+      await service.update(reqUser(), 32, { website: 'https://johnreid.example' });
+      expect(bookChanges.notify).not.toHaveBeenCalled();
+
+      await service.update(reqUser(), 32, { gender: null });
+      expect(bookChanges.notify).toHaveBeenCalledExactlyOnceWith({ everyone: true });
+    });
+
     it('update writes facts, takes the year from a full date and tidies lists', async () => {
       await service.update(reqUser(), 32, {
+        gender: 'female',
         website: '  https://johnreid.example  ',
         birthDate: '1965-03-14',
         birthYear: 1900,
@@ -817,6 +1020,7 @@ describe('AuthorsService', () => {
       });
 
       expect(authorsRepo.updateAuthorById).toHaveBeenCalledWith(32, {
+        gender: 'female',
         website: 'https://johnreid.example',
         birthDate: '1965-03-14',
         birthYear: 1965,
@@ -829,9 +1033,10 @@ describe('AuthorsService', () => {
     });
 
     it('update clears facts sent as null and keeps a year sent beside a cleared date', async () => {
-      await service.update(reqUser(), 32, { website: null, birthDate: null, birthYear: 1965, deathDate: null, genres: null });
+      await service.update(reqUser(), 32, { gender: null, website: null, birthDate: null, birthYear: 1965, deathDate: null, genres: null });
 
       expect(authorsRepo.updateAuthorById).toHaveBeenCalledWith(32, {
+        gender: null,
         website: null,
         birthDate: null,
         birthYear: 1965,
@@ -1043,118 +1248,119 @@ describe('AuthorsService', () => {
     expect(result).toEqual(expect.objectContaining({ id: 42, imageUrl: null }));
   });
 
-  it('bulkRefreshMetadata returns zero counters for empty input', async () => {
-    await expect(service.bulkRefreshMetadata([], reqUser())).resolves.toEqual({
-      processed: 0,
-      failed: 0,
-      updated: 0,
-    });
-  });
-
-  it('bulkRefreshMetadata stops iterating when progress callback throws', async () => {
-    authorsRepo.findVisibleAuthorIds.mockResolvedValue([1, 2]);
-    authorsRepo.findRelatedLibraryIds.mockResolvedValue([1]);
-    authorImageStorage.getThumbnailUrlIfExists.mockResolvedValue('https://cdn.example.com/1-thumb.jpg');
-    vi.spyOn(service as any, 'refreshEnrichmentInternal').mockResolvedValue({
-      descriptionUpdated: true,
-      imageUpdated: true,
-      provider: 'audnexus',
-    });
-
-    const progress = vi.fn(() => {
-      throw new Error('client disconnected');
-    });
-
-    const result = await service.bulkRefreshMetadata([1, 2], reqUser(), progress);
-
-    expect(result).toEqual({ processed: 1, failed: 0, updated: 1 });
-    expect(progress).toHaveBeenCalledTimes(1);
-  });
-
-  it('bulkRefreshMetadata deduplicates ids and continues after per-item failures', async () => {
-    authorsRepo.findVisibleAuthorIds.mockResolvedValue([1, 2]);
-    authorsRepo.findRelatedLibraryIds.mockResolvedValue([1]);
-    vi.spyOn(service as any, 'refreshEnrichmentInternal')
-      .mockRejectedValueOnce(new Error('provider timeout'))
-      .mockResolvedValueOnce({
-        descriptionUpdated: false,
-        imageUpdated: true,
-        provider: 'audnexus',
-      });
-    vi.spyOn(service as any, 'sleep').mockResolvedValue(undefined);
-    authorImageStorage.getThumbnailUrlIfExists.mockResolvedValue('https://cdn.example.com/2-thumb.jpg');
-
-    const progress = vi.fn();
-    const result = await service.bulkRefreshMetadata([1, 1, 2], reqUser(), progress);
-
-    expect(result).toEqual({ processed: 2, failed: 1, updated: 1 });
-    expect(progress).toHaveBeenCalledTimes(2);
-  });
-
-  describe('bulkRefreshMetadata metadata cache', () => {
-    function doneResult(outboundRequests: number) {
-      return { kind: 'done', provider: 'audnexus', descriptionUpdated: true, imageUpdated: false, outboundRequests, cacheServed: [] };
+  describe('bulk refresh', () => {
+    function doneResult(outboundRequests: number, imageUpdated = false) {
+      return { kind: 'done', provider: 'audnexus', descriptionUpdated: true, imageUpdated, outboundRequests, cacheServed: [] };
     }
 
-    beforeEach(() => {
-      authorsRepo.findVisibleAuthorIds.mockResolvedValue([1, 2, 3]);
+    it('authorizes a selection before the run, without duplicates', async () => {
+      authorsRepo.findVisibleAuthorIds.mockResolvedValue([1, 2]);
       authorsRepo.findRelatedLibraryIds.mockResolvedValue([1]);
+
+      await expect(service.authorizeBulkRefresh(reqUser(), [1, 1, 2])).resolves.toEqual([1, 2]);
+      expect(authorsRepo.findVisibleAuthorIds).toHaveBeenCalledWith([1, 2], [1, 2]);
     });
 
-    it('uses the cache with fallback by default', async () => {
+    it('answers an empty selection without a query', async () => {
+      await expect(service.authorizeBulkRefresh(reqUser(), [])).resolves.toEqual([]);
+      expect(authorsRepo.findVisibleAuthorIds).not.toHaveBeenCalled();
+    });
+
+    it('refuses a selection with an author in a library the user cannot edit', async () => {
       authorsRepo.findVisibleAuthorIds.mockResolvedValue([1]);
+      authorsRepo.findRelatedLibraryIds.mockResolvedValue([3]);
+
+      await expect(service.authorizeBulkRefresh(reqUser(), [1])).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('refuses a selection with an author the user cannot see', async () => {
+      authorsRepo.findVisibleAuthorIds.mockResolvedValue([1]);
+      authorsRepo.findRelatedLibraryIds.mockResolvedValue([1]);
+
+      await expect(service.authorizeBulkRefresh(reqUser(), [1, 2])).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('checks one author against the scope as the run reaches it', async () => {
+      const scope = await service.bulkRefreshScope(reqUser());
+      expect(scope).toEqual({ libraryIds: [1, 2], editableLibraryIds: new Set([1, 2]) });
+
+      authorsRepo.findVisibleAuthorIds.mockResolvedValueOnce([]);
+      authorsRepo.findRelatedLibraryIds.mockResolvedValueOnce([]);
+      await expect(service.bulkRefreshItemAccess(9, scope)).resolves.toBe('not-found');
+
+      authorsRepo.findVisibleAuthorIds.mockResolvedValueOnce([9]);
+      authorsRepo.findRelatedLibraryIds.mockResolvedValueOnce([1, 3]);
+      await expect(service.bulkRefreshItemAccess(9, scope)).resolves.toBe('no-access');
+
+      authorsRepo.findVisibleAuthorIds.mockResolvedValueOnce([9]);
+      authorsRepo.findRelatedLibraryIds.mockResolvedValueOnce([2]);
+      await expect(service.bulkRefreshItemAccess(9, scope)).resolves.toBe('ok');
+      expect(authorsRepo.findVisibleAuthorIds).toHaveBeenLastCalledWith([9], [1, 2]);
+    });
+
+    it('refreshes one author with the cache and fallback by default', async () => {
       enrichmentExecutor.execute.mockResolvedValue(doneResult(1));
-      vi.spyOn(service as any, 'sleep').mockResolvedValue(undefined);
 
-      await service.bulkRefreshMetadata([1], reqUser());
-
+      await expect(service.refreshAuthorForBulk(1, false, 7)).resolves.toEqual({
+        kind: 'refreshed',
+        updated: true,
+        imageUpdated: false,
+        imageUrl: undefined,
+        outboundRequests: 1,
+      });
       expect(enrichmentExecutor.execute).toHaveBeenCalledWith(expect.objectContaining({ authorId: 1 }), { policy: 'default', allowFallback: true });
+      expect(authorImageStorage.getThumbnailUrlIfExists).not.toHaveBeenCalled();
     });
 
-    it('goes live with fallback when asked to ignore the cache', async () => {
-      authorsRepo.findVisibleAuthorIds.mockResolvedValue([1]);
-      enrichmentExecutor.execute.mockResolvedValue(doneResult(1));
-      vi.spyOn(service as any, 'sleep').mockResolvedValue(undefined);
+    it('goes live with fallback when asked to ignore the cache, and reads the new thumbnail', async () => {
+      enrichmentExecutor.execute.mockResolvedValue(doneResult(2, true));
+      authorImageStorage.getThumbnailUrlIfExists.mockResolvedValue('https://cdn.example.com/1-thumb.jpg');
 
-      await service.bulkRefreshMetadata([1], reqUser(), undefined, { ignoreCache: true });
-
+      await expect(service.refreshAuthorForBulk(1, true, 7)).resolves.toEqual(
+        expect.objectContaining({ kind: 'refreshed', imageUpdated: true, imageUrl: 'https://cdn.example.com/1-thumb.jpg' }),
+      );
       expect(enrichmentExecutor.execute).toHaveBeenCalledWith(expect.objectContaining({ authorId: 1 }), { policy: 'refresh', allowFallback: true });
     });
 
-    it('only yields between items that made no outbound requests', async () => {
-      enrichmentExecutor.execute.mockResolvedValueOnce(doneResult(0)).mockResolvedValueOnce(doneResult(3)).mockResolvedValueOnce(doneResult(0));
-      const sleep = vi.spyOn(service as any, 'sleep').mockResolvedValue(undefined);
+    it('reports a provider failure instead of throwing', async () => {
+      enrichmentExecutor.execute.mockResolvedValue({
+        kind: 'failed',
+        message: 'down',
+        provider: 'audnexus',
+        httpStatus: 503,
+        retryAfterMs: null,
+        transient: true,
+        descriptionUpdated: false,
+        imageUpdated: false,
+        outboundRequests: 0,
+        cacheServed: [],
+      });
 
-      await service.bulkRefreshMetadata([1, 2, 3], reqUser());
-
-      expect(sleep).toHaveBeenCalledTimes(2);
-      expect(sleep).toHaveBeenNthCalledWith(1, 100);
-      const providerDelay = sleep.mock.calls[1]![0] as number;
-      expect(providerDelay).toBeGreaterThanOrEqual(250);
-      expect(providerDelay).toBeLessThanOrEqual(1_000);
+      await expect(service.refreshAuthorForBulk(1, false, 7)).resolves.toEqual({
+        kind: 'failed',
+        error: 'Author enrichment failed for provider audnexus: down',
+      });
     });
 
-    it('keeps the provider delay after a failed item', async () => {
-      authorsRepo.findVisibleAuthorIds.mockResolvedValue([1, 2]);
-      enrichmentExecutor.execute
-        .mockResolvedValueOnce({
-          kind: 'failed',
-          message: 'down',
-          provider: 'audnexus',
-          httpStatus: 503,
-          retryAfterMs: null,
-          transient: true,
-          descriptionUpdated: false,
-          imageUpdated: false,
-          outboundRequests: 0,
-          cacheServed: [],
-        })
-        .mockResolvedValueOnce(doneResult(0));
+    it('reports an author deleted since the check as not found', async () => {
+      enrichmentExecutor.execute.mockResolvedValue({ kind: 'skipped', reason: 'author_not_found' });
+
+      await expect(service.refreshAuthorForBulk(1, false, 7)).resolves.toEqual({ kind: 'not-found' });
+    });
+
+    it('only yields after an author served from the cache, and waits the provider delay otherwise', async () => {
       const sleep = vi.spyOn(service as any, 'sleep').mockResolvedValue(undefined);
 
-      await service.bulkRefreshMetadata([1, 2], reqUser());
+      await service.pauseBetweenBulkAuthors(0);
+      await service.pauseBetweenBulkAuthors(3);
+      await service.pauseBetweenBulkAuthors(undefined);
 
-      expect((sleep.mock.calls[0]![0] as number) >= 250).toBe(true);
+      expect(sleep).toHaveBeenNthCalledWith(1, 100);
+      for (const call of [1, 2]) {
+        const delay = sleep.mock.calls[call]![0] as number;
+        expect(delay).toBeGreaterThanOrEqual(250);
+        expect(delay).toBeLessThanOrEqual(1_000);
+      }
     });
   });
 
@@ -1207,7 +1413,6 @@ describe('AuthorsService', () => {
     });
 
     it('returns an empty rail when the user has no accessible libraries', async () => {
-      libraryService.findAll.mockResolvedValue([]);
       libraryService.findAccessibleLibraryIds.mockResolvedValue([]);
 
       const response = await service.findJumpBuckets(reqUser(), {});

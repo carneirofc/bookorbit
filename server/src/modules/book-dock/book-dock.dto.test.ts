@@ -5,6 +5,7 @@ import { validate } from 'class-validator';
 import { ValidationPipe } from '@nestjs/common';
 
 import { BulkEditBookDockDto, BulkSetTargetDto, FinalizeBookDockDto, UpdateBookDockFileDto } from './dto';
+import { toBookDockFilter } from './dto/book-dock-filter';
 import { ListBookDockFilesDto } from './dto/list-book-dock-files.dto';
 import { normalizeBookDockMetadata } from './book-dock-metadata.utils';
 
@@ -32,10 +33,60 @@ describe('BookDock DTO validation', () => {
     expect((await errorsFor(ListBookDockFilesDto, { limit: 200 })).length).toBeGreaterThan(0);
   });
 
+  it('takes a dock filter of unsorted or a dock id, on the list and on bulk actions', async () => {
+    for (const dock of ['unsorted', '7', '999999999']) {
+      expect(await errorsFor(ListBookDockFilesDto, { dock })).toEqual([]);
+      expect(await errorsFor(BulkSetTargetDto, { dock, selectAll: true })).toEqual([]);
+    }
+    for (const dock of ['Unsorted', '0', '07', '-1', '1234567890', 'all', 7]) {
+      expect((await errorsFor(ListBookDockFilesDto, { dock })).length).toBeGreaterThan(0);
+      expect((await errorsFor(FinalizeBookDockDto, { dock })).length).toBeGreaterThan(0);
+    }
+    expect(toBookDockFilter({ dock: 'unsorted' })).toEqual({ dock: 'unsorted' });
+    expect(toBookDockFilter({ dock: '7' })).toEqual({ dock: 7 });
+    expect(toBookDockFilter({})).toBeUndefined();
+  });
+
+  it('takes a hold filter of held, clear or one hold reason, on the list and on bulk actions', async () => {
+    for (const hold of ['held', 'clear', 'duplicate', 'waiting_for_manager']) {
+      expect(await errorsFor(ListBookDockFilesDto, { hold })).toEqual([]);
+      expect(await errorsFor(FinalizeBookDockDto, { hold, selectAll: true })).toEqual([]);
+    }
+    for (const hold of ['Held', 'any', 'unknown_reason', 1]) {
+      expect((await errorsFor(ListBookDockFilesDto, { hold })).length).toBeGreaterThan(0);
+      expect((await errorsFor(BulkSetTargetDto, { hold })).length).toBeGreaterThan(0);
+    }
+    expect(toBookDockFilter({ hold: 'held' })).toEqual({ hold: 'held' });
+    expect(toBookDockFilter({ dock: '7', hold: 'duplicate' })).toEqual({ dock: 7, hold: 'duplicate' });
+  });
+
   it('FinalizeBookDockDto requires default destination values to be complete pair', async () => {
     expect((await errorsFor(FinalizeBookDockDto, { defaultLibraryId: 1 })).length).toBeGreaterThan(0);
     expect((await errorsFor(FinalizeBookDockDto, { defaultFolderId: 2 })).length).toBeGreaterThan(0);
     expect((await errorsFor(FinalizeBookDockDto, { defaultLibraryId: 1, defaultFolderId: 2, fileIds: [1, 2] })).length).toBe(0);
+  });
+
+  it('FinalizeBookDockDto rejects a request that selects nothing to finalize', async () => {
+    for (const body of [{}, { fileIds: [] }, { selectAll: false, fileIds: [] }, { readyToFile: true }, { status: 'ready' }]) {
+      expect((await errorsFor(FinalizeBookDockDto, body)).length).toBeGreaterThan(0);
+    }
+    const [error] = await errorsFor(FinalizeBookDockDto, {});
+    expect(error?.constraints?.hasFinalizeSelection).toContain('selectAll');
+
+    expect(await errorsFor(FinalizeBookDockDto, { fileIds: [996, 997] })).toEqual([]);
+    expect(await errorsFor(FinalizeBookDockDto, { selectAll: true, readyToFile: true })).toEqual([]);
+  });
+
+  it('FinalizeBookDockDto accepts an optional existing book to join per override and nothing else in it', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    const check = (overrides: unknown[]) => pipe.transform({ fileIds: [1], overrides }, { type: 'body', metatype: FinalizeBookDockDto });
+
+    await expect(check([{ fileId: 1 }])).resolves.toBeDefined();
+    await expect(check([{ fileId: 1, joinBook: { bookId: 42 } }])).resolves.toMatchObject({ overrides: [{ fileId: 1, joinBook: { bookId: 42 } }] });
+    await expect(check([{ fileId: 1, joinBook: { bookId: 0 } }])).rejects.toThrow();
+    await expect(check([{ fileId: 1, joinBook: { bookId: '42x' } }])).rejects.toThrow();
+    await expect(check([{ fileId: 1, joinBook: 42 }])).rejects.toThrow();
+    await expect(check([{ fileId: 1, joinBook: { bookId: 42, folderPath: '/elsewhere' } }])).rejects.toThrow();
   });
 
   it('UpdateBookDockFileDto allows null destination values but rejects non-integers', async () => {
@@ -76,12 +127,28 @@ describe('BookDock DTO validation', () => {
       ranobedbId: 'ranobedb-id',
       lubimyczytacId: 'lubimyczytac-id',
       aladinId: 'aladin-id',
+      externalProviderIds: { douban: '2567698' },
+      externalProviderLinks: { douban: 'https://book.douban.com/subject/2567698/' },
       comicMetadata: { issueNumber: '1', pencillers: ['Artist'] },
     };
 
     await expect(pipe.transform({ selectedMetadata }, { type: 'body', metatype: UpdateBookDockFileDto, data: undefined })).resolves.toMatchObject({
       selectedMetadata,
     });
+  });
+
+  it('limits provider links to bounded external keys and values and still rejects unknown fields', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    const check = (selectedMetadata: object) => pipe.transform({ selectedMetadata }, { type: 'body', metatype: UpdateBookDockFileDto });
+    for (const externalProviderLinks of [
+      { google: 'https://example.test/' },
+      { douban: 42 },
+      { douban: 'x'.repeat(2049) },
+      Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`provider${i}`, 'https://example.test/'])),
+    ]) {
+      await expect(check({ externalProviderLinks })).rejects.toThrow();
+    }
+    await expect(check({ unknownField: true })).rejects.toThrow();
   });
 
   it('normalizes legacy fetched metadata into a payload accepted by the production validation path', async () => {
@@ -125,6 +192,22 @@ describe('BookDock DTO validation', () => {
     ).toBe(0);
     expect((await errorsFor(BulkSetTargetDto, { fileIds: ['bad'] as never })).length).toBeGreaterThan(0);
     expect((await errorsFor(BulkSetTargetDto, { targetLibraryId: 'bad' })).length).toBeGreaterThan(0);
+  });
+
+  it('takes tags in a single edit and a bulk edit through the production validation path', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+
+    await expect(
+      pipe.transform({ selectedMetadata: { tags: ['type:manga'] } }, { type: 'body', metatype: UpdateBookDockFileDto, data: undefined }),
+    ).resolves.toMatchObject({ selectedMetadata: { tags: ['type:manga'] } });
+    await expect(
+      pipe.transform(
+        { fields: { tags: ['type:manga'] }, enabledFields: ['tags'], mergeArrays: true },
+        { type: 'body', metatype: BulkEditBookDockDto, data: undefined },
+      ),
+    ).resolves.toMatchObject({ fields: { tags: ['type:manga'] } });
+    expect((await errorsFor(UpdateBookDockFileDto, { selectedMetadata: { tags: 'type:manga' } })).length).toBeGreaterThan(0);
+    expect((await errorsFor(UpdateBookDockFileDto, { selectedMetadata: { tags: [7] } })).length).toBeGreaterThan(0);
   });
 
   it('BulkEditBookDockDto requires nested fields and explicit edit controls', async () => {

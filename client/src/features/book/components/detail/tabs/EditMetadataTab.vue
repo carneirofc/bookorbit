@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Check,
@@ -16,12 +16,21 @@ import {
   X,
 } from '@lucide/vue'
 import { toast } from 'vue-sonner'
-import type { BookCommunityRating, BookDetail, BookMetadataLockField, CoverMedium, MetadataProviderInfo, WriteResult } from '@bookorbit/types'
+import type {
+  BookCommunityRating,
+  BookDetail,
+  BookIsbnCandidate,
+  BookMetadataLockField,
+  CoverMedium,
+  MetadataProviderInfo,
+  WriteResult,
+} from '@bookorbit/types'
 import {
   BOOK_FILE_WRITE_FIELD_LABELS,
-  FORMAT_TO_GROUP,
+  BOOK_SORT_TITLE_MAX_LENGTH,
   IDENTIFIER_INPUT_KIND_BY_FIELD,
   getPrimaryBookFile,
+  isKnownMetadataProviderKey,
   isValidSeriesIndex,
   parseSeriesIndex,
   isComicFormat,
@@ -29,12 +38,15 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { api } from '@/lib/api'
+import { registerProviderAppearance } from '@/lib/provider-appearance'
 import { metadataScoreColor } from '@/lib/metadata-score-color'
 import ChipInput from '@/components/ui/ChipInput.vue'
 import IdentifierInput from '@/components/ui/IdentifierInput.vue'
 import CoverEditorPanel from './CoverEditorPanel.vue'
+import IssueDateInput from './IssueDateInput.vue'
 import MetadataSearchDrawer from './MetadataSearchDrawer.vue'
 import MetadataFieldLabel from './MetadataFieldLabel.vue'
+import IsbnCandidatesPopover from './IsbnCandidatesPopover.vue'
 import RichDescriptionEditor from './RichDescriptionEditor.vue'
 import SeriesMembershipEditor from './SeriesMembershipEditor.vue'
 import WriteAndRenameResultPanel from '../WriteAndRenameResultPanel.vue'
@@ -57,7 +69,7 @@ import { diagnosticsFallbackProviders } from '@/features/metadata-cache/lib/meta
 import { filterProviderIdFields, isProviderIdFieldAvailable, isProviderIdFormField } from '@/features/book/lib/provider-id-fields'
 import { formatCommunityRatingLine } from '@/features/book/lib/community-rating'
 import { coverFieldMedium, coverLockField } from '@/features/book/lib/cover-slots'
-import { formatList, formatNumber } from '@/i18n/formatters'
+import { formatLanguageName, formatList, formatNumber } from '@/i18n/formatters'
 import { useMetadataReminders } from '@/features/metadata-reminders/composables/useMetadataReminders'
 import { missingMetadataFields } from '@/features/metadata-reminders/lib/missing-metadata'
 import MetadataReminderSheet from '@/features/metadata-reminders/components/MetadataReminderSheet.vue'
@@ -83,6 +95,7 @@ const DIRECT_PATCH_FIELDS = [
   'authors',
   'genres',
   'publisher',
+  'originalPublishedYear',
   'language',
   'pageCount',
   'seriesName',
@@ -120,7 +133,6 @@ const COMIC_FIELD_MAP = {
 } as const
 
 const primaryFile = computed(() => getPrimaryBookFile(props.book.files))
-const isPrimaryAudio = computed(() => primaryFile.value?.format != null && FORMAT_TO_GROUP[primaryFile.value.format] === 'audio')
 const isPrimaryComic = computed(() => primaryFile.value?.format != null && isComicFormat(primaryFile.value.format))
 const fileWriteStatus = computed(() => props.book.fileWriteStatus ?? null)
 const fileWriteWritableFormats = computed(() => fileWriteStatus.value?.writableFormats ?? [])
@@ -132,6 +144,7 @@ const fileWriteTargetSummary = computed(() => {
   return t('book.detail.editMetadata.formatFilesTarget', { formats: formatWritableFormatList(formats) })
 })
 const fileWriteManualDisabledReasonLabel = computed(() => {
+  if (props.book.libraryReadOnly) return t('library.readOnly.reason')
   if (!primaryFile.value) return t('book.detail.editMetadata.noPrimaryFile')
   switch (fileWriteStatus.value?.reason) {
     case 'no_primary_file':
@@ -156,14 +169,50 @@ const fileWriteManualTooltip = computed(() => {
   return t('book.detail.editMetadata.writeManualTooltip', { fields: fileWriteFieldCountLabel.value, target: fileWriteTargetSummary.value })
 })
 const comicSectionOpen = ref(true)
+const comicFieldsId = useId()
 
 // One source for every text control in this form. Touch targets are 40px on phones and
 // tighten to 32px from `sm` up, where the column layout starts and vertical space is scarce.
 const FIELD_CONTROL_CLASS =
   'w-full h-10 sm:h-8 rounded-lg border border-input bg-background px-3 pr-11 text-sm outline-none focus:ring-1 focus:ring-ring transition-shadow disabled:opacity-50 disabled:cursor-not-allowed'
 const FIELD_CONTROL_MONO_CLASS = `${FIELD_CONTROL_CLASS} font-mono`
+// The lock button sits where a browser draws number spinners, and in a half-width box the
+// spinner would cover the digits of a year.
+const NUMBER_CONTROL_CLASS = '[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none'
 
-const { form, saving, error, isDirty, syncFromBook, reset, save } = useMetadataEditor()
+const {
+  form,
+  sortTitle,
+  supportsSortTitle,
+  editSortTitle,
+  resetSortTitle,
+  saving,
+  error,
+  isDirty,
+  includeAudioMetadata,
+  includeNarrators,
+  isIssue,
+  syncFromBook,
+  reset,
+  save,
+} = useMetadataEditor()
+const showComicDetails = computed(
+  () =>
+    isPrimaryComic.value ||
+    hasComicValues(Object.values(props.book.comicMetadata ?? {})) ||
+    hasComicValues(Object.values(COMIC_FIELD_MAP).map((field) => form[field])),
+)
+
+function hasComicValues(values: readonly unknown[]): boolean {
+  return values.some((value) => (Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim() !== ''))
+}
+
+const sortTitleId = useId()
+const sortTitleSourceLabel = computed(() =>
+  sortTitle.value.language
+    ? t('titleSorting.generatedWithLanguage', { language: formatLanguageName(sortTitle.value.language) })
+    : t(`titleSorting.source.${sortTitle.value.source}`),
+)
 const {
   lockedFields,
   updating: updatingLocks,
@@ -176,6 +225,7 @@ const {
   isLocked,
   isUpdating: isUpdatingLock,
   replace: replaceLocks,
+  persist: persistLocks,
   toggle,
   lockAll,
   unlockAll,
@@ -193,6 +243,22 @@ const coverPanel = ref<InstanceType<typeof CoverEditorPanel> | null>(null)
 const searchOpen = ref(false)
 const availableMetadataProviders = ref<MetadataProviderInfo[] | null>(null)
 const visibleProviderIdFields = computed(() => filterProviderIdFields(availableMetadataProviders.value))
+/**
+ * External providers' ids: one row per registered external provider, plus any id the book still
+ * holds from a provider that has since been removed, so it can be read and cleared.
+ */
+const externalProviderIdRows = computed(() => {
+  const rows = new Map<string, { key: string; label: string; registered: boolean }>()
+  for (const provider of availableMetadataProviders.value ?? []) {
+    if (provider.source === 'external' && !isKnownMetadataProviderKey(provider.key)) {
+      rows.set(provider.key, { key: provider.key, label: provider.label, registered: true })
+    }
+  }
+  for (const key of Object.keys(form.externalProviderIds)) {
+    if (!rows.has(key)) rows.set(key, { key, label: key, registered: false })
+  }
+  return [...rows.values()]
+})
 let providerLoadToken = 0
 
 async function loadAvailableMetadataProviders(bookId: number) {
@@ -202,13 +268,30 @@ async function loadAvailableMetadataProviders(bookId: number) {
     const res = await api(`/api/v1/metadata-fetch/providers?bookId=${bookId}`)
     if (!res.ok) return
     const providers = (await res.json()) as MetadataProviderInfo[]
+    registerProviderAppearance(providers)
     if (token === providerLoadToken) availableMetadataProviders.value = providers
   } catch {
     // non-fatal: keep all provider ID fields visible when provider availability cannot be loaded
   }
 }
 
-function setIntField(field: 'publishedYear' | 'pageCount' | 'durationSeconds', e: Event) {
+function handleOriginalPublishedYearInput(e: Event) {
+  setIntField('originalPublishedYear', e)
+}
+
+function handlePublishedYearInput(e: Event) {
+  setIntField('publishedYear', e)
+}
+
+function handlePageCountInput(e: Event) {
+  setIntField('pageCount', e)
+}
+
+function handleDurationSecondsInput(e: Event) {
+  setIntField('durationSeconds', e)
+}
+
+function setIntField(field: 'publishedYear' | 'originalPublishedYear' | 'pageCount' | 'durationSeconds', e: Event) {
   const val = (e.target as HTMLInputElement).value
   if (val === '') {
     form[field] = null
@@ -218,6 +301,19 @@ function setIntField(field: 'publishedYear' | 'pageCount' | 'durationSeconds', e
   const n = parseInt(val, 10)
   form[field] = isNaN(n) ? null : n
   if (field === 'publishedYear') form.publishedDate = null
+}
+
+const issueDateInvalid = ref(false)
+/** The field keeps a text no one can read to itself, so it starts over with the form. */
+const issueDateTurn = ref(0)
+
+function handleIssueDateInvalid(value: boolean) {
+  issueDateInvalid.value = value
+}
+
+function startIssueDateOver() {
+  issueDateInvalid.value = false
+  issueDateTurn.value++
 }
 
 function setPublishedDateField(e: Event) {
@@ -244,6 +340,7 @@ watch(
   () => props.book.id,
   (bookId) => {
     void loadAvailableMetadataProviders(bookId)
+    startIssueDateOver()
   },
   { immediate: true },
 )
@@ -293,7 +390,8 @@ const filledProviderIdSummary = computed(() => {
     const value = form[entry.field]
     return typeof value === 'string' && value.trim().length > 0
   }).length
-  return `${filled}/${visibleProviderIdFields.value.length}`
+  const filledExternal = externalProviderIdRows.value.filter((row) => (form.externalProviderIds[row.key] ?? '').trim().length > 0).length
+  return `${filled + filledExternal}/${visibleProviderIdFields.value.length + externalProviderIdRows.value.length}`
 })
 
 const comicCreditFields = computed(
@@ -317,45 +415,76 @@ const comicWideFields = computed(
 )
 
 const hasLockedFields = computed(() => lockedFields.value.length > 0)
-const hasPendingChanges = computed(() => isDirty.value || locksDirty.value || Boolean(coverPanel.value?.hasPending))
+const hasPendingChanges = computed(() => isDirty.value || locksDirty.value || issueDateInvalid.value || Boolean(coverPanel.value?.hasPending))
 const hasInvalidSeriesIndex = computed(() =>
-  form.seriesMemberships.some((membership) => membership.seriesIndex !== null && !isValidSeriesIndex(membership.seriesIndex)),
+  form.seriesMemberships.some(
+    (membership) =>
+      (membership.seriesIndex !== null && !isValidSeriesIndex(membership.seriesIndex)) ||
+      (membership.volumeIndex != null &&
+        (membership.unit === 'chapter' || membership.unit === 'issue') &&
+        !isValidSeriesIndex(membership.volumeIndex)),
+  ),
 )
 const isSeriesLocked = computed(() => isLocked('seriesName') || isLocked('seriesIndex'))
 const communityRatingLines = computed(() =>
   form.communityRatings.map((rating) => formatCommunityRatingLine(rating, availableMetadataProviders.value ?? [])),
 )
 
+// Held while a save runs, so the parent's refetch reads the book after every write, locks included.
+let heldCoverChanges: (CoverMedium | null)[] | null = null
+
+async function submit() {
+  if (submitDisabled.value) return
+  heldCoverChanges = []
+  try {
+    await saveFormAndCovers()
+  } finally {
+    const held = new Set(heldCoverChanges)
+    heldCoverChanges = null
+    for (const medium of held) emit('coverChanged', medium)
+  }
+}
+
 /**
  * Locks here save with the form, so a pending cover whose slot is locked on the server can only be
  * written after the form has unlocked it. Every other pending cover is written first, and a failure
- * there stops the form save.
+ * there stops the form save. A cover staged while its slot was unlocked here, then locked again, is
+ * still written: the form save leaves that slot open, and it is locked again once the write ends.
  */
-async function submit() {
-  if (submitDisabled.value) return
+async function saveFormAndCovers() {
   const panel = coverPanel.value
   const pendingMedia = panel?.pendingMedia ?? []
   const lockedOnServer = (medium: CoverMedium | null) => props.book.lockedFields.includes(coverLockField(medium))
   if (panel && !(await panel.confirm(pendingMedia.filter((medium) => !lockedOnServer(medium))))) return
 
+  const writeAfterSave = pendingMedia.filter(lockedOnServer)
+  const relockFields: BookMetadataLockField[] = writeAfterSave.map(coverLockField).filter((field) => isLocked(field))
   const locksChanged = locksDirty.value
-  const result = await save(props.book.id, lockedFields.value)
+  const result = await save(
+    props.book.id,
+    lockedFields.value.filter((field) => !relockFields.includes(field)),
+  )
   if (!result) return
   markLocksPersisted(result.book.lockedFields)
+  if (relockFields.length > 0) await replaceLocks(props.book.id, [...result.book.lockedFields, ...relockFields], 'all')
   emit('saved', result.book)
-  if (locksChanged) emit('locksChanged', result.book.lockedFields)
   showSaveResultToast(result.write, result.libraryAutoWriteEnabled)
 
-  const unlockedBySave = pendingMedia.filter((medium) => lockedOnServer(medium) && !result.book.lockedFields.includes(coverLockField(medium)))
-  if (!panel || unlockedBySave.length === 0) return
-  await nextTick()
-  await panel.confirm(unlockedBySave)
+  const unlockedBySave = writeAfterSave.filter((medium) => !result.book.lockedFields.includes(coverLockField(medium)))
+  if (panel && unlockedBySave.length > 0) {
+    await nextTick()
+    await panel.confirm(unlockedBySave)
+  }
+  const relocked = relockFields.length > 0 ? await persistLocks(props.book.id) : null
+  if (relocked) emit('saved', relocked)
+  if (locksChanged) emit('locksChanged', (relocked ?? result.book).lockedFields)
 }
 
 function handleReset() {
   reset()
   resetLocks()
   coverPanel.value?.reset()
+  startIssueDateOver()
 }
 
 const hoverRating = ref<number | null>(null)
@@ -420,7 +549,7 @@ function applyPrimarySeriesPatch(field: 'seriesName' | 'seriesIndex', value: unk
   }
 
   const next = [...form.seriesMemberships]
-  const primary = next[0] ?? { seriesName: form.seriesName ?? '', seriesIndex: form.seriesIndex ?? null, expectedBookCount: null }
+  const primary = next[0] ?? { seriesName: form.seriesName ?? '', seriesIndex: form.seriesIndex ?? null, expectedBookCount: null, unit: null }
   const patched =
     field === 'seriesName'
       ? { ...primary, seriesName: typeof value === 'string' ? value : value == null ? '' : String(value) }
@@ -443,9 +572,11 @@ function applySeriesMembershipPatch(formPatch: MetadataPatch, skippedFields: Boo
     return 0
   }
 
-  // Providers do not report series length in this patch, so carry the current value across
-  // rather than letting an applied suggestion silently clear a total someone entered.
+  // Providers report neither series length nor unit in this patch, so carry the current values
+  // across rather than letting an applied suggestion silently clear what someone entered.
   const totalsByName = new Map(form.seriesMemberships.map((m) => [m.seriesName.trim().toLowerCase(), m.expectedBookCount ?? null]))
+  const unitsByName = new Map(form.seriesMemberships.map((m) => [m.seriesName.trim().toLowerCase(), m.unit ?? null]))
+  const kindsByName = new Map(form.seriesMemberships.map((m) => [m.seriesName.trim().toLowerCase(), m.kind]))
 
   setSeriesMemberships(
     normalizeSeriesMemberships(
@@ -453,6 +584,8 @@ function applySeriesMembershipPatch(formPatch: MetadataPatch, skippedFields: Boo
         seriesName: membership.seriesName,
         seriesIndex: normalizeSeriesIndex(membership.seriesIndex),
         expectedBookCount: totalsByName.get(membership.seriesName.trim().toLowerCase()) ?? null,
+        unit: unitsByName.get(membership.seriesName.trim().toLowerCase()) ?? null,
+        kind: kindsByName.get(membership.seriesName.trim().toLowerCase()),
       })),
     ),
   )
@@ -509,6 +642,15 @@ function applyPublishedPatch(formPatch: MetadataPatch, skippedFields: BookMetada
   if (isLocked('publishedYear')) {
     trackLockedField('publishedYear', skippedFields)
     return 0
+  }
+  if (isIssue.value) {
+    // The same day says nothing new about "December 1930", and must not turn it into December 1.
+    const day = formPatch.publishedDate
+    const year = formPatch.publishedYear
+    if (day && day !== form.issueDate?.date) form.issueDate = { date: day, precision: 'day', endDate: null }
+    else if (!day && year && !form.issueDate?.date.startsWith(String(year)))
+      form.issueDate = { date: `${year}-01-01`, precision: 'year', endDate: null }
+    return 1
   }
   if (formPatch.publishedDate !== undefined) form.publishedDate = formPatch.publishedDate
   if (formPatch.publishedYear !== undefined) form.publishedYear = formPatch.publishedYear
@@ -575,6 +717,24 @@ function applyCustomMetadataPatch(formPatch: MetadataPatch): number {
   return updated
 }
 
+/** An empty id is sent as null on save, which clears it. */
+function clearExternalProviderId(key: string) {
+  form.externalProviderIds = { ...form.externalProviderIds, [key]: '' }
+}
+
+/** External ids have no lock, so a linked candidate's id always lands, with the page it came from. */
+function applyExternalProviderIdsPatch(formPatch: MetadataPatch): number {
+  let updated = 0
+  for (const [key, id] of Object.entries(formPatch.externalProviderIds ?? {})) {
+    if (!id || form.externalProviderIds[key] === id) continue
+    form.externalProviderIds = { ...form.externalProviderIds, [key]: id }
+    const link = formPatch.externalProviderLinks?.[key]
+    if (link) form.externalProviderLinks = { ...form.externalProviderLinks, [key]: link }
+    updated++
+  }
+  return updated
+}
+
 type FetchedCovers = Partial<Record<CoverMedium, string>>
 
 function applyPatchToForm(formPatch: MetadataPatch, covers: FetchedCovers): { skippedFields: BookMetadataLockField[]; updatedCount: number } {
@@ -591,6 +751,7 @@ function applyPatchToForm(formPatch: MetadataPatch, covers: FetchedCovers): { sk
   updatedCount += applyComicPatch(formPatch, skippedFields)
   updatedCount += applyAudioPatch(formPatch, skippedFields)
   updatedCount += applyCustomMetadataPatch(formPatch)
+  updatedCount += applyExternalProviderIdsPatch(formPatch)
 
   for (const [medium, url] of Object.entries(covers) as [CoverMedium, string | undefined][]) {
     if (!url) continue
@@ -637,7 +798,8 @@ const {
 const coverMutationPending = computed(() => Boolean(coverPanel.value?.busy))
 const formMutationPending = computed(() => autoFilling.value || loadingFromFile.value || coverMutationPending.value)
 const formDisabled = computed(() => saving.value || writingAndRenaming.value || formMutationPending.value)
-const submitDisabled = computed(() => formDisabled.value || !hasPendingChanges.value || hasInvalidSeriesIndex.value)
+const resetDisabled = computed(() => formDisabled.value || !hasPendingChanges.value)
+const submitDisabled = computed(() => resetDisabled.value || hasInvalidSeriesIndex.value || issueDateInvalid.value)
 let dismissTimer: ReturnType<typeof setTimeout> | null = null
 
 function pluralizeField(count: number): string {
@@ -684,6 +846,13 @@ function showSaveResultToast(write: WriteResult | null, libraryAutoWriteEnabled:
   toast.info(reason ? t('book.detail.editMetadata.savedWriteSkippedReason', { reason }) : t('book.detail.editMetadata.savedWriteSkipped'))
 }
 
+function externalIdsFromPreview(preview: MetadataRefreshPreview): MetadataPatch['externalProviderIds'] {
+  const ids = Object.entries(preview.externalProviderIds ?? {}).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1] !== '',
+  )
+  return ids.length > 0 ? Object.fromEntries(ids) : undefined
+}
+
 function buildPreviewPatch(preview: MetadataRefreshPreview): MetadataPatch {
   return {
     isbn10: preview.isbn10,
@@ -696,6 +865,7 @@ function buildPreviewPatch(preview: MetadataRefreshPreview): MetadataPatch {
     publisher: preview.publisher,
     publishedDate: preview.publishedDate,
     publishedYear: preview.publishedYear,
+    originalPublishedYear: preview.originalPublishedYear,
     language: preview.language,
     pageCount: preview.pageCount,
     communityRatings: preview.communityRatings,
@@ -716,6 +886,7 @@ function buildPreviewPatch(preview: MetadataRefreshPreview): MetadataPatch {
     ranobedbId: preview.ranobedbId,
     lubimyczytacId: preview.lubimyczytacId,
     aladinId: preview.aladinId,
+    externalProviderIds: externalIdsFromPreview(preview),
     comicMetadata: preview.comicMetadata,
     narrators: preview.audioMetadata?.narrators,
     durationSeconds: preview.audioMetadata?.durationSeconds ?? undefined,
@@ -761,6 +932,14 @@ function applyAutoFillResult(result: MetadataRefreshPreviewResult) {
 function applyFileMetadataToForm(meta: FileMetadata): number {
   const { updatedCount } = applyPatchToForm(buildFileMetadataPatch(meta), {})
   return updatedCount
+}
+
+const isbnPickerDisabled = computed(() => formDisabled.value || !primaryFile.value || (isLocked('isbn13') && isLocked('isbn10')))
+
+function handleIsbnCandidateSelect(candidate: BookIsbnCandidate) {
+  if (formDisabled.value) return
+  if (!isLocked('isbn13')) form.isbn13 = candidate.isbn13
+  if (candidate.isbn10 && !isLocked('isbn10')) form.isbn10 = candidate.isbn10
 }
 
 async function handleLoadFromFile() {
@@ -830,7 +1009,8 @@ async function handleUnlockAll() {
 }
 
 function handleCoverChanged(medium: CoverMedium | null) {
-  emit('coverChanged', medium)
+  if (heldCoverChanges) heldCoverChanges.push(medium)
+  else emit('coverChanged', medium)
 }
 </script>
 
@@ -998,7 +1178,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
           class="flex size-11 flex-none items-center justify-center rounded-lg border border-input bg-background transition-colors hover:bg-muted disabled:opacity-40 sm:size-8"
           :title="t('common.cancel')"
           :aria-label="t('common.cancel')"
-          :disabled="submitDisabled"
+          :disabled="resetDisabled"
           @click="handleReset"
         >
           <X class="size-3.5" aria-hidden="true" />
@@ -1072,6 +1252,31 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 <input v-model="form.title" :class="FIELD_CONTROL_CLASS" :disabled="isLocked('title')" />
               </MetadataFieldLabel>
 
+              <div v-if="supportsSortTitle" class="space-y-1">
+                <div class="flex flex-wrap items-center justify-between gap-1">
+                  <label :for="sortTitleId" class="text-xs font-medium text-foreground">{{ t('titleSorting.bookLabel') }}</label>
+                  <button
+                    v-if="sortTitle.source !== 'auto' || typeof form.sortTitleOverride === 'string'"
+                    type="button"
+                    class="rounded px-1.5 py-0.5 text-xs text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                    :disabled="saving"
+                    @click="resetSortTitle"
+                  >
+                    {{ t('titleSorting.reset') }}
+                  </button>
+                </div>
+                <input
+                  :id="sortTitleId"
+                  :value="sortTitle.text ?? ''"
+                  :maxlength="BOOK_SORT_TITLE_MAX_LENGTH"
+                  :aria-describedby="`${sortTitleId}-source`"
+                  :class="FIELD_CONTROL_CLASS"
+                  :disabled="saving"
+                  @input="editSortTitle"
+                />
+                <p :id="`${sortTitleId}-source`" class="text-xs text-muted-foreground">{{ sortTitleSourceLabel }}</p>
+              </div>
+
               <MetadataFieldLabel
                 :label="t('book.detail.editMetadata.subtitleLabel')"
                 field="subtitle"
@@ -1094,7 +1299,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
               </MetadataFieldLabel>
 
               <MetadataFieldLabel
-                v-if="isPrimaryAudio"
+                v-if="includeNarrators"
                 :label="t('book.detail.editMetadata.narratorsLabel')"
                 field="narrators"
                 :locked="isLocked('narrators')"
@@ -1118,6 +1323,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                   :model-value="form.seriesMemberships"
                   :search-fn="searchSeriesName"
                   :disabled="isSeriesLocked"
+                  unit-editable
                   @update:model-value="handleSeriesMembershipsUpdate"
                 />
               </MetadataFieldLabel>
@@ -1134,6 +1340,22 @@ function handleCoverChanged(medium: CoverMedium | null) {
                   :search-fn="searchPublisher"
                   :disabled="isLocked('publisher')"
                   :class="FIELD_CONTROL_CLASS"
+                />
+              </MetadataFieldLabel>
+
+              <MetadataFieldLabel
+                :label="t('book.detail.editMetadata.editionNameLabel')"
+                field="editionName"
+                :locked="isLocked('editionName')"
+                :is-updating="isUpdatingLock"
+                @toggle="handleLockToggle"
+              >
+                <input
+                  v-model="form.editionName"
+                  :placeholder="t('book.detail.editMetadata.editionNamePlaceholder')"
+                  :maxlength="500"
+                  :class="FIELD_CONTROL_CLASS"
+                  :disabled="isLocked('editionName')"
                 />
               </MetadataFieldLabel>
 
@@ -1181,7 +1403,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
               </h3>
             </header>
             <div class="flex flex-1 flex-col gap-2.5 p-2.5">
-              <div class="grid grid-cols-2 gap-2.5">
+              <div class="@container grid grid-cols-2 gap-2.5">
                 <MetadataFieldLabel
                   class="col-span-2"
                   :label="t('book.detail.editMetadata.languageLabel')"
@@ -1200,6 +1422,25 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 </MetadataFieldLabel>
 
                 <MetadataFieldLabel
+                  v-if="isIssue"
+                  class="col-span-2"
+                  :label="t('magazines.issue.date')"
+                  field="publishedYear"
+                  :locked="isLocked('publishedYear')"
+                  :is-updating="isUpdatingLock"
+                  @toggle="handleLockToggle"
+                >
+                  <IssueDateInput
+                    :key="issueDateTurn"
+                    v-model="form.issueDate"
+                    :input-class="controlClass(!form.issueDate)"
+                    :disabled="isLocked('publishedYear')"
+                    @update:invalid="handleIssueDateInvalid"
+                  />
+                </MetadataFieldLabel>
+
+                <MetadataFieldLabel
+                  v-else
                   class="col-span-2"
                   :label="t('bookDock.field.publishedDate')"
                   field="publishedYear"
@@ -1217,6 +1458,8 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 </MetadataFieldLabel>
 
                 <MetadataFieldLabel
+                  v-if="!isIssue"
+                  class="col-span-2 @min-[14rem]:col-span-1"
                   :label="t('book.detail.editMetadata.yearLabel')"
                   field="publishedYear"
                   :locked="isLocked('publishedYear')"
@@ -1228,13 +1471,14 @@ function handleCoverChanged(medium: CoverMedium | null) {
                     type="number"
                     min="1"
                     max="2100"
-                    :class="controlClass(form.publishedYear == null)"
+                    :class="[controlClass(form.publishedYear == null), NUMBER_CONTROL_CLASS]"
                     :disabled="isLocked('publishedYear')"
-                    @input="setIntField('publishedYear', $event)"
+                    @input="handlePublishedYearInput"
                   />
                 </MetadataFieldLabel>
 
                 <MetadataFieldLabel
+                  class="col-span-2 @min-[14rem]:col-span-1"
                   :label="t('book.detail.editMetadata.pageCountLabel')"
                   field="pageCount"
                   :locked="isLocked('pageCount')"
@@ -1245,9 +1489,28 @@ function handleCoverChanged(medium: CoverMedium | null) {
                     :value="form.pageCount ?? ''"
                     type="number"
                     min="1"
-                    :class="controlClass(form.pageCount == null)"
+                    :class="[controlClass(form.pageCount == null), NUMBER_CONTROL_CLASS]"
                     :disabled="isLocked('pageCount')"
-                    @input="setIntField('pageCount', $event)"
+                    @input="handlePageCountInput"
+                  />
+                </MetadataFieldLabel>
+
+                <MetadataFieldLabel
+                  class="col-span-2"
+                  :label="t('book.detail.editMetadata.firstPublishedLabel')"
+                  field="originalPublishedYear"
+                  :locked="isLocked('originalPublishedYear')"
+                  :is-updating="isUpdatingLock"
+                  @toggle="handleLockToggle"
+                >
+                  <input
+                    :value="form.originalPublishedYear ?? ''"
+                    type="number"
+                    min="1"
+                    max="2200"
+                    :class="[controlClass(form.originalPublishedYear == null), NUMBER_CONTROL_CLASS]"
+                    :disabled="isLocked('originalPublishedYear')"
+                    @input="handleOriginalPublishedYearInput"
                   />
                 </MetadataFieldLabel>
 
@@ -1259,6 +1522,15 @@ function handleCoverChanged(medium: CoverMedium | null) {
                   :is-updating="isUpdatingLock"
                   @toggle="handleLockToggle"
                 >
+                  <template #action>
+                    <IsbnCandidatesPopover
+                      :book-id="book.id"
+                      :isbn13="form.isbn13"
+                      :isbn10="form.isbn10"
+                      :disabled="isbnPickerDisabled"
+                      @select="handleIsbnCandidateSelect"
+                    />
+                  </template>
                   <IdentifierInput v-model="form.isbn13" kind="isbn" :class="controlClass(!form.isbn13, true)" :disabled="isLocked('isbn13')" />
                 </MetadataFieldLabel>
 
@@ -1274,7 +1546,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 </MetadataFieldLabel>
 
                 <MetadataFieldLabel
-                  v-if="isPrimaryAudio"
+                  v-if="includeAudioMetadata"
                   :label="t('book.detail.editMetadata.durationLabel')"
                   field="durationSeconds"
                   :locked="isLocked('durationSeconds')"
@@ -1285,14 +1557,14 @@ function handleCoverChanged(medium: CoverMedium | null) {
                     :value="form.durationSeconds ?? ''"
                     type="number"
                     min="1"
-                    :class="controlClass(form.durationSeconds == null)"
+                    :class="[controlClass(form.durationSeconds == null), NUMBER_CONTROL_CLASS]"
                     :disabled="isLocked('durationSeconds')"
-                    @input="setIntField('durationSeconds', $event)"
+                    @input="handleDurationSecondsInput"
                   />
                 </MetadataFieldLabel>
 
                 <MetadataFieldLabel
-                  v-if="isPrimaryAudio"
+                  v-if="includeAudioMetadata"
                   :label="t('book.detail.editMetadata.abridgedLabel')"
                   field="abridged"
                   :locked="isLocked('abridged')"
@@ -1354,7 +1626,10 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 </div>
               </MetadataFieldLabel>
 
-              <div v-if="visibleProviderIdFields.length > 0" class="col-span-2 flex flex-col gap-1 border-t border-border pt-2.5">
+              <div
+                v-if="visibleProviderIdFields.length > 0 || externalProviderIdRows.length > 0"
+                class="col-span-2 flex flex-col gap-1 border-t border-border pt-2.5"
+              >
                 <div class="flex items-center gap-2">
                   <h4 class="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
                     {{ t('book.detail.editMetadata.providerIds') }}
@@ -1398,6 +1673,37 @@ function handleCoverChanged(medium: CoverMedium | null) {
                       <LockOpen v-else class="size-3" aria-hidden="true" />
                     </button>
                   </div>
+                  <div v-for="row in externalProviderIdRows" :key="`external-${row.key}`" class="flex items-center gap-2 border-b border-border/60">
+                    <label
+                      :for="`provider-id-external-${row.key}`"
+                      class="w-[5.25rem] shrink-0 truncate text-[10px] font-semibold tracking-wide text-muted-foreground uppercase"
+                      :title="row.registered ? row.label : t('book.detail.editMetadata.externalProviderUnavailable', { provider: row.label })"
+                    >
+                      {{ row.label }}
+                    </label>
+                    <input
+                      :id="`provider-id-external-${row.key}`"
+                      v-model="form.externalProviderIds[row.key]"
+                      type="text"
+                      autocomplete="off"
+                      spellcheck="false"
+                      maxlength="512"
+                      :readonly="!row.registered"
+                      class="h-8 min-w-0 flex-1 rounded-xs border border-transparent bg-transparent px-1.5 font-mono text-xs transition-shadow outline-none hover:border-input focus:border-input focus:bg-background focus:ring-1 focus:ring-ring sm:h-7"
+                    />
+                    <!-- A removed provider's id cannot be edited, since the server refuses a new value for it, but it can be cleared. -->
+                    <button
+                      v-if="!row.registered && form.externalProviderIds[row.key]"
+                      type="button"
+                      class="inline-flex size-6 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      :aria-label="t('book.detail.editMetadata.clearExternalProviderId', { provider: row.label })"
+                      :title="t('book.detail.editMetadata.clearExternalProviderId', { provider: row.label })"
+                      @click="clearExternalProviderId(row.key)"
+                    >
+                      <X class="size-3" aria-hidden="true" />
+                    </button>
+                    <span v-else class="size-6 shrink-0" aria-hidden="true" />
+                  </div>
                 </div>
               </div>
 
@@ -1427,7 +1733,6 @@ function handleCoverChanged(medium: CoverMedium | null) {
             </div>
           </section>
 
-          <!-- Description, plus the comic sheet when the primary file is a comic -->
           <div class="flex flex-col gap-2.5 @xl/edit:col-span-2 @3xl/edit:col-span-3 @min-[60rem]/edit:col-span-1 @min-[60rem]/edit:self-stretch">
             <section class="flex flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
               <header class="flex h-7 flex-none items-center gap-2 border-b border-border px-2.5">
@@ -1460,10 +1765,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
               </div>
             </section>
 
-            <!-- Identifiers. Compact label-over-value rows: the whole provider list fits open,
-                 so there is no accordion hiding ids that a lookup has already filled in. -->
-
-            <section v-if="isPrimaryComic" class="flex flex-col overflow-hidden rounded-xl border border-border bg-card">
+            <section v-if="showComicDetails" class="flex flex-col overflow-hidden rounded-xl border border-border bg-card">
               <button
                 type="button"
                 class="flex h-7 flex-none items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 transition-colors hover:bg-muted/60"
@@ -1480,26 +1782,39 @@ function handleCoverChanged(medium: CoverMedium | null) {
                   <MetadataFieldLabel
                     :label="t('book.detail.editMetadata.comicIssueNumberLabel')"
                     field="comicIssueNumber"
+                    :input-id="`${comicFieldsId}-comicIssueNumber`"
                     :locked="isLocked('comicIssueNumber')"
                     :is-updating="isUpdatingLock"
                     @toggle="handleLockToggle"
                   >
-                    <input v-model="form.comicIssueNumber" :class="FIELD_CONTROL_CLASS" :disabled="isLocked('comicIssueNumber')" />
+                    <input
+                      :id="`${comicFieldsId}-comicIssueNumber`"
+                      v-model="form.comicIssueNumber"
+                      :class="FIELD_CONTROL_CLASS"
+                      :disabled="isLocked('comicIssueNumber')"
+                    />
                   </MetadataFieldLabel>
                   <MetadataFieldLabel
                     :label="t('book.detail.editMetadata.comicVolumeLabel')"
                     field="comicVolumeName"
+                    :input-id="`${comicFieldsId}-comicVolumeName`"
                     :locked="isLocked('comicVolumeName')"
                     :is-updating="isUpdatingLock"
                     @toggle="handleLockToggle"
                   >
-                    <input v-model="form.comicVolumeName" :class="FIELD_CONTROL_CLASS" :disabled="isLocked('comicVolumeName')" />
+                    <input
+                      :id="`${comicFieldsId}-comicVolumeName`"
+                      v-model="form.comicVolumeName"
+                      :class="FIELD_CONTROL_CLASS"
+                      :disabled="isLocked('comicVolumeName')"
+                    />
                   </MetadataFieldLabel>
                 </div>
 
                 <MetadataFieldLabel
                   :label="t('book.detail.editMetadata.comicStoryArcsLabel')"
                   field="comicStoryArcs"
+                  :input-id="`${comicFieldsId}-comicStoryArcs`"
                   :locked="isLocked('comicStoryArcs')"
                   :is-updating="isUpdatingLock"
                   multiline
@@ -1507,6 +1822,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 >
                   <ChipInput
                     v-model="form.comicStoryArcs"
+                    :input-id="`${comicFieldsId}-comicStoryArcs`"
                     :search-fn="searchComicMetadata"
                     :disabled="isLocked('comicStoryArcs')"
                     control-class="pr-11"
@@ -1519,6 +1835,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                     :key="creditField.field"
                     :label="creditField.label"
                     :field="creditField.field"
+                    :input-id="`${comicFieldsId}-${creditField.field}`"
                     :locked="isLocked(creditField.field)"
                     :is-updating="isUpdatingLock"
                     multiline
@@ -1526,6 +1843,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                   >
                     <ChipInput
                       v-model="form[creditField.field]"
+                      :input-id="`${comicFieldsId}-${creditField.field}`"
                       :search-fn="searchComicMetadata"
                       :disabled="isLocked(creditField.field)"
                       control-class="pr-11"
@@ -1538,6 +1856,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                   :key="wideField.field"
                   :label="wideField.label"
                   :field="wideField.field"
+                  :input-id="`${comicFieldsId}-${wideField.field}`"
                   :locked="isLocked(wideField.field)"
                   :is-updating="isUpdatingLock"
                   multiline
@@ -1545,6 +1864,7 @@ function handleCoverChanged(medium: CoverMedium | null) {
                 >
                   <ChipInput
                     v-model="form[wideField.field]"
+                    :input-id="`${comicFieldsId}-${wideField.field}`"
                     :search-fn="searchComicMetadata"
                     :disabled="isLocked(wideField.field)"
                     control-class="pr-11"

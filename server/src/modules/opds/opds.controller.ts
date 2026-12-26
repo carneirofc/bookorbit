@@ -21,6 +21,7 @@ import type { FastifyReply } from 'fastify';
 
 import { MAX_OFFSET_ROWS, isOffsetWithinLimit } from '../../common/constants/pagination.constants';
 import { Public } from '../../common/decorators/public.decorator';
+import { ResolvesMergedBook } from '../../common/decorators/resolves-merged-book.decorator';
 import { imageContentTypeFromPath } from '../../common/image-content-type';
 import { contentDispositionHeader } from '../../common/utils/content-disposition.utils';
 import { OPDS_MIME_ACQ, OPDS_MIME_NAV, OPDS_MIME_SEARCH, fileMimeType } from './opds-xml.helpers';
@@ -30,9 +31,12 @@ import { OpdsEnabledGuard } from './opds-enabled.guard';
 import { OpdsUser } from './opds-user.decorator';
 import { OpdsBookService } from './opds-book.service';
 import { OpdsService } from './opds.service';
+import { StaleDeliverySourceException } from '../book/delivery-artifact.service';
+import { ScannerService } from '../scanner/scanner.service';
 import { DeliverySelectionService } from '../book/delivery-selection.service';
 import { READ_ALOUD_DELIVERY_VARIANTS, type ReadAloudDeliveryVariant } from '@bookorbit/types';
 import { AudiolessEpubService } from '../book/audioless-epub.service';
+import { parseSortParam } from './opds-sort.helpers';
 import { BookService } from '../book/book.service';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { BookCoverStore } from '../book-cover-store/book-cover-store.service';
@@ -46,6 +50,7 @@ export class OpdsController {
     private readonly opdsBookService: OpdsBookService,
     private readonly bookService: BookService,
     private readonly coverStore: BookCoverStore,
+    private readonly scanner: ScannerService,
     @Optional() private readonly audiolessEpubService?: AudiolessEpubService,
     @Optional() private readonly selections?: DeliverySelectionService,
   ) {}
@@ -112,10 +117,14 @@ export class OpdsController {
     @Query('q') q?: string,
     @Res() reply?: FastifyReply,
     @Query('seriesId') seriesIdStr?: string,
+    @Query('sort') sortStr?: string,
   ) {
     const clampedSize = Math.min(Math.max(size, 1), 100);
     const clampedPage = Math.max(page, 1);
     this.assertPaginationWindow(clampedPage, clampedSize);
+
+    const requestedSort = parseSortParam(sortStr);
+    const sortOrder = requestedSort ?? user.sortOrder;
 
     const filters: Record<string, string | number> = {};
     const libraryId = this.parseOptionalPositiveInt('libraryId', libraryIdStr);
@@ -133,7 +142,7 @@ export class OpdsController {
 
     const { entries, total } = await this.opdsBookService.getBooksPage(
       user.userId,
-      user.sortOrder,
+      sortOrder,
       clampedPage,
       clampedSize,
       filters,
@@ -145,6 +154,7 @@ export class OpdsController {
     for (const [k, v] of Object.entries(filters)) selfParams.set(k, String(v));
     selfParams.set('page', String(clampedPage));
     selfParams.set('size', String(clampedSize));
+    if (requestedSort) selfParams.set('sort', requestedSort);
     const selfPath = `/api/v1/opds/catalog?${selfParams.toString()}`;
 
     const filterSuffix = Object.entries(filters)
@@ -164,6 +174,7 @@ export class OpdsController {
       selfPath,
       user.coverToken,
       user,
+      sortOrder,
     );
     this.sendXml(reply!, xml, OPDS_MIME_ACQ);
   }
@@ -224,6 +235,7 @@ export class OpdsController {
     reply.type(`${OPDS_MIME_SEARCH}; charset=utf-8`).send(xml);
   }
 
+  @ResolvesMergedBook({ params: ['bookId'] })
   @Get(':bookId/cover')
   async cover(
     @Param('bookId', ParseIntPipe) bookId: number,
@@ -242,7 +254,7 @@ export class OpdsController {
         reply.status(304).send();
         return;
       }
-      reply.header('Cache-Control', 'no-cache');
+      reply.header('Cache-Control', 'private, no-cache');
       reply.header('ETag', etag);
       reply.type(imageContentTypeFromPath(coverPath));
       reply.send(createReadStream(coverPath));
@@ -251,6 +263,7 @@ export class OpdsController {
     }
   }
 
+  @ResolvesMergedBook({ params: ['bookId'] })
   @Get(':bookId/thumbnail')
   async thumbnail(
     @Param('bookId', ParseIntPipe) bookId: number,
@@ -287,12 +300,13 @@ export class OpdsController {
       reply.status(304).send();
       return;
     }
-    reply.header('Cache-Control', 'no-cache');
+    reply.header('Cache-Control', 'private, no-cache');
     reply.header('ETag', etag);
     reply.type('image/jpeg');
     reply.send(createReadStream(thumbnailPath));
   }
 
+  @ResolvesMergedBook({ params: ['bookId'] })
   @Get(':bookId/download')
   async download(
     @Param('bookId', ParseIntPipe) bookId: number,
@@ -312,15 +326,21 @@ export class OpdsController {
 
     const { absolutePath, format } = bookFiles;
     if (this.selections) {
-      const artifact = await this.selections.prepare(
-        user.userId,
-        `opds:${user.opdsUserId}`,
-        { ...bookFiles, id: bookFiles.id, absolutePath, format, mediaOverlayAvailable: bookFiles.readAlong },
-        variant ?? null,
-        selection,
-        bookFiles.contentVersion,
-        override !== undefined,
-      );
+      const artifact = await this.selections
+        .prepare(
+          user.userId,
+          `opds:${user.opdsUserId}`,
+          { ...bookFiles, id: bookFiles.id, absolutePath, format, mediaOverlayAvailable: bookFiles.readAlong },
+          variant ?? null,
+          selection,
+          bookFiles.contentVersion,
+          override !== undefined,
+        )
+        .catch((error: unknown) => {
+          if (error instanceof StaleDeliverySourceException)
+            this.scanner.rescanRegisteredFile(bookFiles.libraryId, bookId, bookFiles.id, absolutePath);
+          throw error;
+        });
       const filename = await this.bookService.resolveDownloadFilename({
         bookId,
         absolutePath,

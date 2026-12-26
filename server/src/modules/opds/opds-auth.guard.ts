@@ -1,14 +1,25 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 
-import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { Permission } from '@bookorbit/types';
 import type { ContentFilterRules } from '@bookorbit/types';
 import { PermissionService } from '../../common/services/permission.service';
+import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { OpdsAuthFailureLimiter } from './opds-auth-failure-limiter';
 import { OpdsUserService } from './opds-user.service';
-import { UserService } from '../user/user.service';
+import { AuthService } from '../auth/auth.service';
 
 export interface OpdsRequestUser {
   opdsUserId: number;
@@ -52,11 +63,14 @@ function parseCoverToken(token: string, secret: string): number | null {
 
 @Injectable()
 export class OpdsAuthGuard implements CanActivate {
+  private readonly logger = new Logger(OpdsAuthGuard.name);
+
   constructor(
     private readonly opdsUserService: OpdsUserService,
-    private readonly userService: UserService,
+    private readonly authService: AuthService,
     private readonly permissionService: PermissionService,
     private readonly config: ConfigService,
+    private readonly failureLimiter: OpdsAuthFailureLimiter,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -76,8 +90,8 @@ export class OpdsAuthGuard implements CanActivate {
       const userId = parseCoverToken(tokenParam, secret);
       if (!userId) throw new UnauthorizedException('Invalid token');
 
-      const fullUser = await this.userService.findByIdWithPermissions(userId);
-      if (!fullUser || !fullUser.active) throw new UnauthorizedException('Account not found or disabled');
+      const fullUser = await this.authService.findActingUser(userId);
+      if (!fullUser) throw new UnauthorizedException('Account not found or disabled');
       if (!this.permissionService.userHas(fullUser, Permission.OpdsAccess)) throw new ForbiddenException('OPDS access revoked');
 
       (request as unknown as Record<string, unknown>).opdsUser = {
@@ -109,8 +123,18 @@ export class OpdsAuthGuard implements CanActivate {
     const username = decoded.slice(0, colonIndex);
     const password = decoded.slice(colonIndex + 1);
 
-    const result = await this.opdsUserService.validateCredentials(username, password);
+    const clientIp = request.ip ?? null;
+    const result = await this.failureLimiter.inTurn(clientIp, async () => {
+      this.assertNotBlocked(clientIp, username, reply);
+      const valid = await this.opdsUserService.validateCredentials(username, password);
+      if (valid) this.failureLimiter.recordSuccess(clientIp, username);
+      else this.failureLimiter.recordFailure(clientIp, username);
+      return valid;
+    });
     if (!result) {
+      this.logger.warn(
+        `[opds.auth] [fail] username="${sanitizeLogValue(username)}" ip="${sanitizeLogValue(clientIp ?? 'unknown')}" reason=invalid_credentials - OPDS authentication failed`,
+      );
       reply.header('WWW-Authenticate', 'Basic realm="bookorbit OPDS"');
       throw new UnauthorizedException('Invalid credentials');
     }
@@ -119,7 +143,7 @@ export class OpdsAuthGuard implements CanActivate {
       throw new UnauthorizedException('Account is disabled');
     }
 
-    const fullUser = await this.userService.findByIdWithPermissions(result.parentUser.id);
+    const fullUser = await this.authService.findActingUser(result.parentUser.id);
     if (!fullUser) {
       throw new UnauthorizedException('Account not found');
     }
@@ -142,5 +166,12 @@ export class OpdsAuthGuard implements CanActivate {
     } satisfies OpdsRequestUser;
 
     return true;
+  }
+
+  private assertNotBlocked(clientIp: string | null, username: string, reply: FastifyReply): void {
+    const retryAfterSeconds = this.failureLimiter.blockedRetryAfterSeconds(clientIp, username);
+    if (retryAfterSeconds === null) return;
+    reply.header('Retry-After', String(retryAfterSeconds));
+    throw new HttpException({ message: 'Too many failed OPDS authentication attempts', retryAfterSeconds }, HttpStatus.TOO_MANY_REQUESTS);
   }
 }

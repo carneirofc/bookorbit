@@ -1,4 +1,5 @@
-import { deleteBooksWithHashInvalidation } from '../../db/book-file-hash-history';
+import type { PatternTokenMetadata } from '../../common/utils/pattern-tokens.utils';
+import { patternSeriesMemberships } from '../../db/book-pattern-series';
 import { Inject, Injectable } from '@nestjs/common';
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -23,20 +24,11 @@ export interface BookRenameData {
   libraryFolderId: number;
   libraryFolderPath: string;
   organizationMode: string;
+  readOnly?: boolean;
   fileRenameEnabled: boolean;
   fileNamingPattern: string | null;
   bookFolderPath: string;
-  metadata: {
-    title: string | null;
-    subtitle: string | null;
-    publisher: string | null;
-    language: string | null;
-    isbn10: string | null;
-    isbn13: string | null;
-    publishedYear: number | null;
-    seriesName: string | null;
-    seriesIndex: string | null;
-  };
+  metadata: PatternTokenMetadata & { title: string | null };
   authors: string[];
   narrators: string[];
 }
@@ -73,6 +65,7 @@ export class FileRenameRepository {
         libraryId: books.libraryId,
         libraryName: libraries.name,
         organizationMode: libraries.organizationMode,
+        readOnly: libraries.readOnly,
         fileRenameEnabled: libraries.fileRenameEnabled,
         fileNamingPattern: libraries.fileNamingPattern,
         bookFolderPath: books.folderPath,
@@ -83,6 +76,8 @@ export class FileRenameRepository {
         isbn10: bookMetadata.isbn10,
         isbn13: bookMetadata.isbn13,
         publishedYear: bookMetadata.publishedYear,
+        originalPublishedYear: bookMetadata.originalPublishedYear,
+        seriesMemberships: patternSeriesMemberships,
         seriesName: bookMetadata.seriesName,
         seriesIndex: bookMetadata.seriesIndex,
       })
@@ -124,6 +119,7 @@ export class FileRenameRepository {
       libraryFolderId: row.libraryFolderId,
       libraryFolderPath: row.libraryFolderPath,
       organizationMode: row.organizationMode,
+      readOnly: row.readOnly,
       fileRenameEnabled: row.fileRenameEnabled,
       fileNamingPattern: row.fileNamingPattern,
       bookFolderPath: row.bookFolderPath,
@@ -135,6 +131,8 @@ export class FileRenameRepository {
         isbn10: row.isbn10,
         isbn13: row.isbn13,
         publishedYear: row.publishedYear,
+        originalPublishedYear: row.originalPublishedYear,
+        seriesMemberships: row.seriesMemberships,
         seriesName: row.seriesName,
         seriesIndex: row.seriesIndex,
       },
@@ -214,48 +212,9 @@ export class FileRenameRepository {
     return owners;
   }
 
-  async applyExistingFolderMerge(input: {
-    sourceBookId: number;
-    targetBookId: number;
-    updates: BookFilePathUpdate[];
-    fallbackPrimaryFileId: number | null;
-  }): Promise<void> {
-    if (input.sourceBookId === input.targetBookId) return;
-
-    await this.db.transaction(async (tx) => {
-      const now = new Date();
-      const [target] = await tx
-        .select({ libraryFolderId: books.libraryFolderId, primaryFileId: books.primaryFileId })
-        .from(books)
-        .where(eq(books.id, input.targetBookId))
-        .for('update')
-        .limit(1);
-      if (!target) return;
-
-      for (const update of input.updates) {
-        await tx
-          .update(bookFiles)
-          .set({
-            bookId: input.targetBookId,
-            libraryFolderId: target.libraryFolderId,
-            absolutePath: update.absolutePath,
-            relPath: update.relPath,
-            updatedAt: now,
-          })
-          .where(eq(bookFiles.id, update.id));
-      }
-
-      await deleteBooksWithHashInvalidation(tx, eq(books.id, input.sourceBookId));
-
-      await tx
-        .update(books)
-        .set({
-          ...(target?.primaryFileId == null && input.fallbackPrimaryFileId != null ? { primaryFileId: input.fallbackPrimaryFileId } : {}),
-          status: 'present',
-          updatedAt: now,
-        })
-        .where(eq(books.id, input.targetBookId));
-    });
+  /** Runs a rename-merge's database half: the caller passes the transaction to `BookConsolidationService`. */
+  transaction<T>(work: (tx: Parameters<Parameters<Db['transaction']>[0]>[0]) => Promise<T>): Promise<T> {
+    return this.db.transaction(work);
   }
 
   async checkPathTakenByOtherBook(absolutePath: string, currentBookId: number): Promise<boolean> {

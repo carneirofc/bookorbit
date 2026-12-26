@@ -10,7 +10,7 @@ duplicating logic.
 local DocumentRegistry = require("document/documentregistry")
 local util = require("util")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local CatalogUtil = {}
 
@@ -20,15 +20,9 @@ CatalogUtil.DEFAULT_GRID_ROWS = 3
 -- batch and the page rebuilds once when it lands.
 CatalogUtil.THUMBNAIL_BATCH_SIZE = 3
 CatalogUtil.MAX_RECENT_SEARCHES = 8
--- The server caps its ids filter at 200, so both device-derived lists are
--- bounded by it rather than by the size of the library.
+-- The server caps its ids filter at 200, so the On device list is bounded by it
+-- rather than by the size of the library.
 CatalogUtil.ON_DEVICE_MAX_IDS = 200
-CatalogUtil.NOT_ON_DEVICE_MAX_IDS = 200
--- Not-on-device has no server-side filter, so the list is assembled by walking
--- the newest books. Both bounds keep that walk to a fixed number of requests
--- however large the library is.
-CatalogUtil.NOT_ON_DEVICE_SCAN_PAGES = 5
-CatalogUtil.NOT_ON_DEVICE_SCAN_SIZE = 100
 
 CatalogUtil.SORTS = {
     { id = "title", text = _("Title") },
@@ -42,6 +36,7 @@ CatalogUtil.SORTS = {
 CatalogUtil.SORT_LABELS = {
     title = _("Title"),
     author = _("Author"),
+    published = _("Publication date"),
     recently_added = _("Recently added"),
     recently_updated = _("Recently updated"),
     recently_read = _("Recently read"),
@@ -51,6 +46,7 @@ CatalogUtil.SORT_LABELS = {
 CatalogUtil.NATURAL_ORDER = {
     title = "asc",
     author = "asc",
+    published = "asc",
     series = "asc",
     recently_added = "desc",
     recently_updated = "desc",
@@ -60,6 +56,7 @@ CatalogUtil.NATURAL_ORDER = {
 CatalogUtil.SORT_KIND = {
     title = "alpha",
     author = "alpha",
+    published = "time",
     series = "alpha",
     recently_added = "time",
     recently_updated = "time",
@@ -174,34 +171,26 @@ function CatalogUtil.formatProgress(value)
 end
 
 -- Parses an ISO-8601 UTC timestamp ("2026-07-30T12:34:56.000Z") to an epoch,
--- or nil for anything unparseable. os.time reads the fields as local time, so
--- the current UTC offset is added back.
-local function parseIsoTimestamp(value)
+-- or nil for anything unparseable. Counted from the calendar: os.time, which
+-- KOReader's own parser uses, reads the fields as local time.
+function CatalogUtil.isoToEpoch(value)
     if type(value) ~= "string" then return nil end
     local year, month, day, hour, min, sec = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
     if not year then return nil end
-    local as_local = os.time({
-        year = tonumber(year),
-        month = tonumber(month),
-        day = tonumber(day),
-        hour = tonumber(hour),
-        min = tonumber(min),
-        sec = tonumber(sec),
-    })
-    if not as_local then return nil end
-    -- The probe table must infer DST exactly like the parsed table above did
-    -- (os.date("!*t") pins isdst=false, which skews zones currently in DST by
-    -- an hour), so both conversions share the same offset.
-    local probe = os.date("!*t")
-    probe.isdst = nil
-    local offset = os.time() - os.time(probe)
-    return as_local + offset
+    year, month, day = tonumber(year), tonumber(month), tonumber(day)
+    if month < 1 or month > 12 or day < 1 or day > 31 then return nil end
+    -- Years are counted from March, so that a leap day ends one.
+    if month <= 2 then year = year - 1 end
+    local days_before_month = math.floor((153 * ((month + 9) % 12) + 2) / 5)
+    local days = 365 * year + math.floor(year / 4) - math.floor(year / 100) + math.floor(year / 400)
+        + days_before_month + day - 1 - 719468
+    return days * 86400 + tonumber(hour) * 3600 + tonumber(min) * 60 + tonumber(sec)
 end
 
 -- A coarse relative label for a UTC timestamp: "just now", "12 min ago",
 -- "3 h ago", "yesterday", "5 days ago". Nil when the value cannot be parsed.
 function CatalogUtil.formatRelativeTime(value, now)
-    local timestamp = parseIsoTimestamp(value)
+    local timestamp = CatalogUtil.isoToEpoch(value)
     if not timestamp then return nil end
     now = now or os.time()
     local delta = now - timestamp
@@ -219,7 +208,7 @@ function CatalogUtil.formatRelativeTime(value, now)
     if days == 1 then
         return _("yesterday")
     end
-    return T(_("%1 days ago"), days)
+    return T(_.ngettext("1 day ago", "%1 days ago", days), days)
 end
 
 function CatalogUtil.readingStreakDays(dashboard, fallback)
@@ -245,27 +234,6 @@ function CatalogUtil.shortText(text, max_len)
     text = tostring(text or "")
     if #text <= max_len then return text end
     return util.fixUtf8(text:sub(1, max_len - 3), "?") .. "..."
-end
-
--- Walks the newest books through fetchPage(page) and keeps the ids isOnDevice
--- rejects. There is no server-side filter for this: which books are linked is
--- local KOReader state the server never sees, so the walk is bounded by both
--- the page count and the server's cap on the ids filter to stay predictable on
--- a large library. Returns nil plus the fetch error if a page fails.
-function CatalogUtil.scanNotOnDeviceIds(fetchPage, isOnDevice)
-    local ids = {}
-    for page = 1, CatalogUtil.NOT_ON_DEVICE_SCAN_PAGES do
-        local body, err = fetchPage(page)
-        if not body then return nil, err end
-        for _, book in ipairs(body.items or {}) do
-            if book.id ~= nil and not isOnDevice(book) then
-                table.insert(ids, book.id)
-                if #ids >= CatalogUtil.NOT_ON_DEVICE_MAX_IDS then return ids end
-            end
-        end
-        if body.hasNext ~= true then break end
-    end
-    return ids
 end
 
 -- Paths carry their meaning at the end, so an over-long one keeps its tail

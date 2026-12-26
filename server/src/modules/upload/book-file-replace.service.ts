@@ -9,12 +9,15 @@ import type { ReplaceBookFileResult } from '@bookorbit/types';
 
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
-import { bookFileChapters, bookFileHashHistory, bookFiles, books, libraries, libraryFolders } from '../../db/schema';
+import { recordBookFileHashHistory } from '../../db/book-file-hash-history';
+import { bookFileChapters, bookFiles, books, libraries, libraryFolders } from '../../db/schema';
+import { libraryFilePolicy } from '../../common/services/library-file-policy';
 import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { FileLockService, bookOperationLockKey } from '../file-write/file-lock.service';
 import { LibraryService } from '../library/library.service';
 import { PathPolicyService } from '../path/path-policy.service';
+import { PathService } from '../path/path.service';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
 import { computeFileHash } from '../scanner/lib/hash';
 import { uploadError } from './upload-errors';
@@ -28,6 +31,7 @@ interface ReplaceTarget {
   fileId: number;
   bookId: number;
   libraryId: number;
+  readOnly: boolean;
   absolutePath: string;
   format: string | null;
   role: string;
@@ -53,6 +57,7 @@ export class BookFileReplaceService {
     private readonly processor: UploadProcessorService,
     private readonly pathPolicy: PathPolicyService,
     private readonly lockService: FileLockService,
+    private readonly paths: PathService,
   ) {}
 
   async replaceFile(bookId: number, fileId: number, rawFilename: string, fileStream: Readable, user: RequestUser): Promise<ReplaceBookFileResult> {
@@ -63,7 +68,8 @@ export class BookFileReplaceService {
     );
 
     const target = await this.findTarget(bookId, fileId);
-    await this.libraryService.verifyUserAccess(user.id, target.libraryId, user.isSuperuser);
+    await this.libraryService.verifyAccess(user, target.libraryId);
+    using _write = libraryFilePolicy.beginWrite(target.libraryId, target.readOnly);
 
     if (target.role !== 'content') {
       throw new BadRequestException('Only content files can be replaced');
@@ -123,6 +129,7 @@ export class BookFileReplaceService {
     sizeBytes: number,
   ): Promise<{ absolutePath: string; isPrimary: boolean }> {
     const target = await this.findTarget(bookId, fileId);
+    using _paths = await this.paths.beginFileWrites([target.absolutePath], [target.libraryId]);
     await this.pathPolicy.assertWithinRoot(target.absolutePath, target.libraryFolderPath);
     const isPrimary = await this.lockService.withLock(target.absolutePath, () => this.swapAndCommit(target, tempPath, format, fileHash, sizeBytes));
     return { absolutePath: target.absolutePath, isPrimary };
@@ -134,6 +141,7 @@ export class BookFileReplaceService {
         fileId: bookFiles.id,
         bookId: books.id,
         libraryId: books.libraryId,
+        readOnly: libraries.readOnly,
         absolutePath: bookFiles.absolutePath,
         format: bookFiles.format,
         role: bookFiles.role,
@@ -210,8 +218,9 @@ export class BookFileReplaceService {
           sizeBytes,
           mtime: fileStat.mtime,
           fileHash,
-          // Both describe the old content; the post-commit extraction (or lazy backfill) refills them.
+          // These describe the old content; the post-commit extraction (or lazy backfill) refills them.
           durationSeconds: null,
+          chapterWriteProvenance: null,
           isFixedLayout: null,
           ...mediaOverlayFields,
         })
@@ -221,10 +230,7 @@ export class BookFileReplaceService {
 
       // KOReader identifies documents by this hash, so devices still holding the old version keep syncing to this file.
       if (target.fileHash && target.fileHash !== fileHash) {
-        await tx
-          .insert(bookFileHashHistory)
-          .values({ bookFileId: target.fileId, fileHash: target.fileHash, reason: 'external_change' })
-          .onConflictDoNothing();
+        await recordBookFileHashHistory(tx, target.fileId, target.fileHash, 'external_change');
       }
       await tx.delete(bookFileChapters).where(eq(bookFileChapters.bookFileId, target.fileId));
       await tx.update(books).set({ updatedAt: new Date() }).where(eq(books.id, target.bookId));

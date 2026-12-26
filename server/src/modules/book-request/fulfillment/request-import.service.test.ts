@@ -3,6 +3,8 @@ import { tmpdir } from 'os';
 import { basename, join } from 'path';
 
 import type { BookRequestDownloadRow, BookRequestRow } from '../../../db/schema';
+import { PathService } from '../../path/path.service';
+import { UploadValidatorService } from '../../upload/upload-validator.service';
 import { PathMappingService } from '../download-clients/path-mapping.service';
 import { RequestImportService } from './request-import.service';
 
@@ -21,7 +23,7 @@ function download(contentPath: string, overrides: Partial<BookRequestDownloadRow
   return { id: 11, requestId: 7, downloadClientId: 1, contentPath, ...overrides } as BookRequestDownloadRow;
 }
 
-async function makeHarness(options: { useHardlinks?: boolean } = {}) {
+async function makeHarness(options: { useHardlinks?: boolean; stagesLocally?: boolean; readOnlySource?: boolean } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'bookorbit-import-')));
   const bookDockPath = join(root, 'dock');
   const appDataPath = join(root, 'app-data');
@@ -61,25 +63,44 @@ async function makeHarness(options: { useHardlinks?: boolean } = {}) {
   };
   const gateway = { emitProgress: vi.fn(), emitChanged: vi.fn() };
   const fulfillment = { failDownload: vi.fn().mockResolvedValue(undefined), holdForReview: vi.fn().mockResolvedValue(undefined) };
-  const dockIngest = { ingestFromWatchedFolder: vi.fn().mockResolvedValue(null) };
+  const dockIngest = { queuePlacedFile: vi.fn().mockResolvedValue(undefined) };
   const audit = { record: vi.fn().mockResolvedValue(undefined) };
-  const removal = { cleanupStagedDirectDownload: vi.fn().mockResolvedValue(undefined) };
+  const removal = {
+    cleanupStagedDirectDownload: vi.fn().mockResolvedValue(undefined),
+    cleanupStagedUpload: vi.fn().mockResolvedValue(undefined),
+    cleanupStagedClientDownload: vi.fn().mockResolvedValue(undefined),
+    removeCompletedDownload: vi.fn().mockResolvedValue(undefined),
+  };
   // The real containment check over a stubbed mapping, so these tests exercise the boundary the
   // importer actually applies rather than a mock that always agrees with it.
-  const pathMappings = new PathMappingService({
-    findPathMappings: vi.fn().mockResolvedValue([{ remotePath: downloadsPath, localPath: downloadsPath }]),
-  } as never);
+  const paths = new PathService(
+    {} as never,
+    {
+      findWriteRoots: vi.fn().mockResolvedValue(options.readOnlySource ? [{ libraryId: 9, path: downloadsPath, readOnly: true }] : []),
+    } as never,
+  );
+  const pathMappings = new PathMappingService(
+    {
+      findPathMappings: vi.fn().mockResolvedValue([{ remotePath: downloadsPath, localPath: downloadsPath }]),
+    } as never,
+    paths,
+  );
+  vi.spyOn(pathMappings, 'assertWithinRoot');
 
   const service = new RequestImportService(
+    paths,
     { getOrThrow: (key: string) => (key === 'storage.appDataPath' ? appDataPath : bookDockPath) } as never,
     downloads as never,
     requests as never,
     gateway as never,
-    { useHardlinks: vi.fn().mockResolvedValue(options.useHardlinks ?? true) } as never,
+    {
+      useHardlinks: vi.fn().mockResolvedValue(options.useHardlinks ?? true),
+      stagesLocally: vi.fn().mockResolvedValue(options.stagesLocally ?? false),
+    } as never,
     pathMappings as never,
     dockRepo as never,
     dockIngest as never,
-    { sanitizeFilename: (name: string) => name } as never,
+    new UploadValidatorService(),
     fulfillment as never,
     removal as never,
     audit as never,
@@ -100,6 +121,7 @@ async function makeHarness(options: { useHardlinks?: boolean } = {}) {
     appDataPath,
     downloadsPath,
     directDownloadsPath,
+    pathMappings,
   };
 }
 
@@ -153,6 +175,18 @@ async function makeFile(dir: string, name: string, contents = 'book'): Promise<s
 }
 
 describe('RequestImportService.importDownload', () => {
+  it('refuses an existing request after its destination becomes read-only', async () => {
+    const harness = await makeHarness();
+    harness.requests.findById.mockResolvedValue({ request: request(), targetLibraryReadOnly: true });
+    const source = await makeFile(harness.downloadsPath, 'source.epub');
+
+    await expect(harness.service.importDownload(download(source))).resolves.toBe(false);
+    expect(harness.fulfillment.failDownload).toHaveBeenCalledWith(expect.anything(), 'This library is read-only.');
+    expect(harness.dockRepo.createUnit).not.toHaveBeenCalled();
+    expect(await readdir(harness.bookDockPath)).toEqual([]);
+    expect(await readFile(source, 'utf8')).toBe('book');
+  });
+
   it('creates the dock row before linking, carrying the request destination and uploader', async () => {
     const harness = await makeHarness();
     const source = await makeFile(join(harness.bookDockPath, '..', 'downloads'), 'dune.epub');
@@ -176,6 +210,19 @@ describe('RequestImportService.importDownload', () => {
     expect(harness.fulfillment.failDownload).not.toHaveBeenCalled();
   });
 
+  it('keeps the sanitized release name for filing even when the dock path needs a suffix', async () => {
+    const harness = await makeHarness();
+    const source = await makeFile(harness.downloadsPath, 'request-7-Dune:Part-2.epub');
+    const taken = await makeFile(harness.bookDockPath, 'request-7-request-7-Dune_Part-2.epub', 'other import');
+
+    await expect(harness.service.importDownload(download(source))).resolves.toBe(true);
+
+    const absolutePath = join(harness.bookDockPath, 'request-7-request-7-Dune_Part-2-2.epub');
+    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'request-7-Dune_Part-2.epub', absolutePath }), []);
+    expect(await readFile(absolutePath, 'utf8')).toBe('book');
+    expect(await readFile(taken, 'utf8')).toBe('other import');
+  });
+
   it('hardlinks rather than copying, so the torrent keeps seeding from the same bytes', async () => {
     const harness = await makeHarness();
     const source = await makeFile(join(harness.bookDockPath, '..', 'downloads'), 'dune.epub');
@@ -186,6 +233,16 @@ describe('RequestImportService.importDownload', () => {
     const [sourceStat, destStat] = await Promise.all([stat(source), stat(dest)]);
     expect(destStat.ino).toBe(sourceStat.ino);
     expect(destStat.nlink).toBe(2);
+  });
+
+  it('copies a protected source without adding a hardlink to its inode', async () => {
+    const harness = await makeHarness({ readOnlySource: true, useHardlinks: true });
+    const source = await makeFile(harness.downloadsPath, 'dune.epub');
+    await expect(harness.service.importDownload(download(source))).resolves.toBe(true);
+    const dest = join(harness.bookDockPath, 'request-7-dune.epub');
+    expect((await stat(source)).nlink).toBe(1);
+    expect((await stat(dest)).ino).not.toBe((await stat(source)).ino);
+    expect(await readFile(dest, 'utf8')).toBe('book');
   });
 
   it('copies instead when the client has hardlinks turned off', async () => {
@@ -209,6 +266,40 @@ describe('RequestImportService.importDownload', () => {
 
     expect(harness.removal.cleanupStagedDirectDownload).toHaveBeenCalledWith(direct);
     expect(await readFile(join(harness.bookDockPath, 'request-7-dune.epub'), 'utf8')).toBe('book');
+  });
+
+  it('offers a finished Usenet job to be removed from its client once the Book Dock holds the import', async () => {
+    const harness = await makeHarness();
+    const source = await makeFile(join(harness.bookDockPath, '..', 'downloads', 'Dune'), 'dune.epub');
+    const usenet = download(source, { source: 'nzb_file' });
+
+    await harness.service.importDownload(usenet);
+
+    expect(harness.removal.removeCompletedDownload).toHaveBeenCalledWith(usenet);
+    expect(await readFile(join(harness.bookDockPath, 'request-7-dune.epub'), 'utf8')).toBe('book');
+  });
+
+  it('imports a staged cloud download from BookOrbit client staging', async () => {
+    const harness = await makeHarness({ stagesLocally: true });
+    const stagedPath = join(harness.appDataPath, 'client-downloads', 'torbox', 'key');
+    const source = await makeFile(stagedPath, 'dune.epub');
+    const staged = download(source);
+
+    await expect(harness.service.importDownload(staged)).resolves.toBe(true);
+
+    expect(harness.pathMappings.assertWithinRoot).toHaveBeenCalledWith(join(harness.appDataPath, 'client-downloads'), source);
+    expect(await readFile(join(harness.bookDockPath, 'request-7-dune.epub'), 'utf8')).toBe('book');
+  });
+
+  it('refuses a staged cloud path outside BookOrbit client staging', async () => {
+    const harness = await makeHarness({ stagesLocally: true });
+    const outside = '/etc/dune.epub';
+    const staged = download(outside);
+
+    await expect(harness.service.importDownload(staged)).resolves.toBe(false);
+
+    expect(harness.pathMappings.assertWithinRoot).toHaveBeenCalledWith(join(harness.appDataPath, 'client-downloads'), outside);
+    expect(harness.fulfillment.failDownload).toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), expect.stringContaining('outside'));
   });
 
   /**
@@ -253,7 +344,7 @@ describe('RequestImportService.importDownload', () => {
       await harness.service.importDownload(download(source));
 
       expect(harness.dockRepo.deleteById).toHaveBeenCalledWith(100);
-      expect(harness.dockIngest.ingestFromWatchedFolder).not.toHaveBeenCalled();
+      expect(harness.dockIngest.queuePlacedFile).not.toHaveBeenCalled();
       await expect(readFile(join(harness.bookDockPath, 'request-7-dune.epub'), 'utf8')).rejects.toThrow();
     });
 
@@ -308,6 +399,7 @@ describe('RequestImportService.importDownload', () => {
         totalBytes: 4,
       },
       [3],
+      true,
     );
     expect(order.slice(0, 4)).toEqual(['request', 'download', 'progress', 'changed']);
   });
@@ -333,13 +425,13 @@ describe('RequestImportService.importDownload', () => {
     await expect(harness.service.importDownload(download(source))).resolves.toBe(true);
   });
 
-  /** The artwork and the sidecar travel with the book now instead of being left behind. */
+  /** The artwork and the sidecar travel with the book instead of being left behind. */
   it('keeps a release folder together as one unit, anchored on its book file', async () => {
     const harness = await makeHarness();
     const folder = join(harness.bookDockPath, '..', 'downloads', 'Dune-release');
     await makeFile(folder, 'dune.epub');
     await makeFile(folder, 'cover.jpg');
-    await makeFile(folder, 'release.nfo');
+    await makeFile(folder, 'metadata.opf');
 
     await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
 
@@ -349,10 +441,118 @@ describe('RequestImportService.importDownload', () => {
       expect.arrayContaining([
         expect.objectContaining({ fileName: 'dune.epub', role: 'content', sortOrder: 0 }),
         expect.objectContaining({ fileName: 'cover.jpg', role: 'cover', sortOrder: null }),
-        expect.objectContaining({ fileName: 'release.nfo', role: 'metadata', sortOrder: null }),
+        expect.objectContaining({ fileName: 'metadata.opf', role: 'metadata', sortOrder: null }),
       ]),
     );
-    expect((await readdir(unitDirectory)).sort()).toEqual(['cover.jpg', 'dune.epub', 'release.nfo']);
+    expect((await readdir(unitDirectory)).sort()).toEqual(['cover.jpg', 'dune.epub', 'metadata.opf']);
+  });
+
+  /** Issue 2437: release notes and checksums were filed into the library beside the book. */
+  describe('release junk', () => {
+    it('leaves it behind and keeps everything else', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.downloadsPath, 'Dune-release');
+      const junk = ['release.nfo', 'file_id.diz', 'dune.sfv', 'dune.vol0+1.par2', 'Visit us.url'];
+      for (const name of ['dune.m4b', 'dune.cue', 'booklet-01.jpg', 'notes.txt', ...junk]) await makeFile(folder, name);
+
+      await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
+
+      const kept = ['booklet-01.jpg', 'dune.cue', 'dune.m4b', 'notes.txt'];
+      expect((await readdir(join(harness.bookDockPath, 'request-7-Dune-release'))).sort()).toEqual(kept);
+      const [, children] = harness.dockRepo.createUnit.mock.calls[0] as [unknown, Array<{ fileName: string }>];
+      expect(children.map((child) => child.fileName).sort()).toEqual(kept);
+      // Still seeding, perhaps: the download itself is never edited.
+      expect(await readdir(folder)).toHaveLength(9);
+    });
+
+    /** Verification falls back to the folder's name for a file that states no title of its own. */
+    it('still gives the book its folder when nothing else is left', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.downloadsPath, 'Dune-release');
+      await makeFile(folder, 'dune.epub');
+      await makeFile(folder, 'release.nfo');
+
+      await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
+
+      const unitDirectory = join(harness.bookDockPath, 'request-7-Dune-release');
+      expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'dune.epub', unitDirectory }), [
+        expect.objectContaining({ fileName: 'dune.epub', role: 'content', sortOrder: 0 }),
+      ]);
+      expect(await readdir(unitDirectory)).toEqual(['dune.epub']);
+    });
+
+    it('keeps what a person uploaded themselves', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.appDataPath, 'request-uploads', 'Dune');
+      await makeFile(folder, 'dune.epub');
+      await makeFile(folder, 'dune.nfo');
+
+      await expect(harness.service.importDownload(download(folder, { source: 'upload', downloadClientId: null }))).resolves.toBe(true);
+
+      expect((await readdir(join(harness.bookDockPath, 'request-7-Dune'))).sort()).toEqual(['dune.epub', 'dune.nfo']);
+    });
+  });
+
+  /** SABnzbd names a finished folder, and often the book in it, after the job BookOrbit named. */
+  describe('the SABnzbd job prefix', () => {
+    const KEY = 'a'.repeat(64);
+    const JOB = `bookorbit-2-${KEY}-Author-Title.2025.EPUB`;
+    const sabDownload = (path: string) => download(path, { downloadClientId: 2, clientKey: KEY });
+
+    it('does not reach the Book Dock, for a folder or the files in it', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.downloadsPath, JOB);
+      await makeFile(folder, `${JOB}.epub`);
+      await makeFile(folder, 'cover.jpg');
+
+      await expect(harness.service.importDownload(sabDownload(folder))).resolves.toBe(true);
+
+      const unitDirectory = join(harness.bookDockPath, 'request-7-Author-Title.2025.EPUB');
+      expect((await readdir(unitDirectory)).sort()).toEqual(['Author-Title.2025.EPUB.epub', 'cover.jpg']);
+      // The finished job keeps its name: that is how SABnzbd's own copy is found again.
+      expect((await readdir(folder)).sort()).toEqual([`${JOB}.epub`, 'cover.jpg']);
+    });
+
+    it('does not reach the Book Dock for a lone file', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.downloadsPath, JOB);
+      await makeFile(folder, `${JOB}.epub`);
+
+      await expect(harness.service.importDownload(sabDownload(folder))).resolves.toBe(true);
+
+      expect(await readdir(harness.bookDockPath)).toEqual(['request-7-Author-Title.2025.EPUB.epub']);
+      expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'Author-Title.2025.EPUB.epub' }), []);
+    });
+
+    it('does not reach the list of books to choose from, whose paths still name the real files', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.downloadsPath, JOB);
+      await makeFile(folder, `${JOB}.epub`);
+      await makeFile(folder, 'Bonus.pdf');
+
+      await expect(harness.service.importDownload(sabDownload(folder))).resolves.toBe(true);
+
+      const { releaseUnits } = harness.fulfillment.holdForReview.mock.calls[0][3];
+      expect(releaseUnits).toHaveLength(2);
+      expect(releaseUnits).toContainEqual(expect.objectContaining({ title: 'Author Title 2025 EPUB', primaryPath: `${JOB}.epub` }));
+      expect(releaseUnits).toContainEqual(expect.objectContaining({ title: 'Bonus', primaryPath: 'Bonus.pdf' }));
+    });
+
+    it('stays when taking it off would give two files one name', async () => {
+      const harness = await makeHarness();
+      const folder = join(harness.downloadsPath, JOB);
+      await makeFile(folder, 'Author-Title.epub');
+      await makeFile(folder, `bookorbit-2-${KEY}-art.jpg`);
+      await makeFile(folder, 'art.jpg');
+
+      await expect(harness.service.importDownload(sabDownload(folder))).resolves.toBe(true);
+
+      expect((await readdir(join(harness.bookDockPath, 'request-7-Author-Title.2025.EPUB'))).sort()).toEqual([
+        'Author-Title.epub',
+        'art.jpg',
+        `bookorbit-2-${KEY}-art.jpg`,
+      ]);
+    });
   });
 
   it('imports a multipart audiobook as one ordered unit', async () => {
@@ -433,11 +633,16 @@ describe('RequestImportService.importDownload', () => {
 
     expect(harness.fulfillment.failDownload).not.toHaveBeenCalled();
     expect(harness.dockRepo.createUnit).not.toHaveBeenCalled();
+    // The books are still needed in the client's folder until somebody picks one.
+    expect(harness.removal.removeCompletedDownload).not.toHaveBeenCalled();
     expect(harness.fulfillment.holdForReview).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ id: 7 }),
       'this release contains 2 separate books, so one has to be chosen',
-      { releaseUnits: [expect.objectContaining({ index: 0, title: 'Mort' }), expect.objectContaining({ index: 1, title: 'Small Gods' })] },
+      {
+        releaseUnits: [expect.objectContaining({ index: 0, title: 'Mort' }), expect.objectContaining({ index: 1, title: 'Small Gods' })],
+        notice: { reviewCode: 'multiple_books', count: 2 },
+      },
     );
   });
 
@@ -458,6 +663,7 @@ describe('RequestImportService.importDownload', () => {
       expect.anything(),
       expect.objectContaining({ id: 7 }),
       expect.stringContaining('deeper or larger than BookOrbit reads'),
+      { notice: { reviewCode: 'release_too_large' } },
     );
   });
 
@@ -474,6 +680,7 @@ describe('RequestImportService.importDownload', () => {
       expect.anything(),
       expect.objectContaining({ id: 7 }),
       expect.stringContaining('deeper or larger than BookOrbit reads'),
+      { notice: { reviewCode: 'release_too_large' } },
     );
   });
 
@@ -524,7 +731,10 @@ describe('RequestImportService.importDownload', () => {
 
       await harness.service.importChosenUnit(7, 11, 1);
 
-      expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'request-7-Small Gods.epub' }), []);
+      expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(
+        expect.objectContaining({ fileName: 'Small Gods.epub', absolutePath: join(harness.bookDockPath, 'request-7-Small Gods.epub') }),
+        [],
+      );
     });
 
     it('refuses an index that is not one of the books on offer', async () => {
@@ -572,7 +782,10 @@ describe('RequestImportService.importDownload', () => {
     await expect(harness.service.importDownload(download(source))).resolves.toBe(true);
 
     expect(harness.dockRepo.createUnit).toHaveBeenCalledTimes(2);
-    expect(harness.dockRepo.createUnit).toHaveBeenLastCalledWith(expect.objectContaining({ fileName: 'request-7-dune-2.epub' }), []);
+    expect(harness.dockRepo.createUnit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ fileName: 'dune.epub', absolutePath: join(harness.bookDockPath, 'request-7-dune-2.epub') }),
+      [],
+    );
   });
 
   it('takes the next free name on EEXIST without deleting the file that won the race', async () => {
@@ -609,7 +822,10 @@ describe('RequestImportService.importDownload', () => {
     await makeFile(join(folder, 'Sample'), 'preview.pdf');
 
     await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
-    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'request-7-dune.epub', unitDirectory: null }), []);
+    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(
+      expect.objectContaining({ fileName: 'dune.epub', absolutePath: join(harness.bookDockPath, 'request-7-dune.epub'), unitDirectory: null }),
+      [],
+    );
   });
 
   /** RAR packaging is normal on private trackers, so a broken one must say what is actually wrong. */
@@ -630,7 +846,7 @@ describe('RequestImportService.importDownload', () => {
 
     await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
 
-    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'request-7-Dune.epub' }), []);
+    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'Dune.epub' }), []);
     expect(await readFile(join(harness.bookDockPath, 'request-7-Dune.epub'), 'utf8')).toBe('book bytes');
   });
 
@@ -662,7 +878,7 @@ describe('RequestImportService.importDownload', () => {
 
     await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
 
-    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'request-7-Dune.epub' }), []);
+    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'Dune.epub' }), []);
     expect(await readFile(join(harness.bookDockPath, 'request-7-Dune.epub'), 'utf8')).toBe('book bytes');
   });
 
@@ -690,7 +906,10 @@ describe('RequestImportService.importDownload', () => {
     await writeFile(join(folder, 'Saga 001.cbz'), zipOf([{ name: '01.jpg', contents: 'page' }]));
 
     await expect(harness.service.importDownload(download(folder))).resolves.toBe(true);
-    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(expect.objectContaining({ fileName: 'request-7-Saga 001.cbz', format: 'cbz' }), []);
+    expect(harness.dockRepo.createUnit).toHaveBeenCalledWith(
+      expect.objectContaining({ fileName: 'Saga 001.cbz', absolutePath: join(harness.bookDockPath, 'request-7-Saga 001.cbz'), format: 'cbz' }),
+      [],
+    );
   });
 
   it('rejects a release with no supported book file', async () => {
@@ -745,7 +964,7 @@ describe('RequestImportService.importDownload', () => {
 
     await harness.service.importDownload(download(source));
 
-    expect(harness.dockIngest.ingestFromWatchedFolder).toHaveBeenCalledWith(join(harness.bookDockPath, 'request-7-dune.epub'));
+    expect(harness.dockIngest.queuePlacedFile).toHaveBeenCalledWith(join(harness.bookDockPath, 'request-7-dune.epub'));
     expect(harness.downloads.update).toHaveBeenCalledWith(11, expect.objectContaining({ status: 'importing', bookDockFileId: 100 }));
     expect(harness.requests.updateIf).toHaveBeenCalledWith(
       7,
@@ -758,6 +977,26 @@ describe('RequestImportService.importDownload', () => {
     const harness = await makeHarness();
     await expect(harness.service.importDownload(download('', { contentPath: null }))).resolves.toBe(false);
     expect(harness.fulfillment.failDownload).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('did not report'));
+  });
+
+  it('records an unreadable download with a code and the path it tried, keeping the same reason', async () => {
+    const harness = await makeHarness();
+    const missing = join(harness.downloadsPath, 'Frank Herbert - Dune ');
+
+    await expect(harness.service.importDownload(download(missing))).resolves.toBe(false);
+
+    expect(harness.fulfillment.failDownload).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 11 }),
+      `The downloaded content is not readable at ${missing}`,
+      { code: 'DOWNLOAD_UNREADABLE', meta: { path: missing } },
+    );
+  });
+
+  it('leaves a failure it has no code for unclassified', async () => {
+    const harness = await makeHarness();
+    await harness.service.importDownload(download('', { contentPath: null }));
+    expect(harness.fulfillment.failDownload).toHaveBeenCalledTimes(1);
+    expect(harness.fulfillment.failDownload.mock.calls[0]).toHaveLength(2);
   });
 });
 

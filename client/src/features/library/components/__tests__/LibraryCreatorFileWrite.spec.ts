@@ -57,18 +57,26 @@ describe('LibraryCreatorFileWrite', () => {
     return control
   }
 
-  it('emits the two switches and hides the per-format table while writing is off', async () => {
+  it('emits the library file settings and hides the per-format table while writing is off', async () => {
     const wrapper = mountComponent()
 
     expect(wrapper.text()).toContain('Rename files after metadata changes')
     expect(wrapper.text()).not.toContain('Include cover image')
     const switches = wrapper.findAll('[role="switch"]')
-    expect(switches).toHaveLength(2)
+    expect(switches).toHaveLength(3)
 
     await switches[0]!.trigger('click')
     await switches[1]!.trigger('click')
+    await switches[2]!.trigger('click')
+    expect(wrapper.emitted('update:readOnly')).toEqual([[true]])
     expect(wrapper.emitted('update:fileRenameEnabled')).toEqual([[true]])
     expect(wrapper.emitted('update:fileWriteEnabled')).toEqual([[true]])
+  })
+
+  it('disables both write switches in a read-only library even with saved write settings', () => {
+    const wrapper = mountComponent({ ...ALL_ENABLED, readOnly: true })
+    expect(wrapper.findAll('[role="switch"]:disabled')).toHaveLength(2)
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(0)
   })
 
   it('emits an update for every format checkbox', async () => {
@@ -80,7 +88,7 @@ describe('LibraryCreatorFileWrite', () => {
     await checkbox(wrapper, 'Write comic archive metadata').setValue(false)
     await checkbox(wrapper, 'Write Kindle metadata').setValue(false)
     await checkbox(wrapper, 'Write audio metadata').setValue(false)
-    await checkbox(wrapper, 'Write read-along EPUB metadata').setValue(false)
+    await checkbox(wrapper, 'Write read-aloud EPUB metadata').setValue(false)
 
     expect(wrapper.emitted('update:fileWriteEpubEnabled')).toEqual([[false]])
     expect(wrapper.emitted('update:fileWriteFb2Enabled')).toEqual([[false]])
@@ -116,9 +124,9 @@ describe('LibraryCreatorFileWrite', () => {
   it('shows read-along EPUBs as their own row, off by default, without a library count', () => {
     const wrapper = mountComponent({ fileWriteEnabled: true, formatCounts: { epub: 378 } })
 
-    const row = wrapper.findAll('li').find((node) => node.text().includes('Read-along EPUB'))!
+    const row = wrapper.findAll('li').find((node) => node.text().includes('Read-aloud EPUB'))!
     expect(row.text()).toContain('synced narration')
-    expect((checkbox(wrapper, 'Write read-along EPUB metadata').element as HTMLInputElement).checked).toBe(false)
+    expect((checkbox(wrapper, 'Write read-aloud EPUB metadata').element as HTMLInputElement).checked).toBe(false)
     expect(wrapper.get('#readAlong-max-size').attributes('disabled')).toBeDefined()
     expect(row.text()).toContain('–')
   })

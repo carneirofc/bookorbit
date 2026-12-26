@@ -49,6 +49,7 @@ export const BOOK_FILE_WRITE_FIELDS = [
   ...CORE_BOOK_FILE_WRITE_FIELDS,
   ...COMMON_PROVIDER_BOOK_FILE_WRITE_FIELDS,
   ...COMIC_BOOK_FILE_WRITE_FIELDS,
+  "sortTitle",
   "itunesId",
   "audibleId",
   "librofmId",
@@ -60,6 +61,7 @@ export type BookFileWriteField = (typeof BOOK_FILE_WRITE_FIELDS)[number];
 
 export const BOOK_FILE_WRITE_FIELD_LABELS = {
   title: "Title",
+  sortTitle: "Sort title",
   subtitle: "Subtitle",
   description: "Description",
   publisher: "Publisher",
@@ -104,9 +106,12 @@ export const BOOK_FILE_WRITE_FIELD_LABELS = {
   coverBytes: "Cover",
 } as const satisfies Record<BookFileWriteField, string>;
 
+// Only EPUB carries a Sort Title (a `file-as` refinement and Calibre's `calibre:title_sort`); every
+// other format has no slot for one, so it stays out of the core list the other formats share.
 export const EPUB_BOOK_FILE_WRITE_FIELDS = [
   ...CORE_BOOK_FILE_WRITE_FIELDS,
   ...COMMON_PROVIDER_BOOK_FILE_WRITE_FIELDS,
+  "sortTitle",
   "itunesId",
   "coverBytes",
 ] as const satisfies readonly BookFileWriteField[];
@@ -202,6 +207,31 @@ export type WriteResult = {
   /** Per-file outcome counts, present when a book wrote to more than one file. `status` stays the aggregate. */
   fileCounts?: WriteResultFileCounts;
 };
+
+/** Why embedding a book's audiobook cover in its read-along EPUBs did what it did, for copy a client localizes. */
+export const AUDIO_COVER_EMBED_CODES = [
+  "embedded",
+  "unchanged",
+  "no_read_along_file",
+  "no_audio_cover",
+  "write_disabled",
+  "over_size_limit",
+  "unsupported",
+  "failed",
+] as const;
+
+export type AudioCoverEmbedCode = (typeof AUDIO_COVER_EMBED_CODES)[number];
+
+export type AudioCoverEmbedResult = WriteResult & { code: AudioCoverEmbedCode };
+
+/**
+ * One event of the stream that embeds audiobook covers into the read-along EPUBs of a selection of
+ * books. `started` comes first and counts the books that hold one, which is fewer than were selected.
+ */
+export type AudioCoverEmbedProgressEvent =
+  | { started: true; total: number }
+  | { bookId: number; status: "success" | "failed" | "skipped"; reason?: string }
+  | { done: true; processed: number; succeeded: number; failed: number; skipped: number; cancelled: boolean };
 
 export type LibraryFileSyncProgressEvent =
   | { bookId: number; status: "success" | "failed" | "skipped"; reason?: string }

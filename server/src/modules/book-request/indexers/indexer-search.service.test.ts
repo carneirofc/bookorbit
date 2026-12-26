@@ -237,6 +237,23 @@ describe('IndexerSearchService', () => {
     expect(result.releases[0].score).toBeGreaterThan(result.releases[1].score);
   });
 
+  it('keeps a different series volume below the auto-grab score floor', async () => {
+    const torznab = {
+      search: vi
+        .fn()
+        .mockResolvedValue([
+          release({ guid: 'wrong', title: 'Example Title 3 - Author Name [EPUB]' }),
+          release({ guid: 'right', title: 'Example Title 1 - Author Name [EPUB]' }),
+        ]),
+    };
+    const { service } = makeService([indexer()], { torznab });
+
+    const result = await service.search(request({ title: 'Example Title', authors: ['Author Name'], seriesName: 'Example Title', seriesIndex: 1 }));
+
+    expect(result.releases.map((item) => item.guid)).toEqual(['right', 'wrong']);
+    expect(result.releases.find((item) => item.guid === 'wrong')?.score).toBeLessThan(50);
+  });
+
   it('records the outcome of every source that took part in a real search', async () => {
     const torznab = { search: vi.fn().mockResolvedValue([release()]) };
     const archive = { search: vi.fn().mockRejectedValue(new Error('tracker is offline')) };
@@ -542,6 +559,98 @@ describe('IndexerSearchService', () => {
     );
     expect(torznab.search).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: 'Dune', author: null }), expect.anything(), expect.anything());
     expect(result.releases).toHaveLength(1);
+  });
+
+  describe('a title a release name spells differently', () => {
+    const sent = (search: ReturnType<typeof vi.fn>) =>
+      search.mock.calls.map(([query, config]) => [
+        (query as { title: string }).title,
+        (query as { author: string | null }).author,
+        (config as ResolvedIndexerConfig).categories.audiobook.length > 0,
+      ]);
+    const german = { title: 'Die Heiligtümer', authors: ['Jörg Müller'], mediaKind: 'audiobook', language: 'de' } as const;
+
+    it('retries spelled out, and only after the request as written found nothing', async () => {
+      const newznab = {
+        search: vi.fn((query: { title: string }) =>
+          Promise.resolve(
+            query.title === 'Die Heiligtuemer' ? [release({ title: 'Joerg.Mueller.Die.Heiligtuemer.German.MP3-GRP', format: 'mp3' })] : [],
+          ),
+        ),
+      };
+      const { service } = makeService([indexer({ adapterType: 'newznab' })], { newznab });
+
+      const result = await service.search(request(german));
+
+      expect(sent(newznab.search)).toEqual([
+        ['Die Heiligtümer', 'Jörg Müller', true],
+        ['Die Heiligtümer', null, true],
+        ['Die Heiligtuemer', 'Joerg Mueller', true],
+      ]);
+      expect(result.releases).toHaveLength(1);
+      expect(result.indexers[0]).toMatchObject({ ok: true, count: 1 });
+    });
+
+    it('never respells once the request as written has found something', async () => {
+      const newznab = { search: vi.fn().mockResolvedValue([release({ format: 'mp3' })]) };
+      const { service } = makeService([indexer({ adapterType: 'newznab' })], { newznab });
+
+      await service.search(request(german));
+
+      expect(newznab.search).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops after both spellings, with and without the author', async () => {
+      const newznab = { search: vi.fn().mockResolvedValue([]) };
+      const { service } = makeService([indexer({ adapterType: 'newznab' })], { newznab });
+
+      const result = await service.search(request(german));
+
+      expect(sent(newznab.search)).toEqual([
+        ['Die Heiligtümer', 'Jörg Müller', true],
+        ['Die Heiligtümer', null, true],
+        ['Die Heiligtuemer', 'Joerg Mueller', true],
+        ['Die Heiligtuemer', null, true],
+      ]);
+      expect(result.indexers[0]).toMatchObject({ ok: true, count: 0 });
+    });
+
+    it('asks once per spelling when the request names no author', async () => {
+      const newznab = { search: vi.fn().mockResolvedValue([]) };
+      const { service } = makeService([indexer({ adapterType: 'newznab' })], { newznab });
+
+      await service.search(request({ ...german, authors: [] }));
+
+      expect(sent(newznab.search)).toEqual([
+        ['Die Heiligtümer', null, true],
+        ['Die Heiligtuemer', null, true],
+      ]);
+    });
+
+    it('drops the category filter for both spellings', async () => {
+      const newznab = { search: vi.fn().mockResolvedValue([]) };
+      const { service } = makeService([indexer({ adapterType: 'newznab', autoExpandCategories: true })], { newznab });
+
+      await service.search(request({ ...german, authors: [] }));
+
+      expect(sent(newznab.search).slice(2)).toEqual([
+        ['Die Heiligtümer', null, false],
+        ['Die Heiligtuemer', null, false],
+      ]);
+    });
+
+    it('reports a respelled retry that fails instead of calling the search empty', async () => {
+      const newznab = {
+        search: vi.fn((query: { title: string }) =>
+          query.title === 'Die Heiligtümer' ? Promise.resolve([]) : Promise.reject(new IndexerSearchException('throttled', 'slow down')),
+        ),
+      };
+      const { service } = makeService([indexer({ adapterType: 'newznab' })], { newznab });
+
+      const result = await service.search(request(german));
+
+      expect(result.indexers[0]).toMatchObject({ ok: false, failure: 'throttled' });
+    });
   });
 
   /** Reopening the picker must not re-hit a private tracker; `refresh` is the way past that. */
@@ -851,6 +960,24 @@ describe('IndexerSearchService', () => {
     const result = await service.search(request());
 
     expect(result.releases.map((item) => item.guid)).toEqual(['higher-priority', 'lower-priority']);
+  });
+
+  it('breaks a tie of score and seeders on completed downloads, and an uncounted release goes last', async () => {
+    const torznab = {
+      search: vi
+        .fn()
+        .mockResolvedValue([
+          release({ guid: 'uncounted' }),
+          release({ guid: 'few', grabs: 3 }),
+          release({ guid: 'many', grabs: 1240 }),
+          release({ guid: 'more-seeded', seeders: 11, grabs: 0 }),
+        ]),
+    };
+    const { service } = makeService([indexer()], { torznab });
+
+    const result = await service.search(request());
+
+    expect(result.releases.map((item) => item.guid)).toEqual(['more-seeded', 'many', 'few', 'uncounted']);
   });
 
   it('expands categories only after a successful empty response', async () => {

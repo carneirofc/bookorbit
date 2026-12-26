@@ -1,23 +1,39 @@
 import type { ConfigType } from '@nestjs/config';
 import { BadRequestException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
-import { realpath } from 'fs/promises';
+import { lstat, realpath } from 'fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 
 import { storageConfig } from '../../config/config';
 
 const MAX_BROWSE_PATH_LENGTH = 4096;
+/** How often one path may turn out to exist after all before the check gives up on it settling. */
+const MAX_REAPPEARANCES = 10;
 
 @Injectable()
 export class PathPolicyService {
   private readonly browseRoot: string;
+  private readonly appDataPath: string | null;
   private canonicalBrowseRootPromise: Promise<string> | null = null;
+  private canonicalAppDataPathPromise: Promise<string | null> | null = null;
 
   constructor(@Inject(storageConfig.KEY) storage: ConfigType<typeof storageConfig>) {
     this.browseRoot = resolve(storage.libraryBrowseRoot);
+    this.appDataPath = storage.appDataPath ? resolve(storage.appDataPath) : null;
   }
 
   getBrowseRoot(): string {
     return this.browseRoot;
+  }
+
+  getAppDataPath(): string | null {
+    return this.appDataPath;
+  }
+
+  /** The data folder with symlinks resolved, so it matches paths read from the disk. */
+  getCanonicalAppDataPath(): Promise<string | null> {
+    if (!this.appDataPath) return Promise.resolve(null);
+    this.canonicalAppDataPathPromise ??= realpath(this.appDataPath).catch(() => this.appDataPath);
+    return this.canonicalAppDataPathPromise;
   }
 
   async resolveBrowsePath(rawPath?: string | null): Promise<string> {
@@ -59,25 +75,11 @@ export class PathPolicyService {
     const lexicalRelativePath = relative(rootPath, resolvedPath);
     if (lexicalRelativePath === '..' || lexicalRelativePath.startsWith(`..${sep}`) || isAbsolute(lexicalRelativePath)) return false;
 
-    const suffixSegments: string[] = [];
-    let current = resolvedPath;
     let canonicalPath: string;
-
-    while (true) {
-      try {
-        const canonicalAncestor = await realpath(current);
-        canonicalPath = suffixSegments.reduceRight((built, segment) => join(built, segment), canonicalAncestor);
-        break;
-      } catch (error) {
-        const code = getErrorCode(error);
-        if (code !== 'ENOENT' && code !== 'ENOTDIR') return false;
-      }
-
-      const parent = dirname(current);
-      if (parent === current) return false;
-
-      suffixSegments.push(basename(current));
-      current = parent;
+    try {
+      canonicalPath = await canonicalizeWithExistingAncestor(resolvedPath);
+    } catch {
+      return false;
     }
 
     const canonicalRelativePath = relative(canonicalRoot, canonicalPath);
@@ -93,27 +95,41 @@ export class PathPolicyService {
   }
 }
 
-async function canonicalizeWithExistingAncestor(resolvedPath: string): Promise<string> {
+export async function canonicalizeWithExistingAncestor(resolvedPath: string): Promise<string> {
   const suffixSegments: string[] = [];
   let current = resolvedPath;
+  let reappearances = 0;
 
   while (true) {
     try {
       const canonical = await realpath(current);
       return suffixSegments.reduceRight((built, segment) => join(built, segment), canonical);
     } catch (error) {
-      const code = getErrorCode(error);
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return resolvedPath;
-      }
+      if (getErrorCode(error) !== 'ENOENT') throw unverifiablePath();
+    }
+
+    const found = await lstat(current).catch((error: unknown) => {
+      if (getErrorCode(error) === 'ENOENT') return null;
+      throw unverifiablePath();
+    });
+    if (found) {
+      // realpath also reports ENOENT for a dangling link. A future write could create its target.
+      if (found.isSymbolicLink() || ++reappearances > MAX_REAPPEARANCES) throw unverifiablePath();
+      // Anything else was created since, as when books by one author upload side by side. It is resolved
+      // again rather than assumed, so the answer is still the path the disk gives.
+      continue;
     }
 
     const parent = dirname(current);
-    if (parent === current) return resolvedPath;
+    if (parent === current) throw unverifiablePath();
 
     suffixSegments.push(basename(current));
     current = parent;
   }
+}
+
+function unverifiablePath(): ForbiddenException {
+  return new ForbiddenException('Cannot verify the resolved filesystem path');
 }
 
 function getErrorCode(error: unknown): string | undefined {

@@ -14,7 +14,17 @@
     "previous": "Forrige",
     "retry": "Forsøg igen",
     "yes": "Ja",
-    "no": "Nej"
+    "no": "Nej",
+    "show": "Vis",
+    "hide": "Skjul",
+    "undo": "Fortryd",
+    "pagination": {
+      "label": "Paginering",
+      "pageOf": "Side {page} af {totalPages}",
+      "previousPage": "Forrige side",
+      "nextPage": "Næste side",
+      "goToPage": "Gå til side {page}"
+    }
   },
   "settings": {
     "privacySharing": {
@@ -97,9 +107,23 @@
       },
       "theme": {
         "title": "Tema",
+        "style": {
+          "label": "Udseende",
+          "hint": "Det overordnede udseende af appen. Tilstand, accent, hjørner og baggrund beholder deres indstillinger.",
+          "bookorbit": {
+            "description": "Tonede flader, glaspaneler og overskrifter med seriffer."
+          },
+          "nostalgia": {
+            "label": "Nostalgisk",
+            "description": "Neutrale flader, systemskrift, flade paneler og en glød i toppen."
+          }
+        },
         "colorScheme": {
           "label": "Farve skema",
           "hint": "Lys eller mørk grænseflade"
+        },
+        "surfacePalette": {
+          "label": "Overflade"
         },
         "accents": {
           "grey": "Grå",
@@ -388,14 +412,6 @@
       },
       "behavior": {
         "title": "Biblioteksadfærd",
-        "thumbnailClicks": {
-          "label": "Thumbnail clicks",
-          "hint": "Vælg hvad der sker, når du åbner en bog fra gitter og listevisninger",
-          "readFirst": "Læs først",
-          "readFirstHint": "Åbn læseren, når en læsbar fil findes",
-          "openDetails": "Åbn detaljer",
-          "openDetailsHint": "Gå til bogdetaljesiden fra gitter og liste miniaturer"
-        },
         "filterPreview": {
           "label": "Vis forhåndsvisning af filter som standard",
           "hint": "Udvid det aktive filter og sortere resumé, når du åbner en smartScope"
@@ -4457,18 +4473,6 @@
       "seeAllLibraries": "Se alle biblioteker ({count})",
       "seeAllSmartScopes": "Se alle smarte skoper ({count})",
       "seeAllCollections": "Se alle samlinger ({count})",
-      "podcasts": "Podcasts",
-      "newPodcastLibrary": "New Podcast Library",
-      "noPodcastLibraries": "No podcast libraries yet",
-      "filterPodcastLibraries": "Filter podcast libraries",
-      "filterPodcastLibrariesPlaceholder": "Filter podcast libraries...",
-      "seeAllPodcastLibraries": "See all podcast libraries ({count})",
-      "queue": "Queue",
-      "mode": {
-        "books": "Books",
-        "podcasts": "Podcasts",
-        "switcherAria": "Switch between books and podcasts"
-      },
       "updateAvailable": "Opdater {version}",
       "zones": {
         "browse": "Gennemse"
@@ -4588,8 +4592,7 @@
       "sort": {
         "custom": "Tilpasset ordre",
         "name": "Navn",
-        "bookCount": "Antal bøger",
-        "showCount": "Show count"
+        "bookCount": "Antal bøger"
       },
       "ascending": "Stigende",
       "descending": "Faldende",
@@ -4598,9 +4601,7 @@
       "noMatches": "Ingen match",
       "noMatchesHint": "Prøv et andet søgeord.",
       "bookCount": "Bøger: {count}",
-      "showCount": "Shows: {count}",
       "librariesEmptyHint": "Opret et bibliotek for at begynde at tilføje bøger.",
-      "podcastLibrariesEmptyHint": "Create a podcast library to start following shows.",
       "smartScopesEmptyHint": "Smart scopes gemme et sæt filtre, du bruger ofte.",
       "collectionsEmptyHint": "Samlinger gruppebøger, du vælger i hånden."
     }
@@ -4637,16 +4638,13 @@
     "common": {
       "failedToLoad": "Kunne ikke indlæse",
       "retry": "Forsøg igen",
-      "untitled": "Unavngivet",
-      "cover": "Omslag",
-      "bookCover": "Bogomslag"
+      "untitled": "Unavngivet"
     },
     "scroller": {
       "failedToLoad": "Indlæsning mislykkedes.",
       "empty": {
         "continueReading": "Ingen bøger i gang endnu. Begynd at læse en for at se den her.",
         "continueListening": "Ingen audiobooks i gang endnu. Begynd at lytte til en for at se det her.",
-        "continuePodcasts": "No podcast episodes in progress yet. Start one to see it here.",
         "wantToRead": "Ingen bøger markeret ønsker at læse endnu.",
         "upNextInSeries": "Ingen næste-serie plukker endnu. Afslut et volumen til overfladen den næste.",
         "recentlyAdded": "Ingen bøger i dit bibliotek endnu.",
@@ -4655,41 +4653,22 @@
       }
     },
     "settings": {
-      "title": "Tilpas Dashboard",
-      "tabs": {
-        "widgets": "Widgets",
-        "shelves": "Hylder"
-      },
       "widgetNames": {
         "readingStreak": "Læser Streak",
         "currentlyReading": "Læser Aktuelt",
         "readingGoal": "Læser Mål",
-        "readingDna": "Læser DNA",
         "monthlyChallenge": "Månedlig Udfordring",
-        "highlightOfTheDay": "Fremhævning af dagen",
-        "neglectedGems": "Oversete Gems",
-        "readingRhythm": "Læser Rytme",
-        "diversityScore": "Mangfoldighed Score",
-        "libraryOverview": "Biblioteks Oversigt",
-        "yearProjection": "Årsprojektion",
-        "longWait": "Den Lange Vent"
+        "highlightOfTheDay": "Fremhævning af dagen"
       },
       "shelfNames": {
         "recentlyAdded": "Senest Tilføjet",
         "continueReading": "Fortsæt Læsning",
         "continueListening": "Fortsæt Lytning",
-        "continuePodcasts": "Continue Podcasts",
         "wantToRead": "Vil du læse",
         "upNextInSeries": "Næste i serie",
         "random": "Opdag Noget Nyt",
         "smartScope": "Smart Anvendelsesområde"
-      },
-      "reorderHintWidget": "Træk for at ændre rækkefølge. Skift for at vise eller skjule en widget.",
-      "reorderHintShelf": "Træk for at omarrangere. Skift for at vise eller skjule en hylde.",
-      "smartScope": "Smart Anvendelsesområde",
-      "noSmartScopes": "Endnu ingen Smart Scopes endnu. Opret en fra sidebjælken.",
-      "addShelf": "Tilføj hylde",
-      "resetToDefaults": "Nulstil til standardindstillinger"
+      }
     },
     "welcome": {
       "emptyTitle": "Dit bibliotek er tomt",
@@ -4701,100 +4680,16 @@
     "widgets": {
       "currentlyReading": {
         "title": "Læser Aktuelt",
-        "empty": "Ingen bøger i gang. Begynd at læse en for at se den her.",
-        "continueReading": "Fortsæt læsning"
-      },
-      "diversityScore": {
-        "title": "Mangfoldighed Score",
-        "notEnoughData": "Læs mindst 3 bøger for at se din mangfoldighed score",
-        "booksAnalyzed": "{count, plural, =0 {ingen bøger analyseret} one {# bog analyseret} other {# bøger analyseret}}",
-        "subScores": {
-          "genre": "Genre",
-          "author": "Forfatter",
-          "era": "Era",
-          "language": "Lang"
-        }
+        "empty": "Ingen bøger i gang. Begynd at læse en for at se den her."
       },
       "highlightOfTheDay": {
         "title": "Fremhævning af dagen",
         "empty": "Fremhæv passager under læsning for at se dem her"
       },
-      "libraryOverview": {
-        "title": "Biblioteks Oversigt",
-        "empty": "Dit bibliotek er tomt. Tilføj nogle bøger for at komme i gang.",
-        "addedThisYear": "+{count} tilføjet i år",
-        "stats": {
-          "books": "Bøger",
-          "authors": "Forfattere",
-          "series": "Serie",
-          "storage": "Lagerplads"
-        }
-      },
-      "longWait": {
-        "title": "Den Lange Vent",
-        "empty": "Ingen bøger venter. Du har startet alt!",
-        "daysWaiting": "dage venter",
-        "pages": "{count, plural, =0 {ingen sider} one {# side} other {# sider}}",
-        "startReading": "Start Læsning"
-      },
-      "monthlyChallenge": {
-        "title": "Månedlig Udfordring",
-        "complete": "Complete!"
-      },
-      "neglectedGems": {
-        "title": "Oversete Gems",
-        "empty": "Alle dine topbedømte bøger er blevet læst!",
-        "rating": "{rating}/5",
-        "daysWaiting": "{count}d venter",
-        "queued": "I Kø",
-        "addToQueue": "Føj til kø",
-        "shuffle": "Bland"
-      },
-      "readingDna": {
-        "title": "Læser DNA",
-        "notEnoughData": "Læs mindst 5 bøger for at låse dit LæseDNA op",
-        "basedOn": "{count, plural, =0 {Baseret på ingen bøger} one {Baseret på # bog} other {Baseret på # bøger}}",
-        "traits": {
-          "length": "Længde",
-          "variety": "Varietet",
-          "rhythm": "Rytme",
-          "time": "Tid",
-          "speed": "Hastighed"
-        }
-      },
       "readingGoal": {
-        "title": "Læsning Af Mål {year}",
-        "setGoalPrompt": "Sæt et læsemål til at spore dine fremskridt",
         "setGoal": "Sæt mål",
         "booksPerYear": "Bøger pr. år",
-        "ofGoal": "af {goal}",
-        "percentComplete": "{percentage}% complete",
         "editGoal": "Rediger mål"
-      },
-      "readingRhythm": {
-        "title": "Læser Rytme",
-        "empty": "Begynd at læse for at se din rytme tage form",
-        "activeDays": "{count, plural, =0 {ingen aktive dage} one {# aktiv dag} other {# aktive dage}}",
-        "consistency": "{activeDays} · {percent}% konsistens",
-        "avgPerDay": "avg {time}/dag"
-      },
-      "readingStreak": {
-        "title": "Læser Streak",
-        "empty": "Læs i dag for at starte din streak",
-        "streakLabel": "{count, plural, =0 {dag streak} one {dag streak} other {dage streak}}",
-        "best": "{count, plural, =0 {bedste: # dag} one {bedste: # dag} other {bedste: # dage}}",
-        "lastSevenDays": "Seneste 7 dage"
-      },
-      "yearProjection": {
-        "title": "Årsprojektion",
-        "books": "bøger",
-        "trendUp": "Tendenser op",
-        "trendDown": "Populære ned",
-        "trendSteady": "Stabilt tempo",
-        "pages": "sider",
-        "hours": "timer",
-        "readCount": "{count} læst",
-        "daysLeft": "{count}d tilbage"
       }
     }
   },
@@ -4988,15 +4883,7 @@
     }
   },
   "errors": {
-    "network": "Could not reach BookOrbit. Check your connection, then try again.",
-    "codes": {
-      "PODCAST_LOCAL_NO_REFRESH": "This show has no feed, so there is nothing to refresh.",
-      "PODCAST_LOCAL_NO_DOWNLOAD": "This episode is one of your own files, so there is nothing to download. Your copy is already the only one.",
-      "PODCAST_LOCAL_FILE_NOT_REMOVABLE": "This episode is one of your own files, so BookOrbit will not delete it. Remove it from the folder yourself.",
-      "PODCAST_LOCAL_MEDIA_MISSING": "The only copy of this episode is no longer on disk, so it cannot be played.",
-      "PODCAST_LOCAL_FOLDER_EMPTY": "This folder holds no audio BookOrbit can import, so it cannot become a show.",
-      "PODCAST_STORAGE_FULL": "This podcast library is out of storage. Free some space or raise its quota, then try again. Files that belong to local shows are never removed to make room."
-    }
+    "network": "Could not reach BookOrbit. Check your connection, then try again."
   },
   "hardcover": {
     "settings": {
@@ -5232,9 +5119,7 @@
         "browseDescription": "Vælg en eller flere mapper uden at forlade browseren.",
         "selectedTitle": "Valgte mapper",
         "addFolders": "Tilføj mapper",
-        "manualEntry": "Indtast en sti manuelt",
         "absolutePath": "Absolut serversti",
-        "addFolder": "Tilføj mappe",
         "removeFolder": "Fjern {folder}",
         "manualCheckHint": "Manuelle stier kontrolleres sammen med resten af de valgte mapper.",
         "pathPlaceholder": "/sti/til/bøger",
@@ -6559,7 +6444,6 @@
       "retry": "Forsøg igen"
     },
     "bookView": {
-      "sort": "Sortér",
       "sortOn": "Til",
       "resetSort": "Nulstil sortering til standard",
       "filters": "Filtre",
@@ -6581,7 +6465,6 @@
     },
     "dashboard": {
       "customize": "Tilpas dashboard",
-      "allShelvesHidden": "Alle hylder er skjult.",
       "greeting": {
         "night": "God nat,",
         "morning": "God morgen,",
@@ -6739,7 +6622,6 @@
   "titles": {
     "dashboard": "Instrumentbræt",
     "libraries": "Biblioteker",
-    "podcastLibraries": "Podcast Libraries",
     "opds": "OPDS",
     "koboSync": "Kobo Sync",
     "koreaderSync": "KOReader Synkronisering",

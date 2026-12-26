@@ -2,10 +2,11 @@ import { ExecutionContext, ForbiddenException, UnauthorizedException } from '@ne
 import type { ConfigService } from '@nestjs/config';
 import { Permission } from '@bookorbit/types';
 
+import { OPDS_AUTH_MAX_IP_FAILURES, OPDS_AUTH_MAX_PAIR_FAILURES, OpdsAuthFailureLimiter } from '../opds-auth-failure-limiter';
 import { createCoverToken, OpdsAuthGuard } from '../opds-auth.guard';
 import type { OpdsRequestUser } from '../opds-auth.guard';
 import type { OpdsUserService } from '../opds-user.service';
-import type { UserService } from '../../user/user.service';
+import type { AuthService } from '../../auth/auth.service';
 import type { PermissionService } from '../../../common/services/permission.service';
 
 const TEST_SECRET = 'test-jwt-secret';
@@ -58,8 +59,8 @@ function makeGuard(overrides: { validateResult?: unknown; fullUser?: unknown; us
       .fn()
       .mockResolvedValue(overrides.validateResult !== undefined ? overrides.validateResult : { opdsUser: OPDS_USER, parentUser: PARENT_USER }),
   };
-  const userService = {
-    findByIdWithPermissions: vi.fn().mockResolvedValue(overrides.fullUser !== undefined ? overrides.fullUser : FULL_USER),
+  const authService = {
+    findActingUser: vi.fn().mockResolvedValue(overrides.fullUser !== undefined ? overrides.fullUser : FULL_USER),
   };
   const permissionService = {
     userHas: vi.fn().mockReturnValue(overrides.userHas !== undefined ? overrides.userHas : true),
@@ -67,9 +68,10 @@ function makeGuard(overrides: { validateResult?: unknown; fullUser?: unknown; us
   const configService = { get: vi.fn().mockReturnValue(TEST_SECRET) };
   return new OpdsAuthGuard(
     opdsUserService as unknown as OpdsUserService,
-    userService as unknown as UserService,
+    authService as unknown as AuthService,
     permissionService as unknown as PermissionService,
     configService as unknown as ConfigService,
+    new OpdsAuthFailureLimiter(),
   );
 }
 
@@ -113,7 +115,7 @@ describe('OpdsAuthGuard', () => {
     await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
   });
 
-  it('returns 401 when parent user not found via findByIdWithPermissions', async () => {
+  it('returns 401 when the parent account cannot act (missing, or a shared account with no live magic link)', async () => {
     const guard = makeGuard({ fullUser: null });
     const { context } = mockContext(basicHeader('reader', 'pass'));
     await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
@@ -140,6 +142,13 @@ describe('OpdsAuthGuard', () => {
     const result = await guard.canActivate(context);
     expect(result).toBe(true);
     expect((request.opdsUser as OpdsRequestUser).userId).toBe(1);
+  });
+
+  it('rejects a valid cover token for an account that cannot act, such as a shared account with no live magic link', async () => {
+    const guard = makeGuard({ fullUser: null });
+    const token = createCoverToken(1, TEST_SECRET);
+    const { context } = mockContext(undefined, token, '/api/v1/opds/42/cover');
+    await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
   });
 
   it('rejects a same-length tampered cover token', async () => {
@@ -171,5 +180,67 @@ describe('OpdsAuthGuard', () => {
     await guard.canActivate(context);
     const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
     expect(svc.validateCredentials).toHaveBeenCalledWith('reader', 'pa:ss:word');
+  });
+
+  it('answers 429 after repeated failures without checking the password again', async () => {
+    const guard = makeGuard({ validateResult: null });
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    for (let i = 0; i < OPDS_AUTH_MAX_PAIR_FAILURES; i++) {
+      await expect(guard.canActivate(mockContext(basicHeader('reader', `guess-${i}`)).context)).rejects.toThrow(UnauthorizedException);
+    }
+    const { context, reply } = mockContext(basicHeader('reader', 'pass'));
+    await expect(guard.canActivate(context)).rejects.toMatchObject({ status: 429 });
+    expect(reply.header).toHaveBeenCalledWith('Retry-After', expect.stringMatching(/^\d+$/));
+    expect(svc.validateCredentials).toHaveBeenCalledTimes(OPDS_AUTH_MAX_PAIR_FAILURES);
+  });
+
+  it('keeps serving a reader who signed in before others at the same address used up its limit', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    const signIn = (name: string, password = 'pass') => guard.canActivate(mockContext(basicHeader(name, password)).context);
+    await expect(signIn('reader')).resolves.toBe(true);
+
+    svc.validateCredentials.mockResolvedValue(null);
+    for (let i = 0; i < OPDS_AUTH_MAX_IP_FAILURES; i++) await expect(signIn(`guess-${i}`)).rejects.toThrow(UnauthorizedException);
+    await expect(signIn('stranger')).rejects.toMatchObject({ status: 429 });
+
+    svc.validateCredentials.mockResolvedValue({ opdsUser: OPDS_USER, parentUser: PARENT_USER });
+    await expect(signIn('reader')).resolves.toBe(true);
+  });
+
+  it('does not reveal a correct guess that raced past the limit in a parallel burst', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    svc.validateCredentials.mockImplementation((_user: string, password: string) =>
+      password === 'correct'
+        ? new Promise((resolve) => setTimeout(() => resolve({ opdsUser: OPDS_USER, parentUser: PARENT_USER }), 5))
+        : Promise.resolve(null),
+    );
+    const guesses = [...Array.from({ length: OPDS_AUTH_MAX_PAIR_FAILURES }, (_, i) => `guess-${i}`), 'correct'];
+    const results = await Promise.allSettled(guesses.map((guess) => guard.canActivate(mockContext(basicHeader('reader', guess)).context)));
+    expect(results.at(-1)).toMatchObject({ status: 'rejected', reason: { status: 429 } });
+  });
+
+  it('stops checking passwords once a parallel burst reaches the limit', async () => {
+    const guard = makeGuard({ validateResult: null });
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    const results = await Promise.allSettled(
+      Array.from({ length: 40 }, (_, i) => guard.canActivate(mockContext(basicHeader('reader', `guess-${i}`)).context)),
+    );
+    expect(results.every((result) => result.status === 'rejected')).toBe(true);
+    expect(svc.validateCredentials).toHaveBeenCalledTimes(OPDS_AUTH_MAX_PAIR_FAILURES);
+  });
+
+  it('serves a parallel burst of valid requests, also after a check that threw', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    svc.validateCredentials.mockRejectedValueOnce(new Error('database unavailable'));
+    const results = await Promise.allSettled(Array.from({ length: 30 }, () => guard.canActivate(mockContext(basicHeader('reader', 'pass')).context)));
+    expect(results.map((result) => result.status)).toEqual(['rejected', ...Array.from({ length: 29 }, () => 'fulfilled')]);
+  });
+
+  it('never blocks a reader that keeps sending valid credentials', async () => {
+    const guard = makeGuard();
+    for (let i = 0; i < 50; i++) await expect(guard.canActivate(mockContext(basicHeader('reader', 'pass')).context)).resolves.toBe(true);
   });
 });

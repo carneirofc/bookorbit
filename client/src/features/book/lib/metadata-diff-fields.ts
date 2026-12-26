@@ -1,4 +1,6 @@
+import { isKnownMetadataProviderKey } from '@bookorbit/types'
 import type {
+  KnownMetadataProviderKey,
   ComicMetadataFields,
   MetadataCandidate,
   MetadataProviderKey,
@@ -45,6 +47,7 @@ export type DiffFieldKey =
   | 'publisher'
   | 'publishedDate'
   | 'publishedYear'
+  | 'originalPublishedYear'
   | 'language'
   | 'pageCount'
   | 'communityRating'
@@ -73,6 +76,7 @@ export const FIELD_DEFS: { key: DiffFieldKey; labelKey: string }[] = (
     'description',
     'publisher',
     'publishedDate',
+    'originalPublishedYear',
     'language',
     'pageCount',
     'communityRating',
@@ -118,7 +122,11 @@ export function isComicDiffFieldKey(key: DiffFieldKey): key is ComicDiffFieldKey
   return key in COMIC_KEY_MAP
 }
 
-export const PROVIDER_ID_FIELD: Record<MetadataProviderKey, ProviderIdPatchField | undefined> = {
+/**
+ * The providers with an id field of their own: the built-ins, and the ones that moved out but kept
+ * theirs. Other external providers' ids travel in `externalProviderIds` instead.
+ */
+export const PROVIDER_ID_FIELD: Record<KnownMetadataProviderKey, ProviderIdPatchField | undefined> = {
   google: 'googleBooksId',
   goodreads: 'goodreadsId',
   amazon: 'amazonId',
@@ -136,6 +144,11 @@ export const PROVIDER_ID_FIELD: Record<MetadataProviderKey, ProviderIdPatchField
 }
 
 const PROVIDER_ID_PATCH_FIELDS = new Set<string>(Object.values(PROVIDER_ID_FIELD).filter((v): v is ProviderIdPatchField => v !== undefined))
+
+/** The named id field a provider's id lives in; undefined for an external provider without one. */
+export function providerIdFieldFor(provider: MetadataProviderKey): ProviderIdPatchField | undefined {
+  return isKnownMetadataProviderKey(provider) ? PROVIDER_ID_FIELD[provider] : undefined
+}
 
 export function isProviderIdPatchField(key: DiffFieldKey): key is ProviderIdPatchField {
   return PROVIDER_ID_PATCH_FIELDS.has(key)
@@ -230,8 +243,12 @@ export function getCandidateList(candidate: MetadataCandidate, key: DiffFieldKey
   return []
 }
 
-/** A list field's items on the book. The book carries no comic metadata here, so those read as empty. */
+/** A list field's items on the book. */
 export function getSourceList(current: MetadataSource, key: DiffFieldKey): string[] {
+  if (isComicDiffFieldKey(key)) {
+    const val = current.comicMetadata?.[COMIC_KEY_MAP[key]]
+    return Array.isArray(val) ? val : []
+  }
   if (key === 'authors') return current.authors
   if (key === 'genres') return current.genres
   if (key === 'narrators') return current.narrators ?? []
@@ -240,8 +257,11 @@ export function getSourceList(current: MetadataSource, key: DiffFieldKey): strin
 
 /** The book's value for a field, as the same string `getCandidateValueFrom` gives a candidate. */
 export function getSourceValue(current: MetadataSource, key: DiffFieldKey, provider: MetadataProviderKey, currentCoverUrl = ''): string {
-  if (isComicDiffFieldKey(key)) return ''
   if (LIST_FIELD_KEYS.has(key)) return getSourceList(current, key).join(', ')
+  if (isComicDiffFieldKey(key)) {
+    const val = current.comicMetadata?.[COMIC_KEY_MAP[key]]
+    return typeof val === 'string' ? val : ''
+  }
   if (key === 'coverUrl') return currentCoverUrl
   if (key === 'communityRating') {
     const existing = current.communityRatings?.find((r) => r.provider === provider)
@@ -431,6 +451,8 @@ export function classifyField(key: DiffFieldKey, current: MetadataSource, candid
       return classifyLanguage(current.language ?? '', candidate.language ?? '')
     case 'pageCount':
       return classifyNumber(current.pageCount, candidate.pageCount)
+    case 'originalPublishedYear':
+      return classifyNumber(current.originalPublishedYear, candidate.originalPublishedYear)
     case 'durationSeconds':
       return classifyNumber(current.durationSeconds, candidate.durationSeconds)
     case 'seriesIndex':
@@ -480,7 +502,7 @@ export function summarizeDifferences(current: MetadataSource, candidate: Metadat
   if (candidate.comicMetadata) {
     for (const def of COMIC_FIELD_DEFS) count(classifyField(def.key, current, candidate).kind)
   }
-  if (PROVIDER_ID_FIELD[candidate.provider] && candidate.providerId) {
+  if (providerIdFieldFor(candidate.provider) && candidate.providerId) {
     count(classifyIdentifier(existingProviderId(providerIds, candidate.provider), candidate.providerId).kind)
   }
   return summary

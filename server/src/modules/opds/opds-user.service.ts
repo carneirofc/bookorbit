@@ -21,6 +21,9 @@ function isUniqueViolation(error: unknown): boolean {
   return causeCode === '23505';
 }
 
+/** Same cost as a stored hash, so response time does not tell which OPDS usernames exist. */
+const UNKNOWN_USER_HASH = '$2b$12$J./CU3qcmhMGcrDoYlnW9.qUzd7xTqumxERNXcsIceXtH/9zwy/Da';
+
 @Injectable()
 export class OpdsUserService {
   constructor(@Inject(DB) private readonly db: Db) {}
@@ -93,10 +96,16 @@ export class OpdsUserService {
   }
 
   async validateCredentials(username: string, password: string) {
-    const opdsUser = await this.db.query.opdsUsers.findFirst({
-      where: eq(schema.opdsUsers.username, username),
-    });
-    if (!opdsUser) return null;
+    // PostgreSQL rejects a query for text with a NUL byte, so no stored name can contain one.
+    const opdsUser = username.includes('\0')
+      ? undefined
+      : await this.db.query.opdsUsers.findFirst({
+          where: eq(schema.opdsUsers.username, username),
+        });
+    if (!opdsUser) {
+      await compare(password, UNKNOWN_USER_HASH);
+      return null;
+    }
 
     const valid = await compare(password, opdsUser.passwordHash);
     if (!valid) return null;

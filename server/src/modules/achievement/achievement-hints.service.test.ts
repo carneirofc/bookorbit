@@ -28,6 +28,7 @@ function makeAchievementRepo(earned: string[] = []) {
   return {
     findAllAchievements: vi.fn().mockResolvedValue(CATALOGUE),
     findUserEarnedKeys: vi.fn().mockResolvedValue(new Set(earned)),
+    findUserReset: vi.fn().mockResolvedValue(null),
     sumReadingHours: vi.fn().mockResolvedValue(0),
   };
 }
@@ -57,6 +58,8 @@ function hintFor(hints: AchievementHint[], key: string): AchievementHint | undef
   return hints.find((hint) => hint.key === key);
 }
 
+const libraryScope = { visibleIdsOrAll: vi.fn((user: RequestUser) => Promise.resolve(user.isSuperuser ? null : [1])) };
+
 describe('AchievementHintsService', () => {
   let achievements: ReturnType<typeof makeAchievementRepo>;
   let hints: ReturnType<typeof makeHintsRepo>;
@@ -67,7 +70,7 @@ describe('AchievementHintsService', () => {
     vi.setSystemTime(NOW);
     achievements = makeAchievementRepo();
     hints = makeHintsRepo();
-    service = new AchievementHintsService(achievements as never, hints as never);
+    service = new AchievementHintsService(achievements as never, hints as never, libraryScope as never);
   });
 
   afterEach(() => {
@@ -86,7 +89,7 @@ describe('AchievementHintsService', () => {
 
   it('speaks to the next unearned tier of a set and skips achievements already earned', async () => {
     achievements = makeAchievementRepo(['hours_read_1', 'hours_read_2', 'slow_burn']);
-    service = new AchievementHintsService(achievements as never, hints as never);
+    service = new AchievementHintsService(achievements as never, hints as never, libraryScope as never);
     achievements.sumReadingHours.mockResolvedValue(474);
     hints.sumReadingSecondsSince.mockResolvedValue(44.3 * 3600);
     hints.findStalledBook.mockResolvedValue({ bookId: 1, title: 'x', percent: 50, startedAt: new Date(), fileId: 2, format: 'epub', total: 1 });
@@ -162,7 +165,7 @@ describe('AchievementHintsService', () => {
 
   it('marks a long-book tier unavailable when no unfinished book is long enough', async () => {
     achievements = makeAchievementRepo(['long_book_1', 'page_turner', 'long_book_3']);
-    service = new AchievementHintsService(achievements as never, hints as never);
+    service = new AchievementHintsService(achievements as never, hints as never, libraryScope as never);
     hints.findUnfinishedByPageCount.mockImplementation((_scope, bounds: { atLeast?: number }) =>
       Promise.resolve(bounds.atLeast ? { count: 0, inProgress: 0, bookIds: [] } : { count: 8, inProgress: 2, bookIds: [663, 37, 674] }),
     );
@@ -181,7 +184,7 @@ describe('AchievementHintsService', () => {
   });
 
   it('points at the largest unfinished decade and says when too few centuries exist', async () => {
-    hints.findFinishedPeriods.mockImplementation((_userId: number, years: number) =>
+    hints.findFinishedPeriods.mockImplementation((_userId: number, _cutoff: unknown, years: number) =>
       Promise.resolve(years === 10 ? [1980, 2000, 2010, 2020] : [1900, 2000]),
     );
     hints.findUnfinishedByPeriod.mockImplementation((_scope, years: number) =>
@@ -224,7 +227,7 @@ describe('AchievementHintsService', () => {
 
     const { hints: result } = await service.getHints(makeUser());
 
-    expect(hints.findAuthorToDeepen).toHaveBeenCalledWith(expect.anything(), 5);
+    expect(hints.findAuthorToDeepen).toHaveBeenCalledWith(expect.anything(), null, 5);
     expect(hintFor(result, 'author_deep_dive')).toEqual({
       key: 'author_deep_dive',
       kind: 'author_unread',
@@ -273,7 +276,7 @@ describe('AchievementHintsService', () => {
 
     const { hints: result } = await service.getHints(makeUser());
 
-    expect(hints.findMonthsWithReading).toHaveBeenCalledWith(7, 2026);
+    expect(hints.findMonthsWithReading).toHaveBeenCalledWith(7, null, 2026);
     expect(hintFor(result, 'year_round_reader')).toEqual({
       key: 'year_round_reader',
       kind: 'months_left',
@@ -299,7 +302,7 @@ describe('AchievementHintsService', () => {
 
     await service.getHints(makeUser({ settings: { timezone: 'Pacific/Kiritimati' } }));
 
-    expect(hints.findMonthsWithReading).toHaveBeenCalledWith(7, 2027);
+    expect(hints.findMonthsWithReading).toHaveBeenCalledWith(7, null, 2027);
   });
 
   it('leaves out a hint whose query fails and keeps the rest', async () => {
@@ -316,10 +319,10 @@ describe('AchievementHintsService', () => {
     const contentFilters = { ...EMPTY_CONTENT_FILTER_RULES, excludeGenreIds: [4] };
 
     await service.getHints(makeUser({ contentFilters }));
-    expect(hints.findNearlyFinished).toHaveBeenLastCalledWith({ userId: 7, isSuperuser: false, contentFilters }, 90);
+    expect(hints.findNearlyFinished).toHaveBeenLastCalledWith({ userId: 7, isSuperuser: false, libraryIds: [1], contentFilters }, 90);
 
     await service.getHints(makeUser({ isSuperuser: true, contentFilters }));
-    expect(hints.findNearlyFinished).toHaveBeenLastCalledWith({ userId: 7, isSuperuser: true, contentFilters: undefined }, 90);
+    expect(hints.findNearlyFinished).toHaveBeenLastCalledWith({ userId: 7, isSuperuser: true, libraryIds: null, contentFilters: undefined }, 90);
   });
 });
 

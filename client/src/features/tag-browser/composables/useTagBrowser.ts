@@ -73,8 +73,7 @@ export function useTagBrowser() {
   watch(facetSort, (value) => storage.set(FACET_SORT_KEY, value))
   watch(groupByPrefix, (value) => storage.set(GROUP_BY_PREFIX_KEY, value))
 
-  const bookLibraries = computed(() => libraries.value.filter((library) => library.type === 'books'))
-  const selectedLibraries = computed(() => bookLibraries.value.filter((library) => !excludedLibraryIds.value.includes(library.id)))
+  const selectedLibraries = computed(() => libraries.value.filter((library) => !excludedLibraryIds.value.includes(library.id)))
   const hasLibrarySelection = computed(() => selectedLibraries.value.length > 0)
 
   function isLibrarySelected(id: number): boolean {
@@ -90,13 +89,13 @@ export function useTagBrowser() {
   }
 
   function selectOnlyLibrary(id: number) {
-    excludedLibraryIds.value = bookLibraries.value.filter((library) => library.id !== id).map((library) => library.id)
+    excludedLibraryIds.value = libraries.value.filter((library) => library.id !== id).map((library) => library.id)
   }
 
   const baseRules = computed(() => [
     libraryRule(
       selectedLibraries.value.map((library) => library.name),
-      bookLibraries.value.map((library) => library.name),
+      libraries.value.map((library) => library.name),
     ),
     ...excludedTagRules(excludedTags.value),
   ])
@@ -229,7 +228,7 @@ export function useTagBrowser() {
   const extraFilterCount = computed(() => extraFilter.value?.rules.length ?? 0)
 
   return {
-    libraries: bookLibraries,
+    libraries,
     selectedLibraries,
     hasLibrarySelection,
     fetchLibraries,

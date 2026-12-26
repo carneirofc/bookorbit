@@ -1,7 +1,22 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { afterEach, describe, it, expect, vi, beforeEach, type MockInstance } from 'vitest'
+import { folderEntry, unreadableFile } from '@/lib/__tests__/helpers/epub-folder'
+import { PackagedEpub, PackagedEpubError } from '@/lib/packaged-epub'
+import type { SessionUploadOptions } from '@/lib/upload-session'
 
 vi.mock('@/lib/api', () => ({
   getValidToken: vi.fn<() => Promise<string>>().mockResolvedValue('test-token'),
+}))
+
+const sessionMocks = vi.hoisted(() => ({
+  uploadWithSession: vi.fn<(options: SessionUploadOptions) => Promise<unknown>>(),
+  cancelUploadSession: vi.fn<(sessionId: string) => void>(),
+}))
+
+vi.mock('@/lib/upload-session', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/upload-session')>()),
+  needsUploadSession: (file: File) => file.name.startsWith('large'),
+  uploadWithSession: sessionMocks.uploadWithSession,
+  cancelUploadSession: sessionMocks.cancelUploadSession,
 }))
 
 vi.mock('@/features/settings/composables/useAppInfo', () => ({
@@ -10,8 +25,53 @@ vi.mock('@/features/settings/composables/useAppInfo', () => ({
   }),
 }))
 
-const uploadViaSession = vi.hoisted(() => vi.fn<(options: { onProgress: (percent: number) => void }) => Promise<unknown>>())
-vi.mock('@/features/upload/uploadSession', () => ({ uploadViaSession }))
+interface MockXhrInstance {
+  open: ReturnType<typeof vi.fn>
+  setRequestHeader: ReturnType<typeof vi.fn>
+  send: ReturnType<typeof vi.fn>
+  upload: { onprogress: ((e: ProgressEvent) => void) | null }
+  onload: (() => void) | null
+  onerror: (() => void) | null
+  status: number
+  responseText: string
+}
+
+const mockXhrInstances: MockXhrInstance[] = []
+
+/** The upload resolves a valid token before opening the request, so the XHR appears a tick later. */
+async function nextXhr(): Promise<MockXhrInstance> {
+  await vi.waitFor(() => expect(mockXhrInstances[0]).toBeDefined())
+  return mockXhrInstances[0]!
+}
+
+const defaultResponseText = JSON.stringify({
+  id: 55,
+  format: 'epub',
+  role: 'content',
+  sizeBytes: 1024,
+  absolutePath: '/library/Book/file.epub',
+  createdAt: '2025-01-01T00:00:00.000Z',
+  filename: 'file.epub',
+  durationSeconds: null,
+  bookStatus: 'present',
+})
+
+class MockXMLHttpRequest implements MockXhrInstance {
+  open = vi.fn<(method: string, url: string) => void>()
+  setRequestHeader = vi.fn<(name: string, value: string) => void>()
+  send = vi.fn<() => void>()
+  upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null }
+  onload: (() => void) | null = null
+  onerror: (() => void) | null = null
+  status = 201
+  responseText = defaultResponseText
+
+  constructor() {
+    mockXhrInstances.push(this)
+  }
+}
+
+vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
 
 import { useAddBookFile, SUPPORTED_FORMATS, MAX_FILE_BYTES } from '../useAddBookFile'
 
@@ -27,7 +87,7 @@ describe('useAddBookFile', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    uploadViaSession.mockReset().mockResolvedValue({ status: 'completed', bookId: 42 })
+    mockXhrInstances.length = 0
     mockFetch = vi.fn<() => Promise<{ ok: boolean }>>().mockResolvedValue({ ok: true })
     vi.stubGlobal('fetch', mockFetch)
   })
@@ -120,8 +180,10 @@ describe('useAddBookFile', () => {
       const { files, addFiles, retryFile, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      uploadViaSession.mockRejectedValue(new Error('Network error'))
-      await startUpload(7)
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.onerror?.()
+      await uploadPromise
 
       expect(files.value[0].status).toBe('error')
       retryFile(files.value[0].id)
@@ -176,70 +238,134 @@ describe('useAddBookFile', () => {
   })
 
   describe('startUpload', () => {
-    it('uploads each pending file through an upload session targeting the book', async () => {
+    it('sends XHR POST to /api/v1/books/:bookId/files', async () => {
       const { addFiles, startUpload } = useAddBookFile()
-      const file = makeFile('book.epub')
-      addFiles([file])
+      addFiles([makeFile('book.epub')])
 
-      await startUpload(42)
+      const uploadPromise = startUpload(42)
+      const xhr = await nextXhr()
+      xhr.onload?.()
+      await uploadPromise
 
-      expect(uploadViaSession).toHaveBeenCalledWith(expect.objectContaining({ file, target: { kind: 'existing_book', bookId: 42 } }))
+      expect(xhr.open).toHaveBeenCalledWith('POST', '/api/v1/books/42/files')
     })
 
-    it('marks file as done once the session completes', async () => {
+    it('sets Authorization header with token', async () => {
+      const { addFiles, startUpload } = useAddBookFile()
+      addFiles([makeFile('book.epub')])
+
+      const uploadPromise = startUpload(42)
+      const xhr = await nextXhr()
+      xhr.onload?.()
+      await uploadPromise
+
+      expect(xhr.setRequestHeader).toHaveBeenCalledWith('Authorization', 'Bearer test-token')
+    })
+
+    it('marks file as done on 201 and stores result', async () => {
       const { files, addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      await startUpload(7)
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.status = 201
+      xhr.onload?.()
+      await uploadPromise
 
       expect(files.value[0].status).toBe('done')
-      expect(files.value[0].progress).toBe(100)
+      expect(files.value[0].result?.bookStatus).toBe('present')
     })
 
-    it('marks file as error with the server message when the session fails', async () => {
-      uploadViaSession.mockRejectedValue(new Error('File already attached'))
+    it('marks file as error on non-201 response', async () => {
       const { files, addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      await startUpload(7)
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.status = 409
+      xhr.responseText = JSON.stringify({ message: 'File already attached' })
+      xhr.onload?.()
+      await uploadPromise
 
       expect(files.value[0].status).toBe('error')
       expect(files.value[0].error).toBe('File already attached')
     })
 
-    it('skips files that failed validation', async () => {
-      const { files, addFiles, startUpload } = useAddBookFile()
-      addFiles([makeFile('bad.xyz'), makeFile('book.epub')])
-
-      await startUpload(7)
-
-      expect(files.value[0].status).toBe('error')
-      expect(uploadViaSession).toHaveBeenCalledTimes(1)
-    })
-
-    it('reports progress while the session uploads', async () => {
-      let finish!: () => void
-      uploadViaSession.mockImplementation(({ onProgress }: { onProgress: (percent: number) => void }) => {
-        onProgress(50)
-        return new Promise<void>((resolve) => {
-          finish = resolve
-        })
-      })
+    it('marks file as error on network failure', async () => {
       const { files, addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
       const uploadPromise = startUpload(7)
-      await vi.waitFor(() => expect(files.value[0].progress).toBe(50))
+      const xhr = await nextXhr()
+      xhr.onerror?.()
+      await uploadPromise
+
+      expect(files.value[0].status).toBe('error')
+      expect(files.value[0].error).toBe('Network error')
+    })
+
+    it('skips already-done or error files on startUpload', async () => {
+      const { files, addFiles, startUpload } = useAddBookFile()
+      addFiles([makeFile('bad.xyz'), makeFile('book.epub')])
+
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.onload?.()
+      await uploadPromise
+
+      expect(files.value[0].status).toBe('error') // was already error, not re-uploaded
+      expect(mockXhrInstances).toHaveLength(1) // only 1 XHR created
+    })
+
+    it('updates progress during upload', async () => {
+      const { files, addFiles, startUpload } = useAddBookFile()
+      addFiles([makeFile('book.epub')])
+
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 } as ProgressEvent)
+
+      expect(files.value[0].progress).toBe(50)
       expect(files.value[0].status).toBe('uploading')
 
-      finish()
+      xhr.onload?.()
       await uploadPromise
     })
 
     it('is a no-op when there are no pending files', async () => {
       const { startUpload } = useAddBookFile()
       await startUpload(7)
-      expect(uploadViaSession).not.toHaveBeenCalled()
+      expect(mockXhrInstances).toHaveLength(0)
+    })
+
+    it('falls back gracefully when response body is not valid JSON', async () => {
+      const { files, addFiles, startUpload } = useAddBookFile()
+      addFiles([makeFile('book.epub')])
+
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.status = 201
+      xhr.responseText = 'not-json'
+      xhr.onload?.()
+      await uploadPromise
+
+      expect(files.value[0].status).toBe('done')
+      expect(files.value[0].result).toBeUndefined()
+    })
+
+    it('shows fallback error message when error response is not JSON', async () => {
+      const { files, addFiles, startUpload } = useAddBookFile()
+      addFiles([makeFile('book.epub')])
+
+      const uploadPromise = startUpload(7)
+      const xhr = await nextXhr()
+      xhr.status = 500
+      xhr.responseText = 'Internal Server Error'
+      xhr.onload?.()
+      await uploadPromise
+
+      expect(files.value[0].status).toBe('error')
+      expect(files.value[0].error).toBe('Upload failed (500)')
     })
   })
 
@@ -248,7 +374,11 @@ describe('useAddBookFile', () => {
       const { addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      await startUpload(42, { renameAfter: true })
+      const uploadPromise = startUpload(42, { renameAfter: true })
+      const xhr = await nextXhr()
+      xhr.status = 201
+      xhr.onload?.()
+      await uploadPromise
 
       expect(mockFetch).toHaveBeenCalledWith('/api/v1/books/42/rename-files', expect.objectContaining({ method: 'POST' }))
     })
@@ -257,7 +387,10 @@ describe('useAddBookFile', () => {
       const { addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      await startUpload(42, { renameAfter: false })
+      const uploadPromise = startUpload(42, { renameAfter: false })
+      const xhr = await nextXhr()
+      xhr.onload?.()
+      await uploadPromise
 
       expect(mockFetch).not.toHaveBeenCalled()
     })
@@ -266,7 +399,10 @@ describe('useAddBookFile', () => {
       const { addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      await startUpload(42)
+      const uploadPromise = startUpload(42)
+      const xhr = await nextXhr()
+      xhr.onload?.()
+      await uploadPromise
 
       expect(mockFetch).not.toHaveBeenCalled()
     })
@@ -275,8 +411,12 @@ describe('useAddBookFile', () => {
       const { addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      uploadViaSession.mockRejectedValue(new Error('Already exists'))
-      await startUpload(42, { renameAfter: true })
+      const uploadPromise = startUpload(42, { renameAfter: true })
+      const xhr = await nextXhr()
+      xhr.status = 409
+      xhr.responseText = JSON.stringify({ message: 'Already exists' })
+      xhr.onload?.()
+      await uploadPromise
 
       expect(mockFetch).not.toHaveBeenCalled()
     })
@@ -287,7 +427,106 @@ describe('useAddBookFile', () => {
       const { addFiles, startUpload } = useAddBookFile()
       addFiles([makeFile('book.epub')])
 
-      await expect(startUpload(42, { renameAfter: true })).resolves.toBeUndefined()
+      const uploadPromise = startUpload(42, { renameAfter: true })
+      const xhr = await nextXhr()
+      xhr.status = 201
+      xhr.onload?.()
+
+      await expect(uploadPromise).resolves.toBeUndefined()
     })
+  })
+})
+
+describe('useAddBookFile with a large file', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockXhrInstances.length = 0
+    vi.stubGlobal('fetch', vi.fn<() => Promise<{ ok: boolean }>>().mockResolvedValue({ ok: true }))
+  })
+
+  it('sends it as a session to the book, then renames the files once it is in place', async () => {
+    sessionMocks.uploadWithSession.mockResolvedValue({ ok: true, session: { status: 'completed', bookId: 8 } })
+    const { files, addFiles, startUpload } = useAddBookFile()
+    addFiles([makeFile('large.m4b')])
+
+    await startUpload(8, { renameAfter: true })
+
+    expect(sessionMocks.uploadWithSession).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: 'existing_book', bookId: 8 } }))
+    expect(mockXhrInstances).toHaveLength(0)
+    expect(files.value[0]).toMatchObject({ status: 'done', progress: 100 })
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith('/api/v1/books/8/rename-files', expect.objectContaining({ method: 'POST' }))
+  })
+
+  it('keeps the session of a failed file for a retry, and cancels it when the list is cleared', async () => {
+    sessionMocks.uploadWithSession.mockResolvedValue({
+      ok: false,
+      sessionId: 'session-1',
+      failure: { kind: 'server', status: 502, errorCode: null, message: null, fromBookOrbit: false },
+    })
+    const { files, addFiles, startUpload, reset } = useAddBookFile()
+    addFiles([makeFile('large.m4b')])
+
+    await startUpload(8)
+    expect(files.value[0]).toMatchObject({ status: 'error', error: 'Upload failed (502)', uploadSessionId: 'session-1' })
+
+    reset()
+    expect(sessionMocks.cancelUploadSession).toHaveBeenCalledWith('session-1')
+  })
+})
+
+describe('useAddBookFile with an EPUB folder', () => {
+  const folder = () => PackagedEpub.fromFolder(folderEntry('Dune.epub'), new File([], 'Dune.epub', { lastModified: 1 }))
+  let pack: MockInstance<PackagedEpub['pack']>
+
+  beforeEach(() => {
+    mockXhrInstances.length = 0
+    pack = vi
+      .spyOn(PackagedEpub.prototype, 'pack')
+      .mockReset()
+      .mockResolvedValue(new File([new Uint8Array(64)], 'Dune.epub'))
+  })
+
+  afterEach(() => pack.mockRestore())
+
+  it('sends the packed book', async () => {
+    const { files, isUploading, addFiles, startUpload } = useAddBookFile()
+    addFiles([folder(), folder()])
+    expect(files.value).toHaveLength(1)
+
+    const uploading = startUpload(5)
+    expect(isUploading.value).toBe(true)
+    const xhr = await nextXhr()
+    const sent = (xhr.send.mock.calls[0]![0] as FormData).get('file') as File
+    xhr.onload!()
+    await uploading
+
+    expect([sent.name, sent.size]).toEqual(['Dune.epub', 64])
+    expect(files.value[0]).toMatchObject({ status: 'done' })
+  })
+
+  it('explains an incomplete folder and does not retry it', async () => {
+    pack.mockRejectedValue(new PackagedEpubError('incomplete'))
+    const { files, addFiles, startUpload, retryFile } = useAddBookFile()
+    addFiles([folder()])
+
+    await startUpload(5)
+    retryFile(files.value[0].id)
+
+    expect(mockXhrInstances).toHaveLength(0)
+    expect(files.value[0]).toMatchObject({
+      status: 'error',
+      error: 'This folder or .zip is not a complete EPUB. If there is a book inside it, upload that book instead.',
+    })
+  })
+
+  it('says a file could not be read when that is what ended its upload', async () => {
+    const { files, addFiles, startUpload } = useAddBookFile()
+    addFiles([unreadableFile('Dune.epub')])
+
+    const uploading = startUpload(5)
+    ;(await nextXhr()).onerror!()
+    await uploading
+
+    expect(files.value[0].error).toBe('The browser could not read this file. Check that it opens on this device, then drag it here.')
   })
 })

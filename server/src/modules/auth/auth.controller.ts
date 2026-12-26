@@ -5,6 +5,7 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -20,6 +21,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { AuditAction, AuditResource, Permission } from '@bookorbit/types';
 import { AllowDefaultPassword } from '../../common/decorators/allow-default-password.decorator';
+import { AllowApiKey, InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { ForbidPermission } from '../../common/decorators/forbid-permission.decorator';
@@ -44,7 +46,14 @@ import { UpdateMagicLinkDto } from './dto/update-magic-link.dto';
 const ONE_MINUTE_MS = 60_000;
 const ONE_HOUR_MS = 3_600_000;
 
+/**
+ * For every sign-in and sign-out, since the last session may have ended without one. Book pages, fonts
+ * and covers stored before covers were revalidated can be reused without asking the server.
+ */
+const ClearBrowserCache = () => Header('Clear-Site-Data', '"cache"');
+
 @Controller('auth')
+@InteractiveOnly()
 export class AuthController {
   constructor(
     private readonly authService: AuthService,
@@ -83,6 +92,7 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: ONE_MINUTE_MS } })
   @Post('login')
   @HttpCode(HttpStatus.OK)
+  @ClearBrowserCache()
   login(@Body() dto: LoginDto, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     return this.authService.login(dto, reply, req.ip);
   }
@@ -97,12 +107,14 @@ export class AuthController {
   @Public()
   @Post('logout')
   @HttpCode(HttpStatus.OK)
+  @ClearBrowserCache()
   logout(@Body() dto: LogoutDto, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     return this.authService.logout(req, reply, dto);
   }
 
   @Get('me')
   @AllowDefaultPassword()
+  @AllowApiKey()
   me(@CurrentUser() user: RequestUser) {
     return this.authService.buildUserResponse(user);
   }
@@ -165,6 +177,7 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: ONE_MINUTE_MS } })
   @Post('oidc/callback')
   @HttpCode(HttpStatus.OK)
+  @ClearBrowserCache()
   oidcCallback(@Body() dto: OidcCallbackDto, @Res({ passthrough: true }) reply: FastifyReply) {
     return this.oidcService.handleCallback(dto, reply);
   }
@@ -235,7 +248,8 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 10, ttl: ONE_MINUTE_MS } })
   @HttpCode(HttpStatus.OK)
+  @ClearBrowserCache()
   loginWithMagicLink(@Body() dto: MagicLinkLoginDto, @Res({ passthrough: true }) reply: FastifyReply, @Req() req: FastifyRequest) {
-    return this.magicLinkService.loginWithToken(dto.token, reply, req.ip);
+    return this.magicLinkService.loginWithToken(dto.token, reply, req.ip, dto.turnstileToken);
   }
 }

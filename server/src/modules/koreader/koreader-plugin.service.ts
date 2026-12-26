@@ -1,3 +1,4 @@
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'crypto';
 
@@ -5,7 +6,7 @@ import type { ReadStatus, UserBookStatus } from '@bookorbit/types';
 import type { RequestUser } from '../../common/types/request-user';
 import { mapWithConcurrency } from '../../common/utils/batch.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import { isDateKey, resolveTimeZone } from '../../common/utils/timezone.utils';
+import { isDateKey, resolveTimeZone, toDateKeyInTimeZone } from '../../common/utils/timezone.utils';
 import { ACHIEVEMENT_EVENT_BOOK_RATING_CHANGED, AchievementEventsService } from '../achievement/achievement-events.service';
 import { UserBookNoteService, type UserBookNoteDto } from '../user-book-note/user-book-note.service';
 import { BookService } from '../book/book.service';
@@ -28,7 +29,8 @@ type ResolvedBookFile = { bookFileId: number; bookId: number; libraryId: number;
 const DEVICE_STATUS_TO_READ_STATUS: Record<string, ReadStatus> = {
   reading: 'reading',
   complete: 'read',
-  abandoned: 'abandoned',
+  // KOReader's stored name for its "On hold" button; it has no abandoned status of its own.
+  abandoned: 'on_hold',
 };
 
 const READ_STATUS_TO_DEVICE_STATUS: Record<ReadStatus, string> = {
@@ -43,7 +45,8 @@ const READ_STATUS_TO_DEVICE_STATUS: Record<ReadStatus, string> = {
 };
 
 export interface MatchCheckResult {
-  matches: { hash: string; bookId: number; bookFileId: number }[];
+  /** `positionCompatible: false` marks a copy whose bytes differ from the library file: progress syncs as a percentage and highlights do not sync. */
+  matches: { hash: string; bookId: number; bookFileId: number; positionCompatible?: false }[];
   libraryVersion: string;
 }
 
@@ -104,6 +107,14 @@ export interface SweepCompleteResult {
   libraryVersion: string;
 }
 
+/**
+ * KOReader dates a change by its day alone, which cannot order two changes made on one day. A change
+ * made by hand in the plugin also carries its moment, which can.
+ */
+function isEditedAfter(editedAt: number | undefined, updatedAt: Date): boolean {
+  return editedAt !== undefined && editedAt * 1000 > updatedAt.getTime();
+}
+
 @Injectable()
 export class KoreaderPluginService {
   private readonly logger = new Logger(KoreaderPluginService.name);
@@ -116,6 +127,7 @@ export class KoreaderPluginService {
     private readonly userBookNoteService: UserBookNoteService,
     private readonly achievementEvents: AchievementEventsService,
     private readonly bookService: BookService,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   async matchCheck(user: RequestUser, dto: MatchCheckDto): Promise<MatchCheckResult> {
@@ -124,7 +136,7 @@ export class KoreaderPluginService {
       `[${MATCH_EVENT}] [start] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} hashes=${dto.hashes.length} - match check started`,
     );
 
-    const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+    const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
     const hashes = [...new Set(dto.hashes.map((hash) => hash.toLowerCase()))];
     const resolved = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
     const linked = await this.linkRequestedFileHashes(user, hashes, resolved, this.buildCandidateMap(dto), accessibleLibraryIds);
@@ -140,6 +152,7 @@ export class KoreaderPluginService {
       hash,
       bookId: match.bookId,
       bookFileId: match.bookFileId,
+      ...(match.progressCompatible === false ? { positionCompatible: false as const } : {}),
     }));
     const libraryVersion = await this.computeLibraryVersion(user.id, accessibleLibraryIds);
 
@@ -157,7 +170,7 @@ export class KoreaderPluginService {
     );
 
     try {
-      const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+      const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
       const hashes = [...new Set(dto.books.map((book) => book.hash.toLowerCase()))];
       const matches = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
 
@@ -230,7 +243,7 @@ export class KoreaderPluginService {
     );
 
     try {
-      const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+      const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
       const hashes = [...new Set(dto.items.map((item) => item.hash.toLowerCase()))];
       const matches = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
 
@@ -295,7 +308,7 @@ export class KoreaderPluginService {
     });
     await this.koreaderRepo.restoreDevice(user.id, dto.deviceId);
 
-    const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+    const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
     const libraryVersion = await this.computeLibraryVersion(user.id, accessibleLibraryIds);
 
     this.logger.log(
@@ -308,7 +321,7 @@ export class KoreaderPluginService {
   // Snapshot token for anything that must notice a library change: bulk
   // manifest cursors bind to it, and match freshness invalidates on it.
   async getLibraryVersion(userId: number): Promise<string> {
-    const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(userId);
+    const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAllForUserId(userId);
     return this.computeLibraryVersion(userId, accessibleLibraryIds);
   }
 
@@ -408,13 +421,13 @@ export class KoreaderPluginService {
   ): Promise<BookStatesUploadResult['results'][number]> {
     let statusApplied = false;
     if (book.status) {
-      statusApplied = await this.applyStatus(userId, bookId, book.status, state, book.statusModified);
+      statusApplied = await this.applyStatus(userId, bookId, book.status, state, book.statusModified, book.statusEditedAt);
     }
 
     const hasRatingField = book.rating !== undefined;
     let ratingResult: RatingApplyResult;
     if (hasRatingField || book.ratingCleared === true) {
-      ratingResult = this.applyRating(bookId, hasRatingField ? (book.rating ?? null) : null, state, book.statusModified);
+      ratingResult = this.applyRating(bookId, hasRatingField ? (book.rating ?? null) : null, state, book.statusModified, book.ratingEditedAt);
     } else {
       const current = state.ratings.get(bookId);
       ratingResult = { applied: false, rating: current?.rating ?? null, updatedAt: current?.updatedAt ?? null };
@@ -455,20 +468,34 @@ export class KoreaderPluginService {
    * status that can differ from the requested one, so a book written during this batch is
    * returned directly so the response carries the projected canonical status.
    */
-  private async applyStatus(userId: number, bookId: number, deviceStatus: string, state: BookStateBatch, statusModified?: string): Promise<boolean> {
+  private async applyStatus(
+    userId: number,
+    bookId: number,
+    deviceStatus: string,
+    state: BookStateBatch,
+    statusModified?: string,
+    editedAt?: number,
+  ): Promise<boolean> {
     const mapped = DEVICE_STATUS_TO_READ_STATUS[deviceStatus];
     if (!mapped) return false;
 
     const existing = state.statuses.get(bookId);
-    if (existing) {
-      if (existing.status === mapped) return true;
-      // Newest change wins at date granularity; a same-day tie keeps the server value.
-      const serverDate = existing.updatedAt.slice(0, 10);
-      if (!statusModified || statusModified <= serverDate) return false;
+    if (existing?.status === mapped) return true;
+    if (existing && !isEditedAfter(editedAt, new Date(existing.updatedAt))) {
+      // A device echo cannot distinguish server statuses that project to the same value.
+      if (READ_STATUS_TO_DEVICE_STATUS[existing.status] === deviceStatus) return false;
+      const serverDate = toDateKeyInTimeZone(new Date(existing.updatedAt), state.timeZone);
+      // Every synced position dates the server's Reading status today, so a finish or a hold made on
+      // the device the same day would otherwise always lose to the reading that led up to it.
+      const endsReading = (mapped === 'read' || mapped === 'on_hold') && (existing.status === 'reading' || existing.status === 'rereading');
+      if (!statusModified || statusModified < serverDate || (statusModified === serverDate && !endsReading)) return false;
     }
 
     const finishedOn =
-      mapped === 'read' && statusModified && isDateKey(statusModified) && (!existing?.startedAt || statusModified >= existing.startedAt.slice(0, 10))
+      mapped === 'read' &&
+      statusModified &&
+      isDateKey(statusModified) &&
+      (!existing?.startedAt || statusModified >= toDateKeyInTimeZone(new Date(existing.startedAt), state.timeZone))
         ? statusModified
         : undefined;
     // KOReader supplies a calendar day, which must not shift with the reader's timezone.
@@ -485,12 +512,12 @@ export class KoreaderPluginService {
     return true;
   }
 
-  private applyRating(bookId: number, rating: number | null, state: BookStateBatch, statusModified?: string): RatingApplyResult {
+  private applyRating(bookId: number, rating: number | null, state: BookStateBatch, statusModified?: string, editedAt?: number): RatingApplyResult {
     const current = state.ratings.get(bookId);
     if (current) {
       if (current.rating === rating) return { applied: true, rating: current.rating, updatedAt: current.updatedAt };
       const serverDate = current.updatedAt.toISOString().slice(0, 10);
-      if (!statusModified || statusModified <= serverDate) {
+      if (!isEditedAfter(editedAt, current.updatedAt) && (!statusModified || statusModified <= serverDate)) {
         return { applied: false, rating: current.rating, updatedAt: current.updatedAt };
       }
     }

@@ -21,7 +21,7 @@ local Widget = require("ui/widget/widget")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local BD = require("ui/bidi")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BoardMetrics = require("bookorbit_board_metrics")
 local BoardUI = require("bookorbit_board_ui")
@@ -49,7 +49,7 @@ end
 -- decimal, so a 600 dp screen measures 599.9994; thresholds compare the
 -- rounded value, as the design mock does.
 local function screenW()
-    return math.floor(BoardMetrics.get().W * 1000 + 0.5) / 1000
+    return BoardMetrics.layoutW()
 end
 
 local function wOf(widget) return widget:getSize().w end
@@ -155,7 +155,15 @@ DetailView.linesNeeded = linesNeeded
 -- one word on its last line.
 local function balancedWidth(str, o, width, lines)
     if lines <= 1 then return width end
-    local lo, hi = math.floor(width * 0.5 + 0.5), width
+    -- Never narrower than the widest word with its punctuation, or a line
+    -- would start on the comma after it.
+    local widest = 0
+    for word in tostring(str or ""):gmatch("%S+") do
+        local w = text(word, o)
+        widest = math.max(widest, wOf(w))
+        if w.free then w:free() end
+    end
+    local lo, hi = math.min(width, math.max(math.floor(width * 0.5 + 0.5), widest + px(2))), width
     while hi - lo > 4 do
         local mid = math.floor((lo + hi) / 2 + 0.5)
         if linesNeeded(str, o, mid) <= lines then hi = mid else lo = mid end
@@ -215,6 +223,10 @@ local STATUS_ICONS = { read = "book-check", reading = "book-open", rereading = "
 
 local function statusPill(d, o)
     o = o or {}
+    if d.verdict_locked then
+        return pill({ kind = "disabled", icon = not o.no_icon and (STATUS_ICONS[d.status] or "bookmark") or nil,
+            label = d.status_label, h = o.h, s = o.s or 14, icon_size = 16, pad_r = 16 })
+    end
     return pill({ kind = "outline", icon = not o.no_icon and (STATUS_ICONS[d.status] or "bookmark") or nil,
         label = d.status_label, after = icon("chevron-down", px(16), { sw = 2.5 }), h = o.h, s = o.s or 14,
         icon_size = 16, pad_r = 14 })
@@ -234,6 +246,7 @@ end
 -- before anything collides.
 local function verdictRow(d, w)
     local function build(star, no_icon, live)
+        live = live and not d.verdict_locked
         local stars = starsRow(d, px(star), px(star >= 20 and 4 or 3), live and "verdict" or nil)
         local status = statusPill(d, { h = px(36), s = 13, no_icon = no_icon })
         if live then status = region(status, { kind = "verdict" }, "verdict", "status-pill") end
@@ -267,14 +280,17 @@ local function primaryButton(d, o)
         })
         return BoardUI.box({ w = w, h = h, radius = math.floor(h / 2), border = ring, border_col = INK.black, bg = INK.white }, track)
     end
-    local kind = (p.kind == "offline" or p.kind == "none") and "disabled" or "solid"
+    local queued = p.kind == "queued"
+    local kind = p.kind == "none" and "disabled" or queued and "outline" or "solid"
+    -- A tap on a waiting book's button takes the request back.
+    local after = queued and icon("x", px(17), { sw = 2.5 }) or nil
     local labels = p.labels or { "" }
     local label = labels[1]
     if w then
-        local room = w - px(16) - px(20) - (p.icon and (px(18) + px(8)) or 0)
+        local room = w - px(16) - px(20) - (p.icon and (px(18) + px(8)) or 0) - (after and (px(17) + px(8)) or 0)
         label = firstFitting(labels, { s = o.s or 15, b = true }, room)
     end
-    return pill({ kind = kind, icon = p.icon, label = label, w = w, h = h, s = o.s })
+    return pill({ kind = kind, icon = p.icon, label = label, after = after, w = w, h = h, s = o.s })
 end
 
 -- Redraws the action button in place at its current size (download progress).
@@ -310,38 +326,39 @@ function DetailView.header(d, w, o)
             text(o.back or d.back or _("Back"), { s = 15, b = true, w = back_w - px(24) - px(2) - px(8), data = true }), space(px(8), 1) })
     end
     local back = region(back_inner, { kind = "back" }, "header", "back")
-    local more = region(hstack({ w = box, h = box }, { flex(0), icon("ellipsis", px(24), { sw = 2.25 }), flex(0) }), { kind = "menu" }, "header", "menu")
     local status = DetailView.statusRegion(d)
+    local more = region(hstack({ w = box, h = box }, { flex(0), icon("ellipsis", px(24), { sw = 2.25 }), flex(0) }), { kind = "menu" }, "header", "menu")
     -- The tap areas reach into the margin so the glyphs sit on it.
     local row = hstack({ w = w + px(8) + px(10), h = px(48) }, { back, flex(0), status, space(px(10), 1), more })
     local layers = { { widget = row, x = 0, y = 0 } }
     if o.center then
+        -- Beside a wide status it gives up the exact middle, and with no room
+        -- at all its place.
         local c = text(o.center, { s = 15, b = true })
-        table.insert(layers, { widget = c, x = math.floor((w + px(8) + px(10) - wOf(c)) / 2), y = math.floor((px(48) - hOf(c)) / 2) })
+        local row_w = w + px(8) + px(10)
+        local x = math.min(math.floor((row_w - wOf(c)) / 2), row_w - box - px(10) - wOf(status) - px(10) - wOf(c))
+        if x >= wOf(back) then table.insert(layers, { widget = c, x = x, y = math.floor((px(48) - hOf(c)) / 2) }) end
     end
     return BoardUI.overlay(w + px(8) + px(10), px(48), layers)
 end
 
 -- The device status in a region of its own, so the clock can be redrawn
--- without the page.
+-- without the page. The Offline button in it stays the one the page was built
+-- with, which the D-pad's rows hold.
 function DetailView.statusRegion(d)
-    local widget = BoardUI.statusCluster(d)
-    local r = Region:new{ widget }
+    local offline_button
+    local function connect(button)
+        offline_button = offline_button or region(button, { kind = "connect" }, "header", "connect")
+        return offline_button
+    end
+    connect = d.offline and connect or nil
+    local r = Region:new{ connect = connect, BoardUI.statusCluster({ clock = d.clock, connect = connect }) }
     if build_ctx then build_ctx.regions.status = r end
     return r
 end
 
 function DetailView.refreshStatus(status_region, d)
-    status_region[1] = BoardUI.statusCluster(d)
-end
-
-function DetailView.offlineNotice(d, w)
-    local inner = hstack({ h = px(32), gap = px(8) }, {
-        space(px(12) - px(8), 1),
-        icon("cloud-off", px(16), { sw = 2.25, col = "g3" }),
-        runs({ { t = _("Offline"), b = true, col = INK.black }, { t = " · " .. (d.saved_note or _("Changes sync when you're back.")), col = INK.g3 } }, { s = 12, w = w - px(48) }),
-    })
-    return BoardUI.box({ w = w, h = px(32), radius = px(16), bg = INK.ge }, inner)
+    status_region[1] = BoardUI.statusCluster({ clock = d.clock, connect = status_region.connect })
 end
 
 -- ---------------------------------------------------------------- the pager
@@ -397,7 +414,7 @@ local function columnStanding(d, w)
     if d.status == "read" then
         if not d.finished or not d.finished.date then return nil end
         local j = d.journal
-        local tail = j and firstFitting({ T(_("%1 over %2 days"), j.time, j.days), j.time }, { s = 12 }, w) or nil
+        local tail = j and firstFitting({ T(_.ngettext("%1 over 1 day", "%1 over %2 days", j.days), j.time, j.days), j.time }, { s = 12 }, w) or nil
         return two(T(_("Finished %1"), d.finished.date), tail)
     end
     if not p then
@@ -408,7 +425,7 @@ local function columnStanding(d, w)
             table.insert(options, T(_("about %1 at your pace"), ns.estimate))
             table.insert(options, T(_("about %1"), ns.estimate))
         end
-        table.insert(options, T(_("%1 pages"), ns.pages))
+        table.insert(options, T(_.ngettext("1 page", "%1 pages", ns.pages), ns.pages))
         return two(_("Not started"), firstFitting(options, { s = 12 }, w))
     end
     local big = text(p.label, { s = 26, b = true })
@@ -630,7 +647,7 @@ local function seriesPath(s, w, o)
             table.insert(layers, { widget = region(node, { kind = "detail", book_id = b.id }, "series"), x = x, y = px(4) })
         end
         if caps and (b.current or (s.next and b.id == s.next.id)) then
-            local cap = text(b.current and _("This book") or _("Next"), { s = 11, b = b.current, col = b.current and INK.black or INK.g4 })
+            local cap = text(b.current and _("This book") or _.pgettext("Next book", "Next"), { s = 11, b = b.current, col = b.current and INK.black or INK.g4 })
             local cw = wOf(cap)
             table.insert(layers, { widget = cap, x = math.floor(clamp(x + D / 2 - cw / 2, 0, w - cw)), y = px(4) + D + px(8) })
         end
@@ -732,8 +749,8 @@ local function shelfHead(d, w)
 end
 
 local function shelfCount(w)
-    if w >= px(600) then return 6 end
-    if w >= px(480) then return 5 end
+    if w >= BoardMetrics.lpx(600) then return 6 end
+    if w >= BoardMetrics.lpx(480) then return 5 end
     return 4
 end
 
@@ -834,6 +851,10 @@ local function renderFill(f, gap, rule_between, w)
 end
 
 -- ------------------------------------------------------- main page parts
+local function noDescription(d, w)
+    return text(d.partial and _("Connect to see the description.") or _("No description yet."), { s = 14, col = INK.g4, w = w })
+end
+
 local function mainParts(d, w, o)
     o = o or {}
     local parts = {}
@@ -845,7 +866,7 @@ local function mainParts(d, w, o)
     local function about(n)
         local body
         if not excerpt then
-            body = text(_("No description yet."), { s = 14, col = INK.g4, w = w })
+            body = noDescription(d, w)
         else
             local lines = math.min(n, total)
             body = region(text(excerpt, { s = 14, col = INK.g1, lines = lines > 1 and lines or nil, w = w, data = true }), { kind = "about" }, "about")
@@ -1030,7 +1051,7 @@ local function detailsParts(d, w, lw, rw, two_col)
     local function about(n)
         local body
         if not desc then
-            body = text(_("No description yet."), { s = 14, col = INK.g4, w = lw })
+            body = noDescription(d, lw)
         elseif n == 0 then
             body = region(hstack({ gap = px(6) }, { icon("file-text", px(16), { sw = 2.25 }), text(_("Read the full description"), { s = 14, b = true }), icon("chevron-right", px(15), { sw = 2.5 }) }), { kind = "about" }, "details-about")
         else
@@ -1046,10 +1067,11 @@ local function detailsParts(d, w, lw, rw, two_col)
     local steps = { 0 }
     if desc then for v = 3, math.min(total, 30) do table.insert(steps, v) end end
     table.insert(parts, { id = "about", col = "l", required = true, grow = true, grow_value = 10, min = 0, max = steps[#steps], steps = steps, node = about, h = measured(about) })
-    -- Genres and tags sit under About, when the page has room left for them.
+    -- Genres and tags sit under About; the description shortens to keep them,
+    -- so they show at every interface size.
     if #(d.chips or {}) > 0 then
         local function chips_part(v) return vstack({ w = lw }, { head(lw, _("Genres and tags")), space(nil, px(10)), chipRows(d, lw, v or 2, "details-chips") }) end
-        table.insert(parts, { id = "chips", col = "l", value = 40, late = true, min = 2, node = chips_part, h = measured(chips_part) })
+        table.insert(parts, { id = "chips", col = "l", value = 40, min = 2, node = chips_part, h = measured(chips_part) })
     end
     -- Your reading: time on this device and highlights.
     local hl = d.highlights
@@ -1057,7 +1079,7 @@ local function detailsParts(d, w, lw, rw, two_col)
     if j or hl then
         local jw = two_col and rw or w
         local done = d.status == "read"
-        local n4 = jw >= px(480) and 4 or 3
+        local n4 = jw >= BoardMetrics.lpx(480) and 4 or 3
         local sw = math.floor((jw - (n4 - 1) * px(12)) / n4)
         local stats = {}
         if j then
@@ -1068,16 +1090,19 @@ local function detailsParts(d, w, lw, rw, two_col)
             end
         end
         local function one_line()
-            local tail_opts = done and { T(_(" over %1 days, finished %2"), j.days, j.finished_on or ""), T(_(" over %1 days"), j.days) }
-                or { T(_(" over %1 days since %2, last read %3"), j.days, j.started or "", j.last_read or ""), T(_(" over %1 days since %2"), j.days, j.started or ""), T(_(" over %1 days"), j.days) }
-            local tail = tail_opts[#tail_opts]
-            for _i, t in ipairs(tail_opts) do
-                if textWidth(j.time, { s = 13, b = true }) + textWidth(t, { s = 13 }) <= jw then tail = t; break end
+            -- TRANSLATORS: %1 is the time read, shown bold; %2 the number of reading days; %3 and %4 dates.
+            local templates = done and { _.ngettext("%1 over 1 day, finished %3", "%1 over %2 days, finished %3", j.days), _.ngettext("%1 over 1 day", "%1 over %2 days", j.days) }
+                or { _.ngettext("%1 over 1 day since %3, last read %4", "%1 over %2 days since %3, last read %4", j.days), _.ngettext("%1 over 1 day since %3", "%1 over %2 days since %3", j.days), _.ngettext("%1 over 1 day", "%1 over %2 days", j.days) }
+            local values = { { t = j.time, b = true, col = INK.black }, tostring(j.days), (done and j.finished_on or j.started) or "", j.last_read or "" }
+            for i, template in ipairs(templates) do
+                local line = runs(BoardUI.styled(template, values), { s = 13, col = INK.g3 })
+                if i == #templates or line:getSize().w <= jw then
+                    return i == #templates and runs(BoardUI.styled(template, values), { s = 13, col = INK.g3, w = jw }) or line
+                end
             end
-            return runs({ { t = j.time, b = true }, { t = tail, col = INK.g3 } }, { s = 13, w = jw })
         end
         local chartable = j and d.progress and not done and j.path and #j.path > 0
-        local right = hl and (hl.count == 1 and _("1 highlight") or T(_("%1 highlights"), hl.count)) or nil
+        local right = hl and T(_.ngettext("1 highlight", "%1 highlights", hl.count), hl.count) or nil
         local function yours(v)
             local items = {}
             local h_ = sectionHead(jw, j and _("Your reading on this device") or _("Your highlights"), right, 15)
@@ -1225,10 +1250,8 @@ end
 local function verdictSheet(d, screen_w, screen_h, mx)
     local w = screen_w - 2 * mx
     local pad = px(18)
-    local opts = {
-        { id = "want_to_read", icon = "bookmark" }, { id = "reading", icon = "book-open" }, { id = "on_hold", icon = "circle-pause" },
-        { id = "read", icon = "book-check" }, { id = "abandoned", icon = "x" }, { id = "unread", icon = "rotate-ccw" },
-    }
+    local icons = { want_to_read = "bookmark", reading = "book-open", on_hold = "circle-pause", read = "book-check", abandoned = "x", unread = "rotate-ccw" }
+    local locked = d.status_locked or {}
     local two = screenW() >= 600
     local opt_h = px(52)
     local cw = two and math.floor((w - px(10)) / 2) or w
@@ -1241,18 +1264,19 @@ local function verdictSheet(d, screen_w, screen_h, mx)
     local clear = d.rating and d.rating > 0 and region(text(_("Clear"), { s = 14, b = true }), { kind = "rate", value = nil, from_sheet = true }, "sheet-stars") or text(_("Tap a star"), { s = 13, col = INK.g4 })
     local star_row = hstack({ w = w, gap = px(6) }, { hstack({ gap = px(6) }, stars), flex(0), clear })
     local cells = {}
-    for _i, o in ipairs(opts) do
-        local on = o.id == d.status or (o.id == "reading" and d.status == "rereading")
-        local label = DetailData.statusLabel(o.id)
+    for _i, id in ipairs(DetailData.STATUSES) do
+        local on = id == d.status or (id == "reading" and d.status == "rereading")
+        local off = locked[id] and not on
+        local ring = (on or off) and 0 or line1()
         local inner = hstack({ w = cw - 2 * px(14), h = opt_h, gap = px(12) }, {
-            icon(o.icon, px(19), { sw = 2.25, col = on and "white" or "black" }),
-            text(label, { s = 15, b = true, col = on and INK.white or INK.black }),
+            icon(icons[id], px(19), { sw = 2.25, col = on and "white" or off and "g6" or "black" }),
+            text(DetailData.statusLabel(id), { s = 15, b = true, col = on and INK.white or off and INK.g6 or INK.black }),
             flex(0),
             on and icon("check", px(18), { sw = 2.75, col = "white" }) or nil,
         })
-        local cell = BoardUI.box({ w = cw, h = opt_h, radius = px(12), border = on and 0 or line1(), border_col = INK.g8, bg = on and INK.black or INK.white },
-            hstack({ w = cw - 2 * (on and 0 or line1()), h = opt_h - 2 * (on and 0 or line1()) }, { space(px(14) - (on and 0 or line1()), 1), inner }))
-        table.insert(cells, region(cell, { kind = "status", value = o.id }, "sheet-status-" .. math.ceil(_i / (two and 2 or 1))))
+        local cell = BoardUI.box({ w = cw, h = opt_h, radius = px(12), border = ring, border_col = INK.g8, bg = on and INK.black or off and INK.ge or INK.white },
+            hstack({ w = cw - 2 * ring, h = opt_h - 2 * ring }, { space(px(14) - ring, 1), inner }))
+        table.insert(cells, locked[id] and cell or region(cell, { kind = "status", value = id }, "sheet-status-" .. math.ceil(_i / (two and 2 or 1))))
     end
     local grid = {}
     local per = two and 2 or 1
@@ -1271,7 +1295,7 @@ local function verdictSheet(d, screen_w, screen_h, mx)
         head_row, space(nil, px(14)),
         text(_("Rating"), { s = 13, b = true, col = INK.g4 }), space(nil, px(10)), star_row,
         space(nil, px(22)),
-        text(_("Status"), { s = 13, b = true, col = INK.g4 }), space(nil, px(10)),
+        text(next(locked) and _("Status · gray ones need Wi-Fi") or _("Status"), { s = 13, b = true, col = INK.g4, w = w }), space(nil, px(10)),
         vstack({ w = w }, grid),
     })
     local sheet_h = math.min(screen_h - px(60), pad + hOf(body) + px(24))
@@ -1324,7 +1348,7 @@ function DetailView.build(ctx)
     local m = BoardMetrics.get()
     local d = ctx.d
     local screen_w, screen_h = ctx.screen_w, ctx.screen_h
-    local W = math.floor(screen_w / m.dp * 1000 + 0.5) / 1000
+    local W = math.floor(screen_w / m.layout_dp * 1000 + 0.5) / 1000
     local mx = px(W >= 900 and 28 or W >= 700 and 24 or W >= 560 and 20 or 16)
     local w = screen_w - 2 * mx
     local top = px(6)
@@ -1333,16 +1357,14 @@ function DetailView.build(ctx)
         local page = ctx.page == 2 and 2 or 1
         local header = DetailView.header(d, w, page == 2 and { back = _("Book"), center = _("More details") } or nil)
         local pager = page == 1 and DetailView.pager(d, w) or nil
-        local off_h = d.offline and (px(32) + px(10)) or 0
         local pager_h = pager and (px(48) + px(8)) or 0
-        local body_h = screen_h - top - px(48) - px(10) - off_h - pager_h - px(8)
+        local body_h = screen_h - top - px(48) - px(10) - pager_h - px(8)
         local metrics = { w = screen_w, h = screen_h, W = W, H = screen_h / m.dp, dp = m.dp }
-        local body = page == 1 and mainPage(d, w, body_h, metrics, body_h + off_h + pager_h) or detailsPage(d, w, body_h, metrics)
+        local body = page == 1 and mainPage(d, w, body_h, metrics, body_h + pager_h) or detailsPage(d, w, body_h, metrics)
         local items = {
             BoardUI.overlay(w, px(48), { { widget = header, x = -px(8), y = 0 } }),
             space(nil, px(10)),
         }
-        if d.offline then table.insert(items, DetailView.offlineNotice(d, w)); table.insert(items, space(nil, px(10))) end
         table.insert(items, body)
         table.insert(items, flex(px(8)))
         if pager then table.insert(items, mark("pager", pager)) end

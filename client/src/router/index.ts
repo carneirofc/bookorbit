@@ -6,7 +6,7 @@ import {
   type RouteLocationNormalizedLoaded,
   type RouteRecordRaw,
 } from 'vue-router'
-import { APP_FEATURES, Permission } from '@bookorbit/types'
+import { JOBS_VIEW_PERMISSIONS, Permission } from '@bookorbit/types'
 import { normalizeEmailTab } from '@/features/email/lib/email-tabs'
 import { normalizeMetadataTab, type MetadataTab } from '@/features/settings/lib/metadata-tabs'
 import { normalizeReaderTab, type ReaderTab } from '@/features/settings/lib/reader-tabs'
@@ -18,6 +18,7 @@ import { normalizeIntegrationTab, type IntegrationTab } from '@/features/setting
 import { i18n } from '@/i18n'
 import { registerAuthGuard } from './guards/auth.guard'
 import { registerRouteTitleHook } from './title-resolver'
+import { isPdfReader } from './view-key'
 
 const t = i18n.global.t
 
@@ -54,6 +55,7 @@ const ACCOUNT_ROUTES: Record<AccountTab, string> = {
   privacy: 'settings-account-privacy',
   notifications: 'settings-notifications',
   restrictions: 'settings-account-restrictions',
+  'api-keys': 'settings-account-api-keys',
 }
 
 const APPEARANCE_ROUTES: Record<AppearanceTab, string> = {
@@ -62,6 +64,7 @@ const APPEARANCE_ROUTES: Record<AppearanceTab, string> = {
   icons: 'settings-appearance-icons',
   layout: 'settings-appearance-layout',
   behavior: 'settings-appearance-behavior',
+  'library-visibility': 'settings-appearance-library-visibility',
   language: 'settings-appearance-language',
 }
 
@@ -93,6 +96,7 @@ const ADMIN_ROUTES: Record<AdminTab, string> = {
   oidc: 'settings-admin-oidc',
   'server-fonts': 'settings-admin-server-fonts',
   tts: 'settings-admin-tts',
+  'api-keys': 'settings-admin-api-keys',
 }
 
 const SYSTEM_ROUTES: Record<SystemTab, string> = {
@@ -137,63 +141,6 @@ function resolveLegacyIntegrationRoute(tab: unknown): string | null {
   }
 }
 
-const PODCAST_SETTINGS_ROUTES: RouteRecordRaw[] = APP_FEATURES.podcasts
-  ? [
-      {
-        path: 'podcasts',
-        name: 'settings-podcasts',
-        component: () => import('@/features/settings/PodcastSettings.vue'),
-        meta: { maxWidth: 'max-w-4xl', title: () => t('titles.podcasts') },
-      },
-    ]
-  : []
-
-const PODCAST_APP_ROUTES: RouteRecordRaw[] = APP_FEATURES.podcasts
-  ? [
-      {
-        path: '/podcasts/libraries',
-        name: 'podcast-libraries',
-        component: () => import('@/features/podcast/views/PodcastLibrariesView.vue'),
-        meta: { title: () => t('titles.podcastLibraries') },
-      },
-      {
-        path: '/podcasts/playlist/:id',
-        name: 'podcast-playlist',
-        component: () => import('@/features/podcast/views/PodcastScopeView.vue'),
-        meta: { title: (to) => fallbackById('titles.podcastScope', numericParam(to, 'id')) },
-      },
-      {
-        path: '/podcasts/collection/:id',
-        name: 'podcast-collection',
-        component: () => import('@/features/podcast/views/PodcastCollectionView.vue'),
-        meta: { title: (to) => fallbackById('titles.podcastCollection', numericParam(to, 'id')) },
-      },
-      {
-        path: '/podcasts/library/:id',
-        name: 'podcast-library',
-        component: () => import('@/features/podcast/views/PodcastLibraryView.vue'),
-        meta: { title: (to) => fallbackById('titles.podcasts', numericParam(to, 'id')) },
-      },
-      {
-        path: '/podcasts/:podcastId',
-        name: 'podcast-show',
-        component: () => import('@/features/podcast/views/PodcastShowView.vue'),
-        meta: { title: (to) => fallbackById('titles.podcast', numericParam(to, 'podcastId')) },
-      },
-    ]
-  : []
-
-const PODCAST_STANDALONE_ROUTES: RouteRecordRaw[] = APP_FEATURES.podcasts
-  ? [
-      {
-        path: '/listen/podcast/:episodeId',
-        name: 'podcast-player',
-        component: () => import('@/features/podcast/views/PodcastPlayerView.vue'),
-        meta: { title: (to) => `${t('podcast.actions.listen')} · ${fallbackById('titles.podcastEpisode', numericParam(to, 'episodeId'))}` },
-      },
-    ]
-  : []
-
 export const routes: RouteRecordRaw[] = [
   {
     path: '/',
@@ -202,6 +149,10 @@ export const routes: RouteRecordRaw[] = [
       {
         path: '',
         name: 'dashboard',
+        beforeEnter: (to, from) => {
+          to.meta.returningFromPdf = isPdfReader(from)
+        },
+        props: (route) => ({ returningFromPdf: route.meta.returningFromPdf === true }),
         component: () => import('@/views/DashboardView.vue'),
         meta: { titleRow: true, title: () => t('titles.dashboard') },
       },
@@ -250,6 +201,17 @@ export const routes: RouteRecordRaw[] = [
             meta: { title: () => t('titles.account.restrictions') },
           },
           {
+            path: 'account/api-keys',
+            name: 'settings-account-api-keys',
+            component: () => import('@/features/api-keys/ApiKeysSettings.vue'),
+            meta: {
+              maxWidth: 'max-w-5xl',
+              requiredPermission: Permission.ApiKeys,
+              permissionFallback: 'settings-account-profile',
+              title: () => t('titles.account.apiKeys'),
+            },
+          },
+          {
             path: 'appearance',
             name: 'settings-appearance',
             redirect: tabRedirect(normalizeAppearanceTab, APPEARANCE_ROUTES),
@@ -283,6 +245,12 @@ export const routes: RouteRecordRaw[] = [
             name: 'settings-appearance-behavior',
             component: () => import('@/features/settings/AppearanceBehaviorSettings.vue'),
             meta: { title: () => t('titles.appearance.behavior') },
+          },
+          {
+            path: 'appearance/library-visibility',
+            name: 'settings-appearance-library-visibility',
+            component: () => import('@/features/settings/AppearanceLibraryVisibilitySettings.vue'),
+            meta: { title: () => t('titles.appearance.library-visibility') },
           },
           {
             path: 'appearance/language',
@@ -354,6 +322,16 @@ export const routes: RouteRecordRaw[] = [
             name: 'settings-metadata-reminders',
             component: () => import('@/features/settings/MetadataRemindersSettings.vue'),
             meta: { maxWidth: 'max-w-3xl', title: () => t('metadataReminders.title') },
+          },
+          {
+            path: 'discovery',
+            name: 'settings-discovery',
+            component: () => import('@/features/settings/DiscoverySettings.vue'),
+            meta: {
+              requiredPermission: Permission.ManageMetadataConfig,
+              permissionFallback: 'settings-account-profile',
+              title: () => t('discover.settings.title'),
+            },
           },
           {
             path: 'metadata/providers',
@@ -480,7 +458,6 @@ export const routes: RouteRecordRaw[] = [
             component: () => import('@/features/tts/TtsSettings.vue'),
             meta: { title: () => t('titles.tts') },
           },
-          ...PODCAST_SETTINGS_ROUTES,
 
           // ── Server ─────────────────────────────────────────────────────────
           {
@@ -517,6 +494,17 @@ export const routes: RouteRecordRaw[] = [
             meta: { maxWidth: 'max-w-3xl', title: () => t('titles.admin.oidc') },
           },
           {
+            path: 'admin/api-keys',
+            name: 'settings-admin-api-keys',
+            component: () => import('@/features/api-keys/ApiKeysAdminSettings.vue'),
+            meta: {
+              maxWidth: 'max-w-3xl',
+              requiredPermission: Permission.ManageAppSettings,
+              permissionFallback: 'settings-account-profile',
+              title: () => t('titles.admin.api-keys'),
+            },
+          },
+          {
             path: 'admin/server-fonts',
             name: 'settings-admin-server-fonts',
             component: () => import('@/features/settings/ServerFontsSettings.vue'),
@@ -528,6 +516,23 @@ export const routes: RouteRecordRaw[] = [
             name: 'settings-admin-tts',
             component: () => import('@/features/tts/TtsAdminSettings.vue'),
             meta: { maxWidth: 'max-w-4xl', title: () => t('titles.admin.tts') },
+          },
+          {
+            path: 'admin/ai',
+            name: 'settings-admin-ai',
+            component: () => import('@/features/ai/AiAdminSettings.vue'),
+            meta: {
+              maxWidth: 'max-w-6xl',
+              requiredPermission: Permission.ManageAppSettings,
+              permissionFallback: 'settings-account-profile',
+              title: () => t('titles.admin.ai'),
+            },
+          },
+          {
+            path: 'admin/setup',
+            name: 'settings-admin-setup',
+            component: () => import('@/features/setup-overview/views/SetupOverviewView.vue'),
+            meta: { maxWidth: 'max-w-6xl', title: () => t('setupOverview.title') },
           },
           {
             path: 'admin/book-dock',
@@ -632,6 +637,24 @@ export const routes: RouteRecordRaw[] = [
         },
       },
       {
+        path: '/statistics/books',
+        name: 'statistics-books',
+        component: () => import('@/features/statistics/books/views/StatisticsBooksView.vue'),
+        meta: { titleRow: true, title: resolveStatisticsTitle },
+      },
+      {
+        path: '/history',
+        name: 'reading-history',
+        component: () => import('@/features/reading-history/views/ReadingHistoryView.vue'),
+        meta: { titleRow: true, title: () => t('titles.readingHistory') },
+      },
+      {
+        path: '/timeline',
+        name: 'reading-timeline',
+        component: () => import('@/features/reading-timeline/views/TimelineView.vue'),
+        meta: { titleRow: true, title: () => t('titles.readingTimeline') },
+      },
+      {
         path: '/achievements',
         name: 'achievements',
         component: () => import('@/views/AchievementsView.vue'),
@@ -661,7 +684,6 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('@/views/HomeView.vue'),
         meta: { titleRow: true, title: (to) => fallbackById('titles.library', numericParam(to, 'id')) },
       },
-      ...PODCAST_APP_ROUTES,
       {
         path: '/smart-scope/:id',
         name: 'smartScope',
@@ -703,11 +725,87 @@ export const routes: RouteRecordRaw[] = [
         },
       },
       {
-        path: '/tags',
+        path: '/tag-browser',
         name: 'tag-browser',
         component: () => import('@/features/tag-browser/views/TagBrowserView.vue'),
         meta: { title: () => t('titles.tagBrowser') },
       },
+      {
+        path: '/magazines',
+        name: 'magazines',
+        component: () => import('@/features/series/views/MagazinesView.vue'),
+        meta: { titleRow: true, title: () => t('titles.magazines') },
+      },
+      {
+        path: '/magazines/:seriesId',
+        name: 'magazine-detail',
+        component: () => import('@/features/series/views/MagazineDetailView.vue'),
+        meta: {
+          title: (to) => fallbackById('titles.magazineItem', numericParam(to, 'seriesId')),
+        },
+      },
+      {
+        path: '/genres',
+        name: 'genres',
+        component: () => import('@/features/taxonomy/views/TaxonomyIndexView.vue'),
+        props: { kind: 'genre' },
+        meta: { titleRow: true, title: () => t('titles.genres') },
+      },
+      {
+        path: '/tags',
+        name: 'tags',
+        component: () => import('@/features/taxonomy/views/TaxonomyIndexView.vue'),
+        props: { kind: 'tag' },
+        meta: { titleRow: true, title: () => t('titles.tags') },
+      },
+      {
+        path: '/genres/:id',
+        name: 'genre-detail',
+        component: () => import('@/features/taxonomy/views/TaxonomyView.vue'),
+        props: (to) => ({ kind: 'genre', id: numericParam(to, 'id') ?? 0 }),
+        meta: { titleRow: true, title: (to) => fallbackById('titles.genre', numericParam(to, 'id')) },
+      },
+      {
+        path: '/tags/:id',
+        name: 'tag-detail',
+        component: () => import('@/features/taxonomy/views/TaxonomyView.vue'),
+        props: (to) => ({ kind: 'tag', id: numericParam(to, 'id') ?? 0 }),
+        meta: { titleRow: true, title: (to) => fallbackById('titles.tag', numericParam(to, 'id')) },
+      },
+      {
+        path: '/discover',
+        name: 'discover',
+        component: () => import('@/features/discover/views/DiscoverView.vue'),
+        meta: { titleRow: true, title: () => t('titles.discover'), requiredPermission: Permission.DiscoverExternal },
+      },
+      {
+        path: '/jobs',
+        component: () => import('@/features/jobs/views/JobsAreaView.vue'),
+        meta: { titleRow: true, requiredPermission: [...JOBS_VIEW_PERMISSIONS] },
+        children: [
+          { path: '', redirect: { name: 'jobs-activity' } },
+          {
+            path: 'activity',
+            name: 'jobs-activity',
+            component: () => import('@/features/jobs/views/JobsActivityView.vue'),
+            meta: { title: () => t('titles.jobs') },
+          },
+          {
+            path: 'story-guides',
+            name: 'jobs-story-guides',
+            component: () => import('@/features/ai/views/AiStoryGuidesView.vue'),
+            meta: {
+              requiredPermission: Permission.ManageAppSettings,
+              permissionFallback: 'jobs-activity',
+              title: () => t('titles.aiStoryGuides'),
+            },
+          },
+          { path: ':pathMatch(.*)*', redirect: '/jobs/activity' },
+        ],
+      },
+      // The AI area became Jobs; old links and bookmarks land on the same pages.
+      { path: '/ai/story-guides', redirect: { name: 'jobs-story-guides' } },
+      { path: '/ai/:pathMatch(.*)*', redirect: '/jobs/activity' },
       {
         path: '/tools',
         component: () => import('@/features/tools/views/ToolsView.vue'),
@@ -736,6 +834,12 @@ export const routes: RouteRecordRaw[] = [
             name: 'tools-missing-resources',
             component: () => import('@/features/tools/missing-resources/views/MissingResourcesView.vue'),
             meta: { title: () => t('titles.missingResources') },
+          },
+          {
+            path: 'chapter-health',
+            name: 'tools-chapter-health',
+            component: () => import('@/features/tools/chapter-health/views/ChapterHealthView.vue'),
+            meta: { title: () => t('titles.chapterHealth') },
           },
           {
             path: ':pathMatch(.*)*',
@@ -789,7 +893,6 @@ export const routes: RouteRecordRaw[] = [
       title: (to) => `${t('titles.readPrefix')} · ${fallbackById('titles.book', numericParam(to, 'bookId'))}`,
     },
   },
-  ...PODCAST_STANDALONE_ROUTES,
   {
     path: '/login',
     name: 'login',

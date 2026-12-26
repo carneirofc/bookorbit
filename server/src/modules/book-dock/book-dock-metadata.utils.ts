@@ -1,7 +1,17 @@
-import { MetadataProviderKey, parseSeriesIndex, type BookDockMetadata } from '@bookorbit/types';
+import {
+  isExternalMetadataProviderKeySyntax,
+  isKnownMetadataProviderKey,
+  isMetadataProviderKeySyntax,
+  MAX_EXTERNAL_PROVIDER_LINK_LENGTH,
+  parseSeriesIndex,
+  type BookDockMetadata,
+  type MetadataProviderKey,
+} from '@bookorbit/types';
+import { normalizeExternalProviderLink } from '../../common/utils/provider-id.utils';
 
 const PASSTHROUGH_FIELDS = [
   'title',
+  'sortTitle',
   'subtitle',
   'authors',
   'narrators',
@@ -9,12 +19,14 @@ const PASSTHROUGH_FIELDS = [
   'publisher',
   'publishedDate',
   'publishedYear',
+  'originalPublishedYear',
   'language',
   'pageCount',
   'isbn10',
   'isbn13',
   'seriesName',
   'genres',
+  'tags',
   'coverUrl',
   'abridged',
   'googleBooksId',
@@ -39,9 +51,10 @@ const BOOK_DOCK_METADATA_FIELDS = new Set<keyof BookDockMetadata>([
   'chapters',
   'seriesMemberships',
   'communityRatings',
+  'externalProviderIds',
+  'externalProviderLinks',
   'comicMetadata',
 ]);
-const METADATA_PROVIDER_KEYS = new Set<string>(Object.values(MetadataProviderKey));
 
 export function normalizeBookDockMetadata(value: unknown): BookDockMetadata | null {
   if (!isRecord(value)) return null;
@@ -60,6 +73,7 @@ export function normalizeBookDockMetadata(value: unknown): BookDockMetadata | nu
   copyChapters(value, normalized);
   copySeriesMemberships(value, normalized);
   copyCommunityRatings(value, normalized);
+  copyExternalProviderIds(value, normalized);
   copyComicMetadata(value, normalized);
 
   return normalized;
@@ -116,6 +130,33 @@ function copySeriesMemberships(source: Record<string, unknown>, target: BookDock
   });
 }
 
+/** External provider ids, kept only where the key could name one and the id is a bounded string. */
+function copyExternalProviderIds(source: Record<string, unknown>, target: BookDockMetadata): void {
+  if (source.externalProviderIds === undefined) return;
+  // Dock metadata is merged by field. Replacing the IDs must also replace the previous record links.
+  target.externalProviderLinks = null;
+  if (!isRecord(source.externalProviderIds)) {
+    target.externalProviderIds = null;
+    return;
+  }
+  const entries = Object.entries(source.externalProviderIds).filter(
+    ([key, id]) =>
+      !isKnownMetadataProviderKey(key) &&
+      isExternalMetadataProviderKeySyntax(key) &&
+      typeof id === 'string' &&
+      id.trim().length > 0 &&
+      id.length <= 512,
+  );
+  target.externalProviderIds = entries.length > 0 ? (Object.fromEntries(entries.slice(0, 50)) as Record<string, string>) : null;
+  if (!target.externalProviderIds || !isRecord(source.externalProviderLinks)) return;
+  for (const key of Object.keys(target.externalProviderIds)) {
+    const link = normalizeExternalProviderLink(source.externalProviderLinks[key]);
+    if (!link || link.length > MAX_EXTERNAL_PROVIDER_LINK_LENGTH) continue;
+    target.externalProviderLinks ??= {};
+    target.externalProviderLinks[key] = link;
+  }
+}
+
 function copyCommunityRatings(source: Record<string, unknown>, target: BookDockMetadata): void {
   if (source.communityRatings === undefined) return;
   if (source.communityRatings === null) {
@@ -128,7 +169,7 @@ function copyCommunityRatings(source: Record<string, unknown>, target: BookDockM
     if (
       !isRecord(value) ||
       typeof value.provider !== 'string' ||
-      !METADATA_PROVIDER_KEYS.has(value.provider) ||
+      !isMetadataProviderKeySyntax(value.provider) ||
       typeof value.rating !== 'number' ||
       !Number.isFinite(value.rating) ||
       value.rating < 0 ||

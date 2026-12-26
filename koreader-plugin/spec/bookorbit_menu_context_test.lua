@@ -16,7 +16,12 @@ package.loaded["ffi/util"] = {
 }
 
 local ticks = {}
+local sent_events = {}
+local restart_prompts = 0
+local flushes = 0
+G_reader_settings = { flush = function() flushes = flushes + 1 end }
 package.loaded["device"] = { model = "test-device" }
+package.loaded["ui/event"] = { new = function(_, name) return { name = name } end }
 package.loaded["ui/widget/infomessage"] = { new = function(_, opts) return opts end }
 package.loaded["ui/widget/inputdialog"] = {}
 package.loaded["ui/network/manager"] = {
@@ -24,14 +29,18 @@ package.loaded["ui/network/manager"] = {
 }
 package.loaded["ui/widget/notification"] = {}
 package.loaded["ui/uimanager"] = {
+    askForRestart = function() restart_prompts = restart_prompts + 1 end,
     nextTick = function(_, callback) table.insert(ticks, callback) end,
     tickAfterNext = function(_, callback) table.insert(ticks, callback) end,
+    sendEvent = function(_, event) table.insert(sent_events, event.name) end,
     show = function() end,
 }
 package.loaded["ffi/sha2"] = { md5 = function(value) return value end }
 package.loaded["libs/libkoreader-lfs"] = { currentdir = function() return "/opt/koreader" end }
 package.loaded["bookorbit_api"] = {}
 package.loaded["bookorbit_highlight_diagnostics"] = {}
+local menu_pin = { tab = true }
+package.loaded["bookorbit_menu_pin"] = menu_pin
 package.loaded["bookorbit_sweep"] = {
     syncStatus = function()
         return { lastSweepAt = 0, matched = 0, unmatched = 0 }
@@ -112,10 +121,26 @@ local user_plugin = newPlugin({ path = "/mnt/onboard/.adds/koreader/plugins/book
 assertEqual(user_plugin:menuBarIconName():find("../mnt/onboard/.adds/koreader/plugins/bookorbit.koplugin/assets/bookorbit.tab", 1, true) ~= nil, true,
     "an absolute plugin path is used as it is")
 
--- Turned off, the tab is not registered at all (an unordered item would show
--- up as a NEW: row in the first menu).
+local built_tabs = { tab }
+plugin.ui.menu.tab_item_table = built_tabs
+plugin:setMenuBarIconEnabled(false)
+assertEqual(plugin.settings.menu_bar_icon, false, "the disabled preference is saved")
+assertEqual(flushes, 1, "the preference is flushed before restarting")
+assertEqual(restart_prompts, 1, "the change prompts for a restart")
+assertEqual(plugin.ui.menu.tab_item_table, built_tabs, "the File Manager keeps its built menu")
+local pending_reader = newPlugin({ reader = true, menu_bar_icon = false })
+assertEqual(menuItems(pending_reader).bookorbit_tab ~= nil, true, "a reader opened before restart keeps the tab")
+
+plugin:setMenuBarIconEnabled(true)
+assertEqual(restart_prompts, 1, "restoring the active setting needs no restart")
+
+menu_pin.tab = false
 local hidden = newPlugin({ menu_bar_icon = false })
-assertEqual(menuItems(hidden).bookorbit_tab, nil, "no tab when the icon is turned off")
+assertEqual(menuItems(hidden).bookorbit_tab, nil, "the tab stays out of the menu after restart")
+hidden:setMenuBarIconEnabled(true)
+assertEqual(restart_prompts, 2, "enabling the icon prompts for a restart too")
+assertEqual(menuItems(hidden).bookorbit_tab, nil, "enabling the icon keeps it out of the running menu")
+menu_pin.tab = true
 
 -- Tapping the tab: BookOrbit in the file browser, This book in a book, and
 -- sign-in when signed out, each after the menu's own close.
@@ -166,15 +191,18 @@ local function run(action)
 end
 run({ kind = "home" })
 run({ kind = "exit" })
+run({ kind = "files" })
 run({ kind = "search" })
 run({ kind = "link", link = "authors" })
 run({ kind = "list-options" })
-assertEqual(table.concat(events, ","), "home,exit,search,link:authors,list-options", "catalog actions reach the catalog")
-assertEqual(closes, 5, "every action closes the sheet first")
+assertEqual(table.concat(events, ","), "home,exit,exit,search,link:authors,list-options", "catalog actions reach the catalog")
+assertEqual(table.concat(sent_events, ","), "Home", "Files asks KOReader to open its file browser")
+assertEqual(sheet_plugin.skip_return_home_once, true, "Files bypasses the BookOrbit home preference once")
+assertEqual(closes, 6, "every action closes the sheet first")
 
 -- Sync now keeps the sheet open: its tile shows the run, then the outcome.
 run({ kind = "sync" })
-assertEqual(closes, 5, "Sync now leaves the sheet open")
+assertEqual(closes, 6, "Sync now leaves the sheet open")
 assertEqual(sheet_calls[1][1], "startSweep", "Sync now starts a library sync")
 local sweep = sheet_calls[1][2]
 assertEqual(sweep.quiet, true, "the sync reports to the sheet, not a dialog")

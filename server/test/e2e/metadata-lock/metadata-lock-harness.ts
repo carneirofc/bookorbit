@@ -10,7 +10,7 @@ import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fa
 import { Test } from '@nestjs/testing';
 import { and, count, eq } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { DEFAULT_FORMAT_PRIORITY, MetadataProviderKey } from '@bookorbit/types';
+import { DEFAULT_FORMAT_PRIORITY, MetadataProviderKey, type CoverMedium } from '@bookorbit/types';
 
 import { AppModule } from '../../../src/app.module';
 import { GlobalExceptionFilter } from '../../../src/common/filters/http-exception.filter';
@@ -104,6 +104,7 @@ export interface BookMutationState {
     durationSeconds: number | null;
     abridged: boolean;
     chapters: unknown;
+    chaptersSource: string | null;
     lockedFields: string[];
     lastMetadataFetchAt: Date | null;
   } | null;
@@ -290,6 +291,7 @@ export async function readBookMutationState(ctx: MetadataLockE2EContext, bookId:
         durationSeconds: bookMetadata.durationSeconds,
         abridged: bookMetadata.abridged,
         chapters: bookMetadata.chapters,
+        chaptersSource: bookMetadata.chaptersSource,
         lockedFields: bookMetadata.lockedFields,
         lastMetadataFetchAt: bookMetadata.lastMetadataFetchAt,
       })
@@ -327,6 +329,7 @@ export async function readBookMutationState(ctx: MetadataLockE2EContext, bookId:
           durationSeconds: meta.durationSeconds,
           abridged: meta.abridged,
           chapters: meta.chapters,
+          chaptersSource: meta.chaptersSource,
           lockedFields: [...meta.lockedFields],
           lastMetadataFetchAt: meta.lastMetadataFetchAt,
         }
@@ -364,11 +367,12 @@ export async function uploadBookCover(
   buffer: Buffer,
   fileName = 'cover.png',
   contentType = 'image/png',
+  medium?: CoverMedium,
 ) {
   const { body, boundary } = buildMultipartBody(fileName, buffer, contentType);
   return ctx.app.inject({
     method: 'POST',
-    url: `/api/v1/books/${bookId}/cover`,
+    url: `/api/v1/books/${bookId}/cover${medium ? `?medium=${medium}` : ''}`,
     headers: {
       ...authHeader(ctx.adminToken),
       'content-type': `multipart/form-data; boundary=${boundary}`,

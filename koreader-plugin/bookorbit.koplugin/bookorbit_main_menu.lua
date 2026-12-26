@@ -14,12 +14,13 @@ local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local md5 = require("ffi/sha2").md5
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BookOrbitApi = require("bookorbit_api")
 local BookOrbitHighlightDiagnostics = require("bookorbit_highlight_diagnostics")
 local BookOrbitSweep = require("bookorbit_sweep")
 local BoardStore = require("bookorbit_board_store")
+local WifiSession = require("bookorbit_wifi_session")
 
 local MainMenu = {}
 
@@ -49,10 +50,22 @@ local function versionText(version)
     return "v" .. version:gsub("^v", "")
 end
 
+-- Which translation catalog loaded, for bug reports about wording.
+local function languageText()
+    local info = type(_) == "table" and _.info and _.info() or {}
+    if info.catalog then
+        return T(_.ngettext("%1, %2 string", "%1, %2 strings", info.strings), info.catalog, info.strings)
+    end
+    local lang = info.language
+    if type(lang) ~= "string" or lang == "" or lang == "C" or lang:match("^en") then return _("English") end
+    -- TRANSLATORS: %1 is KOReader's language code, such as de or pt_BR.
+    return T(_("%1, no plugin translation"), lang)
+end
+
 local function recordText(entry)
     if type(entry) ~= "table" then return _("none") end
     local when = formatTime(entry.at)
-    local message = entry.message or entry.event or _("unknown")
+    local message = require("bookorbit_activity").detailText(entry.detail) or entry.message or entry.event or _("unknown")
     return T(_("%1 at %2"), tostring(message), when)
 end
 
@@ -106,6 +119,7 @@ function MainMenu:diagnosticsSections()
             { _("Device ID"), deviceIdPrefix(self.device_id) },
             { _("Plugin"), versionText(self.PLUGIN_VERSION) },
             { _("Latest plugin"), versionText(self.settings.update_latest_version) },
+            { _("Language"), languageText() },
         } },
         { title = _("Account"), rows = {
             { _("Server"), self.settings.server_url or _("not set") },
@@ -153,6 +167,7 @@ function MainMenu:diagnosticsSections()
             annotation_sync = self.settings.annotation_sync,
             has_open_book = has_open_book,
             matched = self.isOpenBookMatched and self:isOpenBookMatched(digest) or false,
+            position_incompatible = self.isOpenBookPositionIncompatible and self:isOpenBookPositionIncompatible(digest) or false,
             scheduler_status = scheduler,
             last_highlight_sync = self.settings.last_highlight_sync,
         } },
@@ -221,7 +236,7 @@ function MainMenu:testConnection(on_done)
         local body, err = self:newClient():auth()
         if checking then checking:close() end
         if body then
-            self:recordSyncSuccess("connection_test", _("Connection test succeeded"))
+            self:recordSyncSuccess("connection_test", require("bookorbit_activity").detail("connection_ok"))
         else
             self:recordSyncError("connection_test", err)
         end
@@ -255,6 +270,10 @@ function MainMenu:menuBarIconEnabled()
     return self.settings.menu_bar_icon ~= false
 end
 
+function MainMenu:menuBarIconActive()
+    return require("bookorbit_menu_pin").tab
+end
+
 function MainMenu:menuBarIconPath()
     if not self.path then return nil end
     local path = self.path .. "/assets/bookorbit.tab.svg"
@@ -277,9 +296,9 @@ end
 function MainMenu:setMenuBarIconEnabled(enabled)
     self.settings.menu_bar_icon = enabled == true
     G_reader_settings:flush()
-    require("bookorbit_menu_pin").refresh(enabled == true)
-    -- The menu rebuilds from the rewritten order the next time it opens.
-    if self.ui and self.ui.menu then self.ui.menu.tab_item_table = nil end
+    if self:menuBarIconActive() ~= self:menuBarIconEnabled() then
+        UIManager:askForRestart()
+    end
 end
 
 local function closeKOReaderMenu(ui)
@@ -303,7 +322,7 @@ function MainMenu:onMenuBarIcon()
         elseif self.ui and self.ui.document then
             self:openBookSheet()
         else
-            self:browseCatalog(false)
+            self:browseCatalog()
         end
     end)
 end
@@ -312,7 +331,7 @@ function MainMenu:onMenuBarIconAfterSignIn()
     if self.ui and self.ui.document then
         self:openBookSheet()
     else
-        self:browseCatalog(false)
+        self:browseCatalog()
     end
 end
 
@@ -352,7 +371,7 @@ function MainMenu:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = items,
     }
-    if self:menuBarIconEnabled() then
+    if self:menuBarIconActive() then
         -- A tab that acts as a button, like the reader's file browser tab.
         -- BookOrbitMenuPin lists it in KOReader's menu bar order.
         menu_items.bookorbit_tab = {
@@ -366,10 +385,10 @@ end
 -- ----------------------------------------------------------------- openers
 function MainMenu:openBookOrbit()
     if not self:isLoggedIn() then
-        self:openSignIn(function() self:browseCatalog(false) end)
+        self:openSignIn(function() self:browseCatalog() end)
         return
     end
-    self:browseCatalog(false)
+    self:browseCatalog()
 end
 
 function MainMenu:openSignIn(on_signed_in)
@@ -408,7 +427,7 @@ end
 
 function MainMenu:openBookDetails(book_id)
     if not book_id then return end
-    self:browseCatalog(false)
+    self:browseCatalog()
     local catalog = self.catalog_browser
     if catalog and catalog.loadBookDetail then
         UIManager:nextTick(function() catalog:loadBookDetail(book_id) end)
@@ -427,7 +446,7 @@ function MainMenu:onMenuSheetAction(page, catalog, action)
         local start = function()
             self:startSheetSync(page, catalog)
         end
-        if kind == "connect" then NetworkMgr:runWhenConnected(start) else start() end
+        if kind == "connect" then WifiSession.runWhenConnected(start, { manual = true }) else start() end
     elseif kind == "sync-stop" then
         self:confirmStopSync()
     elseif kind == "customize" then
@@ -437,6 +456,14 @@ function MainMenu:onMenuSheetAction(page, catalog, action)
         after(function() if catalog and catalog.goDashboard then catalog:goDashboard() end end)
     elseif kind == "exit" then
         after(function() if catalog then catalog:onCloseAllMenus() end end)
+    elseif kind == "files" then
+        self.skip_return_home_once = true
+        after(function()
+            if catalog then catalog:onCloseAllMenus() end
+            UIManager:nextTick(function()
+                UIManager:sendEvent(require("ui/event"):new("Home"))
+            end)
+        end)
     elseif kind == "search" then
         after(function() if catalog then catalog:onSearchButtonTap() end end)
     elseif kind == "link" then
@@ -527,7 +554,7 @@ end
 -- ------------------------------------------------------------------ Home
 function MainMenu:customizeHome(catalog)
     if not catalog then
-        self:openCatalogBrowser(false)
+        self:openCatalogBrowser()
         catalog = self.catalog_browser
     end
     if not catalog then return end
@@ -559,6 +586,15 @@ function MainMenu:applyBoardTiles(catalog, tiles)
         catalog:boardSetTiles(tiles)
     else
         self.settings[BoardStore.SETTING_KEY] = BoardStore.withTiles(self.settings, tiles)
+        G_reader_settings:flush()
+    end
+end
+
+function MainMenu:applyBoardColour(catalog, colour)
+    if catalog and catalog.boardSetColour then
+        catalog:boardSetColour(colour)
+    else
+        self.settings[BoardStore.SETTING_KEY] = BoardStore.withColour(self.settings, colour)
         G_reader_settings:flush()
     end
 end
@@ -598,11 +634,30 @@ function MainMenu:refreshActiveCatalogApi(refresh)
     if refresh then self.catalog_browser:refreshCurrent() end
 end
 
+-- Gateway headers belong to one server address; a different address starts
+-- without them and never receives the old server's credentials.
+function MainMenu:clearCustomHeaders()
+    self.settings.custom_headers = nil
+    self.settings.custom_headers_server_url = nil
+end
+
 function MainMenu:applyServerAddress(server_url)
-    if self.settings.server_url ~= server_url then
+    local previous_server = self.settings.server_url
+    if BookOrbitApi.sameServer(previous_server, server_url) then
+        server_url = previous_server
+    else
+        self.settings.username = nil
+        self.settings.userkey = nil
+        self.pending_headers = nil
         self:clearAccountCaches()
+        if previous_server ~= nil then
+            self:clearCustomHeaders()
+        end
     end
     self.settings.server_url = server_url
+    if self.adoptUnassignedHeaders then self:adoptUnassignedHeaders(server_url) end
+    if self.applyHeadersFile then self:applyHeadersFile(server_url) end
+    G_reader_settings:flush()
     self:refreshActiveCatalogApi(false)
 end
 
@@ -612,6 +667,12 @@ function MainMenu:setServerAddress(on_done)
     local DialogUI = require("bookorbit_dialog_ui")
     local INK = require("bookorbit_board_metrics").INK
     local current = self.settings.server_url
+    local note = _("The address you open BookOrbit at in a browser.")
+    if hasCredentials(self.settings) then
+        note = _("Switching servers signs you out and removes any saved custom headers.")
+    elseif current and next(self.settings.custom_headers or {}) then
+        note = _("Changing the server address removes saved custom headers.")
+    end
     require("bookorbit_text_entry").open{
         title = _("Server address"),
         value = current and (current:gsub("/api/v1/?$", "")) or "https://",
@@ -622,7 +683,7 @@ function MainMenu:setServerAddress(on_done)
         end,
         below = function(_page, w)
             return {
-                DialogUI.note(w, "info", _("The address you open BookOrbit at in a browser."), { col = INK.g3 }),
+                DialogUI.note(w, "info", note, { col = INK.g3 }),
                 DialogUI.pillRow(w, {
                     { label = _("Cancel"), kind = "outline", action = { kind = "close" } },
                     { label = _("Save"), icon = "check", action = { kind = "submit" } },
@@ -674,6 +735,7 @@ end
 function MainMenu:clearAccountCaches()
     self.settings.catalog_dashboard_cache = nil
     self.settings.catalog_detail_cache = nil
+    require("bookorbit_offline_store").removeAll()
 end
 
 function MainMenu:logout(menu)
@@ -686,12 +748,24 @@ end
 
 -- Stores credentials the sign-in page verified.
 function MainMenu:completeSignIn(server_url, username, userkey)
-    if self.settings.server_url ~= server_url or self.settings.username ~= username then
+    local previous_server = self.settings.server_url
+    local changed = not BookOrbitApi.sameServer(previous_server, server_url)
+    if changed or self.settings.username ~= username then
         self:clearAccountCaches()
     end
-    self.settings.server_url = server_url
+    if previous_server ~= nil and changed
+            and not BookOrbitApi.sameServer(self.settings.custom_headers_server_url, server_url) then
+        self:clearCustomHeaders()
+    end
+    local has_pending = self.pending_headers and self.pending_headers.server_url == server_url
+    if not has_pending and self.adoptUnassignedHeaders then
+        self:adoptUnassignedHeaders(server_url)
+    end
+    -- Sync files use the stored URL verbatim. The preview belongs to the attempted URL.
+    self.settings.server_url = changed and server_url or previous_server
     self.settings.username = username
     self.settings.userkey = userkey
+    if self.commitHeadersForServer then self:commitHeadersForServer(server_url) end
     G_reader_settings:flush()
     self:refreshActiveCatalogApi(true)
     require("bookorbit_toast").show(_("Signed in to BookOrbit"))

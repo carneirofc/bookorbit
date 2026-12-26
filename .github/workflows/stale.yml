@@ -8,7 +8,7 @@ on:
 permissions:
   actions: write
   issues: write
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   stale:
@@ -21,11 +21,10 @@ jobs:
           operations-per-run: 1000
           days-before-issue-stale: 60
           days-before-issue-close: 14
+          # Pull requests are handled by stale-prs.yml, which counts only human activity.
           days-before-pr-stale: -1
           days-before-pr-close: -1
           stale-issue-label: stale
-          stale-pr-label: stale
-          remove-pr-stale-when-updated: false
           exempt-issue-labels: "pinned,security,discussion"
           stale-issue-message: >
             This issue has been inactive for 60 days. It will be closed in 14 days

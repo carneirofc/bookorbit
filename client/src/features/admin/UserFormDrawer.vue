@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   KeyRound,
+  KeySquare,
   Library as LibraryIcon,
   ShieldCheck,
   SlidersHorizontal,
@@ -14,14 +15,17 @@ import {
   X,
   type LucideIcon,
 } from '@lucide/vue'
+import { Permission, type PasswordResetLink } from '@bookorbit/types'
 import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet'
 import Badge from '@/components/ui/badge/Badge.vue'
 import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
-import { formatDate, formatDateTime, formatNumber } from '@/i18n/formatters'
+import { formatDate, formatDateTime, formatList, formatNumber } from '@/i18n/formatters'
 import StatusPill from './components/StatusPill.vue'
+import UserKindleRecipients from './components/UserKindleRecipients.vue'
 import UserPermissionsSection from './components/UserPermissionsSection.vue'
 import UserRestrictionsSection from './components/UserRestrictionsSection.vue'
+import ApiKeyManager from '@/features/api-keys/components/ApiKeyManager.vue'
 import { useUserForm, type UserFormSection, type UserFormTarget } from './composables/useUserForm'
 
 interface LibraryOption {
@@ -34,15 +38,19 @@ const props = defineProps<{
   user: UserFormTarget | null
   libraries: LibraryOption[]
   defaultLibraryIds?: number[]
+  startingPermissions?: Permission[]
+  canManageRecipients?: boolean
   canManageSuperuser?: boolean
   currentUserId?: number
   canDelete?: boolean
   passwordLoginEnabled?: boolean
+  /** Whether the viewer may manage this person's API keys (`manage_users`). */
+  canManageApiKeys?: boolean
 }>()
 
 const emit = defineEmits<{
   close: []
-  saved: [resetUrl?: string]
+  saved: [resetLink?: PasswordResetLink]
   requestSuperuserChange: [isSuperuser: boolean]
   delete: []
 }>()
@@ -53,10 +61,13 @@ const {
   name,
   username,
   email,
+  kindleEmail,
   active,
   isSharedAccount,
   selectedPermissionNames,
   selectedLibraryIds,
+  editorLibraryIds,
+  savedLibraryIds,
   includeTagItems,
   excludeTagItems,
   includeGenreItems,
@@ -78,7 +89,7 @@ const {
   applyPreset,
   setContentFiltersEnabled,
   save,
-} = useUserForm(toRef(props, 'user'), toRef(props, 'defaultLibraryIds'))
+} = useUserForm(toRef(props, 'user'), toRef(props, 'defaultLibraryIds'), toRef(props, 'startingPermissions'))
 
 /** Below this the sheet is too narrow to carry the rail, so sections become a drill-in list. */
 const isWide = useMediaQuery('(min-width: 768px)')
@@ -144,6 +155,25 @@ const profileSummary = computed(() => {
   return active.value ? t('adminFeature.userForm.active') : t('adminFeature.userForm.suspended')
 })
 
+/**
+ * Keys belong to an existing person who signs in. A manager who is not an administrator cannot
+ * touch an administrator's keys, so the section is not offered rather than failing on open.
+ */
+const showApiKeys = computed(
+  () =>
+    isEdit.value &&
+    props.user?.id !== undefined &&
+    props.user.provisioningMethod !== 'shared' &&
+    props.canManageApiKeys === true &&
+    (props.user.isSuperuser !== true || props.canManageSuperuser === true),
+)
+
+const apiKeyOwnerLibraries = computed(() => {
+  if (props.user?.isSuperuser) return props.libraries
+  const visible = new Set(savedLibraryIds.value)
+  return props.libraries.filter((library) => visible.has(library.id))
+})
+
 interface SectionEntry {
   id: UserFormSection
   label: string
@@ -169,6 +199,9 @@ const sections = computed<SectionEntry[]>(() => [
     icon: KeyRound,
   },
   { id: 'restrictions', label: t('adminFeature.userForm.sections.restrictions'), summary: restrictionSummary.value, icon: SlidersHorizontal },
+  ...(showApiKeys.value
+    ? [{ id: 'apiKeys' as const, label: t('apiKeys.admin.section'), summary: t('apiKeys.admin.sectionSummary'), icon: KeySquare }]
+    : []),
 ])
 
 const activeSectionLabel = computed(() => sections.value.find((section) => section.id === activeSection.value)?.label ?? '')
@@ -181,6 +214,25 @@ const libraryReach = computed(() => {
   const total = counted.reduce((sum, library) => sum + (library.bookCount ?? 0), 0)
   const selected = counted.filter((library) => selectedLibraryIds.value.has(library.id)).reduce((sum, library) => sum + (library.bookCount ?? 0), 0)
   return { selected: formatNumber(selected), total: formatNumber(total) }
+})
+
+/**
+ * Edit metadata only works on libraries where the account is Editor or Owner, which is set on
+ * each library rather than here. Say so wherever that leaves the permission short of the selection.
+ */
+const permissionNotes = computed(() => {
+  if (isSuperuserTarget.value || !selectedPermissionNames.value.has(Permission.LibraryEditMetadata)) return {}
+  const selectedLibraries = props.libraries.filter((library) => selectedLibraryIds.value.has(library.id))
+  const viewerOnly = selectedLibraries.filter((library) => !editorLibraryIds.value.has(library.id))
+  if (selectedLibraries.length > 0 && viewerOnly.length === 0) return {}
+  const note =
+    viewerOnly.length === selectedLibraries.length
+      ? { text: t('adminFeature.userForm.permissionNotes.editMetadataNowhere'), warning: true }
+      : {
+          text: t('adminFeature.userForm.permissionNotes.editMetadataExcept', { libraries: formatList(viewerOnly.map((library) => library.name)) }),
+          warning: false,
+        }
+  return { [Permission.LibraryEditMetadata]: note }
 })
 
 const errorMessage = computed(() => {
@@ -248,7 +300,7 @@ async function handleSubmit() {
     if (result.section) activeSection.value = result.section
     return
   }
-  emit('saved', result.resetUrl)
+  emit('saved', result.resetLink)
 }
 </script>
 
@@ -292,7 +344,9 @@ async function handleSubmit() {
               <span class="shrink-0">{{ signInMethod }}</span>
             </template>
           </p>
-          <p v-else class="mt-0.5 text-xs text-muted-foreground">{{ t('adminFeature.userForm.createHint') }}</p>
+          <p v-else class="mt-0.5 text-xs text-muted-foreground">
+            {{ startingPermissions?.length ? t('adminFeature.userForm.startingPermissionsHint') : t('adminFeature.userForm.createHint') }}
+          </p>
         </div>
 
         <Button variant="ghost" size="icon-sm" type="button" :aria-label="t('common.close')" @click="handleClose">
@@ -399,6 +453,14 @@ async function handleSubmit() {
               />
               <p class="settings-hint">{{ t('adminFeature.userForm.emailHint') }}</p>
             </div>
+
+            <UserKindleRecipients
+              v-if="canManageRecipients"
+              v-model="kindleEmail"
+              :user-id="user?.id"
+              :can-send="isSuperuserTarget || selectedPermissionNames.has(Permission.EmailSend)"
+              :invalid="errorKey === 'invalidKindleEmail' || errorKey === 'kindleConflict'"
+            />
 
             <div v-if="isEdit">
               <h3 class="settings-group-label">{{ t('adminFeature.userForm.account') }}</h3>
@@ -540,6 +602,7 @@ async function handleSubmit() {
               :selected="selectedPermissionNames"
               :granted="grantedCount"
               :total="totalPermissions"
+              :notes="permissionNotes"
               @toggle="togglePermission"
               @preset="applyPreset"
             />
@@ -559,11 +622,26 @@ async function handleSubmit() {
             @toggle="togglePermission"
             @update:content-filters-enabled="setContentFiltersEnabled"
           />
+
+          <section v-else-if="activeSection === 'apiKeys' && showApiKeys && user?.id" class="space-y-4">
+            <div>
+              <h3 class="settings-label">{{ t('apiKeys.admin.title') }}</h3>
+              <p class="settings-hint">{{ t('apiKeys.admin.hint') }}</p>
+            </div>
+            <ApiKeyManager
+              :owner-id="user.id"
+              :owner-is-superuser="user.isSuperuser === true"
+              :owner-permissions="user.permissions ?? []"
+              :libraries="apiKeyOwnerLibraries"
+            />
+          </section>
         </div>
       </div>
 
       <footer class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-border px-4 py-3 sm:px-5">
-        <p v-if="errorMessage" role="alert" class="min-w-0 flex-1 basis-full text-sm text-destructive md:basis-auto">{{ errorMessage }}</p>
+        <p v-if="errorMessage" id="user-form-error" role="alert" class="min-w-0 flex-1 basis-full text-sm text-destructive md:basis-auto">
+          {{ errorMessage }}
+        </p>
         <p v-else-if="changeCount > 0" class="flex min-w-0 flex-1 basis-full items-center gap-2 text-xs text-[var(--pill-warning)] md:basis-auto">
           <TriangleAlert :size="14" class="shrink-0" aria-hidden="true" />
           <span class="truncate">{{ t('adminFeature.userForm.unsavedChanges', { count: changeCount }) }}</span>

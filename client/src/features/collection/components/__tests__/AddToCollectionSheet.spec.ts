@@ -45,16 +45,15 @@ function makeCollection(overrides: Partial<Collection> = {}): Collection {
   return {
     id: 10,
     userId: 1,
-    mediaType: 'books',
     name: 'Favorites',
     icon: 'FolderOpen',
     description: null,
     isPublic: false,
+    coverAspectRatio: '2/3',
     isOwner: true,
     syncToKobo: false,
     displayOrder: 0,
     bookCount: 3,
-    podcastCount: 0,
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
@@ -132,7 +131,7 @@ describe('AddToCollectionSheet', () => {
   })
 
   it('adds books when clicking a non-member collection and emits done on close', async () => {
-    fetchCollectionsWithMembershipMock.mockResolvedValue([makeCollection({ id: 2, name: 'Queue', memberCount: 0, bookCount: 4 })])
+    fetchCollectionsWithMembershipMock.mockResolvedValue([makeCollection({ id: 2, name: 'Queue', memberCount: 0, bookCount: 6, workCount: 4 })])
     addBooksToCollectionMock.mockResolvedValue(makeCollection({ id: 2, name: 'Queue' }))
 
     const wrapper = mountSheet()

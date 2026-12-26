@@ -25,13 +25,14 @@ import {
   Users,
   X,
 } from '@lucide/vue'
-import { APP_FEATURES, isReadAlongFormatKey, type CoverAspectRatio, type Library, type LibraryType, type OrganizationMode } from '@bookorbit/types'
+import { isMagazinesRegexMetadata, isReadAlongFormatKey, type CoverAspectRatio, type Library, type OrganizationMode } from '@bookorbit/types'
 import AppIcon from '@/components/AppIcon.vue'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { useModal } from '@/composables/useModal'
 import { formatNumber } from '@/i18n/formatters'
 import { api } from '@/lib/api'
 import { useLibraryAddedAt } from '../composables/useLibraryAddedAt'
+import { useRegexMetadataReapply } from '../composables/useRegexMetadataReapply'
 import { LIBRARY_ACCESS_KEY, useLibraryAccess } from '../composables/useLibraryAccess'
 import { useLibraryCreator, type LibraryCreatorSectionId } from '../composables/useLibraryCreator'
 import { writtenKindCount } from '../utils/library-summary'
@@ -48,8 +49,6 @@ const { t } = useI18n()
 
 const props = defineProps<{
   library?: Library | null
-  /** Create mode only: pre-selects the library type (e.g. from the podcast sidebar section). */
-  initialType?: LibraryType
   /** The section to open on, e.g. from an Edit button beside that part of the library. */
   initialSection?: LibraryCreatorSectionId
   /** Create mode only: a library whose settings seed the new one. Its folders and access are not copied. */
@@ -85,13 +84,15 @@ const SECTION_COMPONENTS: Record<LibraryCreatorSectionId, Component> = {
   fileWrite: LibraryCreatorFileWrite,
   access: LibraryCreatorAccess,
 }
-const BOOK_SECTIONS: LibraryCreatorSectionId[] = ['details', 'folders', 'scanner', 'metadata', 'reading', 'schedule', 'fileWrite', 'access']
 
 const creator = useLibraryCreator()
 const { form, mode, editingLibraryId, loading, folderChecks, stats, error, validationErrors } = creator
 const access = useLibraryAccess(editingLibraryId)
 provide(LIBRARY_ACCESS_KEY, access)
 const addedAtRecompute = useLibraryAddedAt(editingLibraryId)
+const regexReapply = useRegexMetadataReapply(editingLibraryId)
+/** Custom path rules the Series folders layout replaced in this session, kept outside the saved form. */
+const replacedRegexMetadata = ref<Library['regexMetadata']>(null)
 
 /** Below this the sheet cannot carry the rail, so sections become a drill-in list. */
 const isWide = useMediaQuery('(min-width: 768px)')
@@ -109,21 +110,18 @@ const pendingLeave = ref<(() => void) | null>(null)
 const createdLibrary = ref<Library | null>(null)
 
 const creating = computed(() => mode.value === 'create')
-const podcast = computed(() => form.type === 'podcasts')
 const isDirty = computed(() => !initializing.value && initialFormSnapshot.value !== JSON.stringify(form))
 const requiredSetupValid = computed(() => !validationErrors.value.details && !validationErrors.value.folders)
 const showActionsMenu = computed(() => Boolean(props.library) && !creating.value && !createdLibrary.value)
 
-const sectionIds = computed<LibraryCreatorSectionId[]>(() => {
-  if (podcast.value) return creating.value ? ['details', 'folders', 'schedule'] : ['details', 'folders', 'schedule', 'access']
-  return BOOK_SECTIONS
-})
+const SECTION_IDS: LibraryCreatorSectionId[] = ['details', 'folders', 'scanner', 'metadata', 'reading', 'schedule', 'fileWrite', 'access']
 
-const modeLabel = computed(() =>
-  form.organizationMode === 'book_per_file'
+const modeLabel = computed(() => {
+  if (isMagazinesRegexMetadata(form.regexMetadata)) return t('library.creator.scanner.scanMode.magazines.title')
+  return form.organizationMode === 'book_per_file'
     ? t('library.creator.scanner.scanMode.fileAsBook.title')
-    : t('library.creator.scanner.scanMode.folderAsBook.title'),
-)
+    : t('library.creator.scanner.scanMode.folderAsBook.title')
+})
 
 const checkedFileCount = computed(() => {
   let files = 0
@@ -137,13 +135,14 @@ const checkedFileCount = computed(() => {
   return checked > 0 ? files : null
 })
 
+const heldFormatCounts = computed(() => stats.value?.heldFormatCounts ?? stats.value?.formatCounts ?? null)
+
 const leadFormat = computed(() => {
-  const held = stats.value ? new Set(Object.keys(stats.value.formatCounts).filter((format) => (stats.value?.formatCounts[format] ?? 0) > 0)) : null
   // Read-along EPUBs are a subset of EPUBs the counts cannot see, so the summary names the plain format.
   const lead = form.formatPriority.find((key) => {
     if (isReadAlongFormatKey(key)) return false
     const imported = form.allowedFormats.length === 0 || form.allowedFormats.includes(key)
-    return imported && (!held || held.has(key))
+    return imported && (!heldFormatCounts.value || (heldFormatCounts.value[key] ?? 0) > 0)
   })
   return lead ? lead.toUpperCase() : ''
 })
@@ -167,7 +166,6 @@ function summaryFor(id: LibraryCreatorSectionId): string {
     case 'details':
       if (!form.name.trim()) return t('library.creator.summary.needsName')
       if (!form.icon?.trim()) return t('library.creator.summary.needsIcon')
-      if (podcast.value) return form.name
       return form.coverAspectRatio === '1/1'
         ? t('library.creator.summary.detailsSquare', { name: form.name })
         : t('library.creator.summary.detailsPortrait', { name: form.name })
@@ -175,8 +173,7 @@ function summaryFor(id: LibraryCreatorSectionId): string {
       if (form.folders.length === 0) return t('library.creator.summary.needsFolder')
       if (checkedFileCount.value !== null)
         return t('library.creator.summary.foldersFiles', { folders: form.folders.length, files: checkedFileCount.value })
-      if (stats.value && !podcast.value)
-        return t('library.creator.summary.foldersBooks', { folders: form.folders.length, books: stats.value.totalBooks })
+      if (stats.value) return t('library.creator.summary.foldersBooks', { folders: form.folders.length, books: stats.value.totalBooks })
       return t('library.creator.summary.folders', { folders: form.folders.length })
     case 'scanner':
       return form.allowedFormats.length === 0
@@ -191,14 +188,13 @@ function summaryFor(id: LibraryCreatorSectionId): string {
     case 'reading':
       return t('library.creator.summary.reading', { start: percent(form.readingThreshold), finish: percent(form.markAsFinishedPercentComplete) })
     case 'schedule': {
-      const watching = podcast.value ? form.watchLocalFolders : form.watch
-      if (podcast.value) return watching ? t('library.creator.summary.watching') : t('library.creator.summary.notWatching')
-      if (watching && scheduleLabel.value) return t('library.creator.summary.watchingScheduled', { schedule: scheduleLabel.value })
-      if (watching) return t('library.creator.summary.watchingOnly')
+      if (form.watch && scheduleLabel.value) return t('library.creator.summary.watchingScheduled', { schedule: scheduleLabel.value })
+      if (form.watch) return t('library.creator.summary.watchingOnly')
       if (scheduleLabel.value) return t('library.creator.summary.scheduledOnly', { schedule: scheduleLabel.value })
       return t('library.creator.summary.manualOnly')
     }
     case 'fileWrite':
+      if (form.readOnly) return t('library.readOnly.title')
       if (form.fileWriteEnabled && form.fileRenameEnabled) return t('library.creator.summary.writesAndRenames', { count: writtenKinds.value })
       if (form.fileWriteEnabled) return t('library.creator.summary.writes', { count: writtenKinds.value })
       if (form.fileRenameEnabled) return t('library.creator.summary.renames')
@@ -225,7 +221,7 @@ interface SectionEntry {
 }
 
 const sections = computed<SectionEntry[]>(() =>
-  sectionIds.value.map((id) => ({
+  SECTION_IDS.map((id) => ({
     id,
     label: t(`library.creator.nav.${id}`),
     summary: summaryFor(id),
@@ -238,7 +234,6 @@ const sections = computed<SectionEntry[]>(() =>
 const activeEntry = computed(() => sections.value.find((section) => section.id === activeSection.value) ?? null)
 const activeDescription = computed(() => {
   if (!activeSection.value) return ''
-  if (activeSection.value === 'schedule' && podcast.value) return t('library.creator.schedule.watchFolders.hint')
   return t(`library.creator.nav.descriptions.${activeSection.value}`)
 })
 const ActiveComponent = computed(() => (activeSection.value ? SECTION_COMPONENTS[activeSection.value] : null))
@@ -250,7 +245,6 @@ const headerTitle = computed(() => {
 })
 const headerSubtitle = computed(() => {
   if (creating.value) return t('library.creator.sheet.createHint')
-  if (podcast.value) return t('library.creator.summary.folders', { folders: form.folders.length })
   if (stats.value)
     return t('library.creator.sheet.editSubtitle', { books: stats.value.totalBooks, folders: form.folders.length, mode: modeLabel.value })
   return t('library.creator.sheet.editSubtitleNoBooks', { folders: form.folders.length, mode: modeLabel.value })
@@ -265,13 +259,16 @@ const displayedError = computed(() => {
 const createHint = computed(() => (requiredSetupValid.value ? t('library.creator.sheet.readyHint') : t('library.creator.sheet.needsHint')))
 
 const sectionProps = computed(() => ({
-  details: { name: form.name, icon: form.icon, coverAspectRatio: form.coverAspectRatio, type: form.type, typeLocked: !creating.value },
+  details: { name: form.name, icon: form.icon, coverAspectRatio: form.coverAspectRatio },
   folders: {
     folders: form.folders,
-    localFolders: form.localFolders,
-    libraryType: form.type,
     checks: folderChecks.value,
     stats: stats.value,
+    libraryName: form.name,
+    libraryIcon: form.icon,
+    libraryId: editingLibraryId.value,
+    organizationMode: form.organizationMode,
+    organizationModeLocked: !creating.value,
   },
   scanner: {
     organizationMode: form.organizationMode,
@@ -284,6 +281,8 @@ const sectionProps = computed(() => ({
     recomputeJob: addedAtRecompute.job.value,
     recomputeErrorKey: addedAtRecompute.errorKey.value,
     excludePatterns: form.excludePatterns,
+    regexMetadata: form.regexMetadata ?? null,
+    replacedRegexMetadata: replacedRegexMetadata.value,
   },
   metadata: {
     metadataPrecedence: form.metadataPrecedence,
@@ -291,19 +290,25 @@ const sectionProps = computed(() => ({
     libraryId: creator.editingLibraryId.value ?? undefined,
     formatPriority: form.formatPriority,
     allowedFormats: form.allowedFormats,
-    formatCounts: stats.value?.formatCounts ?? null,
+    formatCounts: heldFormatCounts.value,
+    organizationMode: form.organizationMode,
+    canReapplyRules: !creating.value,
+    storedRegexMetadata: creator.storedRegexMetadata.value ?? null,
+    reapplyingRules: regexReapply.running.value,
+    reapplyJob: regexReapply.job.value,
+    reapplyErrorKey: regexReapply.errorKey.value,
   },
   reading: {
     readingThreshold: form.readingThreshold,
     markAsFinishedPercentComplete: form.markAsFinishedPercentComplete,
   },
   schedule: {
-    watch: podcast.value ? form.watchLocalFolders : form.watch,
+    watch: form.watch,
     autoScanCronExpression: form.autoScanCronExpression,
-    showAutoScanSchedule: !podcast.value,
   },
   fileWrite: {
     fileRenameEnabled: form.fileRenameEnabled,
+    readOnly: form.readOnly,
     fileWriteEnabled: form.fileWriteEnabled,
     fileWriteWriteCover: form.fileWriteWriteCover,
     fileWriteEpubEnabled: form.fileWriteEpubEnabled,
@@ -398,7 +403,7 @@ function requestClose() {
 }
 
 function goToFirstInvalidSection(): boolean {
-  const invalid = sectionIds.value.find((id) => validationErrors.value[id])
+  const invalid = SECTION_IDS.find((id) => validationErrors.value[id])
   if (!invalid) return false
   activeSection.value = invalid
   return true
@@ -450,17 +455,6 @@ function runRemove() {
   if (library) leaveThen(() => emit('remove', library))
 }
 
-function handleTypeUpdate(value: LibraryType) {
-  const availableType = APP_FEATURES.podcasts ? value : 'books'
-  form.type = availableType
-  if (availableType === 'podcasts') {
-    form.coverAspectRatio = '1/1'
-    form.watchLocalFolders = true
-    if (!form.name.trim()) form.name = t('library.creator.details.podcastDefaultName')
-    if (!form.icon) form.icon = 'Podcast'
-  }
-}
-
 function handleFoldersUpdate(value: string[]) {
   const added = value.filter((folder) => !form.folders.includes(folder))
   form.folders = value
@@ -479,9 +473,12 @@ function handleRecomputeAddedAt() {
   if (!addedAtRecompute.running.value) void addedAtRecompute.start()
 }
 
+function handleReapplyRegexMetadata() {
+  if (!regexReapply.running.value) void regexReapply.start()
+}
+
 function handleWatchUpdate(value: boolean) {
-  if (podcast.value) form.watchLocalFolders = value
-  else form.watch = value
+  form.watch = value
 }
 
 function handleWriteCoverUpdate(value: boolean) {
@@ -490,16 +487,16 @@ function handleWriteCoverUpdate(value: boolean) {
 
 const sectionListeners = {
   'update:name': (value: string) => (form.name = value),
-  'update:type': handleTypeUpdate,
   'update:icon': (value: string | null) => (form.icon = value),
   'update:coverAspectRatio': (value: CoverAspectRatio) => (form.coverAspectRatio = value),
   'update:folders': handleFoldersUpdate,
-  'update:localFolders': (value: string[]) => (form.localFolders = value),
   'update:organizationMode': (value: OrganizationMode) => (form.organizationMode = value),
   'update:addedAtSource': (value: Library['addedAtSource']) => (form.addedAtSource = value),
   recompute: handleRecomputeAddedAt,
+  reapply: handleReapplyRegexMetadata,
   check: handleCheckFolders,
   'update:regexMetadata': (value: Library['regexMetadata']) => (form.regexMetadata = value),
+  'update:replacedRegexMetadata': (value: Library['regexMetadata']) => (replacedRegexMetadata.value = value),
   'update:metadataPrecedence': (value: string[]) => (form.metadataPrecedence = value),
   'update:formatPriority': (value: string[]) => (form.formatPriority = value),
   'update:allowedFormats': (value: string[]) => (form.allowedFormats = value),
@@ -509,6 +506,7 @@ const sectionListeners = {
   'update:watch': handleWatchUpdate,
   'update:autoScanCronExpression': (value: string | null) => (form.autoScanCronExpression = value),
   'update:fileRenameEnabled': (value: boolean) => (form.fileRenameEnabled = value),
+  'update:readOnly': (value: boolean) => (form.readOnly = value),
   'update:fileWriteEnabled': (value: boolean) => (form.fileWriteEnabled = value),
   'update:fileWriteWriteCover': handleWriteCoverUpdate,
   'update:fileWriteEpubEnabled': (value: boolean) => (form.fileWriteEpubEnabled = value),
@@ -558,11 +556,10 @@ async function initialize() {
     return
   }
   creator.initCreate()
-  if (props.initialType && props.initialType !== form.type) handleTypeUpdate(props.initialType)
 }
 
 function startingSection(): LibraryCreatorSectionId | null {
-  const requested = props.initialSection && sectionIds.value.includes(props.initialSection) ? props.initialSection : null
+  const requested = props.initialSection && SECTION_IDS.includes(props.initialSection) ? props.initialSection : null
   if (requested) return requested
   return isWide.value ? 'details' : null
 }
@@ -605,7 +602,7 @@ onMounted(async () => {
             <ChevronLeft :size="18" class="rtl:rotate-180" aria-hidden="true" />
           </button>
           <span class="flex size-9.5 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-primary" aria-hidden="true">
-            <AppIcon :icon="form.icon || 'Library'" fallback="Library" :size="18" />
+            <AppIcon :icon="form.icon" :fallback="LibraryIcon" :size="18" />
           </span>
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
@@ -808,11 +805,15 @@ onMounted(async () => {
                   <RefreshCw :size="14" aria-hidden="true" />
                   {{ t('library.creator.sheet.scanNow') }}
                 </DropdownMenuItem>
-                <DropdownMenuItem v-if="library.type !== 'podcasts'" @click="runRefreshCovers">
+                <DropdownMenuItem @click="runRefreshCovers">
                   <Images :size="14" aria-hidden="true" />
                   {{ t('settings.admin.libraries.refreshCovers') }}
                 </DropdownMenuItem>
-                <DropdownMenuItem v-if="library.type !== 'podcasts'" :disabled="!library.fileWriteEnabled" @click="runSyncFiles">
+                <DropdownMenuItem
+                  :title="library.readOnly ? t('library.readOnly.reason') : undefined"
+                  :disabled="library.readOnly || !library.fileWriteEnabled"
+                  @click="runSyncFiles"
+                >
                   <FileCode :size="14" aria-hidden="true" />
                   {{ t('settings.admin.libraries.syncMetadataToFiles') }}
                 </DropdownMenuItem>

@@ -11,7 +11,7 @@ progress, and ends on Start reading or on what went wrong.
 local UIManager = require("ui/uimanager")
 local lfs = require("libs/libkoreader-lfs")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BoardMetrics = require("bookorbit_board_metrics")
 local BoardUI = require("bookorbit_board_ui")
@@ -191,7 +191,7 @@ local function build(page, sw, sh)
     if state == "choose" then
         -- Wide and short (landscape): the book and its editions beside where
         -- it goes, when one column would not fit.
-        local W = BoardMetrics.get().W
+        local W = BoardMetrics.layoutW()
         local one = DialogUI.sheet(page, sw, sh, function(w) return chooseBody(page, w) end, { pop_w = 500 })
         local rect = page.panel_rect
         if W < 760 or (rect.y >= px(8) and rect.y + rect.h <= sh) then return one end

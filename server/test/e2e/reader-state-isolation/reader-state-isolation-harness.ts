@@ -12,11 +12,13 @@ import { DEFAULT_FORMAT_PRIORITY, type Permission } from '@bookorbit/types';
 
 import { AppModule } from '../../../src/app.module';
 import { GlobalExceptionFilter } from '../../../src/common/filters/http-exception.filter';
+import { registerDeclaredBodyLimits } from '../../../src/common/utils/bootstrap.utils';
 import { DB } from '../../../src/db';
 import * as schema from '../../../src/db/schema';
 import { MetadataService } from '../../../src/modules/metadata/metadata.service';
 import { BookDockWatcherService } from '../../../src/modules/book-dock/book-dock-watcher.service';
 import { makeMetadataNoopMock, seedLibrary, waitForScanCompletion } from '../app-harness';
+import { allowAppAttest } from '../allow-app-attest';
 import { createReaderStateIsolationFixtureRoot, type ReaderStateIsolationFixtureRoot } from './reader-state-isolation-fixture-builder';
 
 type Db = NodePgDatabase<typeof schema>;
@@ -76,13 +78,17 @@ export async function createReaderStateIsolationE2EContext(
 
   process.env.APP_DATA_PATH = fixture.booksPath;
 
-  const builder = Test.createTestingModule({
-    imports: [AppModule],
-  });
+  const builder = allowAppAttest(
+    Test.createTestingModule({
+      imports: [AppModule],
+    }),
+  );
   if (!options.realMetadata) builder.overrideProvider(MetadataService).useValue(makeMetadataNoopMock());
   const moduleFixture = await builder.compile();
 
-  const app = moduleFixture.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+  const adapter = new FastifyAdapter();
+  registerDeclaredBodyLimits(adapter.getInstance());
+  const app = moduleFixture.createNestApplication<NestFastifyApplication>(adapter);
   app.setGlobalPrefix('api/v1');
   app.useGlobalPipes(
     new ValidationPipe({

@@ -1,6 +1,7 @@
 import { mount, RouterLinkStub } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import type { BookReadingSession, ReadingAttempt } from '@bookorbit/types'
+import { i18n } from '@/i18n'
 import ReadingLogLedger from '../ReadingLogLedger.vue'
 
 function makeSession(overrides: Partial<BookReadingSession> = {}): BookReadingSession {
@@ -29,6 +30,7 @@ function makeAttempt(overrides: Partial<ReadingAttempt> = {}): ReadingAttempt {
     origin: 'bookorbit',
     externalProvider: null,
     externalId: null,
+    rating: null,
     totalSessions: 1,
     totalSeconds: 1800,
     createdAt: '2026-04-01T00:00:00.000Z',
@@ -159,6 +161,35 @@ describe('ReadingLogLedger', () => {
     expect(wrapper.emitted('deleteSession')?.[0]).toEqual([1])
   })
 
+  describe('editing', () => {
+    const named = (wrapper: ReturnType<typeof mountLedger>, name: string) => wrapper.findAll(`button[aria-label="${name}"]`)
+
+    it('hands over the session of the row whose pencil is pressed', async () => {
+      const sessions = [makeSession({ id: 1 }), makeSession({ id: 2, startedAt: '2026-04-14T10:00:00.000Z' })]
+      const wrapper = mountLedger({ sessions, total: 2 })
+      expect(named(wrapper, 'Edit session')).toHaveLength(2)
+      await named(wrapper, 'Edit session')[1]!.trigger('click')
+      expect(wrapper.emitted('editSession')).toEqual([[sessions[1]]])
+    })
+
+    it('makes room for calling a deletion off, on that row only', async () => {
+      const wrapper = mountLedger({ sessions: [makeSession({ id: 1 }), makeSession({ id: 2, startedAt: '2026-04-14T10:00:00.000Z' })], total: 2 })
+      await wrapper.get('button[data-session-id="1"]').trigger('click')
+      expect(named(wrapper, 'Edit session')).toHaveLength(1)
+
+      await named(wrapper, 'Cancel delete session')[0]!.trigger('click')
+      expect(named(wrapper, 'Edit session')).toHaveLength(2)
+      expect(wrapper.emitted('deleteSession')).toBeUndefined()
+    })
+
+    it('calls off a deletion waiting on another row', async () => {
+      const wrapper = mountLedger({ sessions: [makeSession({ id: 1 }), makeSession({ id: 2, startedAt: '2026-04-14T10:00:00.000Z' })], total: 2 })
+      await wrapper.get('button[data-session-id="1"]').trigger('click')
+      await named(wrapper, 'Edit session')[0]!.trigger('click')
+      expect(named(wrapper, 'Confirm delete session')).toHaveLength(0)
+    })
+  })
+
   it('offers load more only while more rows exist', async () => {
     const wrapper = mountLedger({ hasMore: true, total: 40 })
     const loadMore = wrapper.findAll('button').find((button) => button.text() === 'Load more')
@@ -168,5 +199,72 @@ describe('ReadingLogLedger', () => {
 
     const settled = mountLedger({ hasMore: false })
     expect(settled.findAll('button').some((button) => button.text() === 'Load more')).toBe(false)
+  })
+
+  describe('session source', () => {
+    beforeEach(() => {
+      i18n.global.locale.value = 'en'
+    })
+
+    function sourceLabels(wrapper: ReturnType<typeof mountLedger>) {
+      return wrapper.findAll('[role="img"]').map((dot) => ({ title: dot.attributes('title'), label: dot.attributes('aria-label') }))
+    }
+
+    it('names the KOReader device after the source', () => {
+      const wrapper = mountLedger({
+        sessions: [
+          makeSession({ id: 1, source: 'koreader', device: { deviceId: 'kobo-1', model: 'Kobo_io', name: null } }),
+          makeSession({
+            id: 2,
+            source: 'koreader',
+            startedAt: '2026-04-14T10:00:00.000Z',
+            device: { deviceId: 'phone-1', model: 'husky', name: 'Pixel' },
+          }),
+        ],
+        total: 2,
+      })
+
+      expect(sourceLabels(wrapper)).toEqual([
+        { title: 'KOReader · Kobo Libra 2', label: 'KOReader · Kobo Libra 2' },
+        { title: 'KOReader · Pixel', label: 'KOReader · Pixel' },
+      ])
+    })
+
+    it('names only the source when the session has no known device', () => {
+      const wrapper = mountLedger({
+        sessions: [
+          makeSession({ id: 1, source: 'web', startedAt: '2026-04-15T10:00:00.000Z' }),
+          makeSession({ id: 2, source: 'koreader', startedAt: '2026-04-14T10:00:00.000Z', device: { deviceId: 'bare-1', model: null, name: null } }),
+          makeSession({ id: 3, source: 'koreader', startedAt: '2026-04-13T10:00:00.000Z', device: null }),
+          makeSession({ id: 4, source: 'koreader', startedAt: '2026-04-12T10:00:00.000Z' }),
+        ],
+        total: 4,
+      })
+
+      expect(sourceLabels(wrapper).map((dot) => dot.label)).toEqual(['BookOrbit', 'KOReader', 'KOReader', 'KOReader'])
+    })
+
+    it('writes the device beside the source once the ledger has room, and widens that column only then', () => {
+      const withDevice = mountLedger({
+        sessions: [makeSession({ id: 1, source: 'koreader', device: { deviceId: 'kobo-1', model: 'Kobo_io', name: null } })],
+      })
+      const label = withDevice.get('[data-session-device]')
+      expect(label.text()).toBe('Kobo Libra 2')
+      expect(label.attributes('aria-hidden')).toBe('true')
+      expect(label.classes()).toEqual(expect.arrayContaining(['hidden', '@[43.25rem]/ledger:block']))
+      expect(withDevice.html()).toContain('3.25rem_10rem_2.75rem')
+
+      const withoutDevice = mountLedger({
+        sessions: [makeSession({ id: 1, source: 'koreader', device: { deviceId: 'bare-1', model: null, name: null } })],
+      })
+      expect(withoutDevice.find('[data-session-device]').exists()).toBe(false)
+      expect(withoutDevice.html()).not.toContain('10rem')
+    })
+
+    it('steps its columns by its own width rather than the window width', () => {
+      const wrapper = mountLedger()
+      expect(wrapper.get('section').classes()).toContain('@container/ledger')
+      expect(wrapper.html()).not.toMatch(/\b(sm|lg):(grid-cols|flex|block)/)
+    })
   })
 })

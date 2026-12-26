@@ -18,6 +18,7 @@ import {
   DOWNLOAD_CLIENT_TYPES,
   GRABBABLE_BOOK_REQUEST_STATUSES,
   GRAB_FAILURE_CODES,
+  isComicFormat,
   isGrabbableBookRequestStatus,
   NotificationType,
   normalizeBookRequestIsbn,
@@ -32,6 +33,7 @@ import type {
   BookRequestFailureMeta,
   BookRequestHandbackCode,
   BookRequestItem,
+  BookRequestReviewNotice,
   BookRequestStatus,
   GrabFailureCode,
   IndexerSearchFailure,
@@ -46,13 +48,15 @@ import type {
 
 import { isUniqueViolation } from '../../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
+import { LibraryScopeService } from '../../../common/library-scope/library-scope.service';
 import type { RequestUser } from '../../../common/types/request-user';
-import type { BookRequestDownloadRow, BookRequestRow } from '../../../db/schema';
-import { BOOK_REQUEST_DOWNLOAD_FAILED, BookRequestEventsService } from '../book-request-events.service';
+import type { BookRequestDownloadRow, BookRequestRow, NewBookRequestRow } from '../../../db/schema';
+import { BOOK_REQUEST_DOWNLOAD_FAILED, BOOK_REQUEST_DOWNLOAD_QUEUED, BookRequestEventsService } from '../book-request-events.service';
 import { BookRequestGateway } from '../book-request.gateway';
-import { BookRequestNotifier } from '../book-request-notifier.service';
+import { BookRequestNotifier, requestLink } from '../book-request-notifier.service';
 import { mapBookRequestDownload, mapBookRequestRow } from '../book-request.mapper';
 import { BookRequestRepository } from '../book-request.repository';
+import { categoryForMedium, type GrabMedium } from '../download-clients/download-client-adapter';
 import { DownloadClientConfigService } from '../download-clients/download-client-config.service';
 import { DownloadClientRegistry } from '../download-clients/download-client-registry';
 import { ADD_PATH_MAPPING_HINT } from '../download-clients/path-mapping.service';
@@ -95,6 +99,12 @@ const UNSEARCHABLE: BookRequestStatus[] = ['rejected', 'cancelled'];
 
 /** Tracker conditions that pass on their own, so the same release is worth another attempt later. */
 const RETRYABLE_INDEXER_FAILURES: IndexerSearchFailure[] = ['timeout', 'unreachable', 'throttled'];
+
+/** The stable code a failure is recorded with beside its English reason, and the code's parameters. */
+export interface ClassifiedRequestFailure {
+  code: BookRequestHandbackCode;
+  meta?: BookRequestFailureMeta;
+}
 
 function normalizeReleaseSearchOverrides(dto: SearchBookRequestReleasesDto): ReleaseSearchOverrides {
   const overrides: ReleaseSearchOverrides = {};
@@ -149,6 +159,7 @@ export class RequestFulfillmentService {
     private readonly notifier: BookRequestNotifier,
     private readonly gateway: BookRequestGateway,
     private readonly events: BookRequestEventsService,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   /**
@@ -225,7 +236,7 @@ export class RequestFulfillmentService {
     }
 
     try {
-      return await this.startGrab(requestId, dto, user);
+      return await this.startGrab(requestId, request.mediaKind, dto, user);
     } catch (error) {
       // The claim is only good while this attempt is live. Anything that stops it hands the request
       // back in the state it was found in, so the picker still offers another release - but only if
@@ -236,7 +247,12 @@ export class RequestFulfillmentService {
     }
   }
 
-  private async startGrab(requestId: number, dto: GrabBookRequestDto, user: RequestUser | null): Promise<BookRequestItem> {
+  private async startGrab(
+    requestId: number,
+    mediaKind: BookRequestRow['mediaKind'],
+    dto: GrabBookRequestDto,
+    user: RequestUser | null,
+  ): Promise<BookRequestItem> {
     // Asking the source is the part worth recording when it refuses, because a refusal nobody
     // recorded is exactly the one that gets asked about later: "it downloaded from the second
     // source, but was the first one even tried?"
@@ -284,6 +300,8 @@ export class RequestFulfillmentService {
       throw error;
     }
 
+    this.events.emit(BOOK_REQUEST_DOWNLOAD_QUEUED);
+    let category: string | null = null;
     try {
       if (client === null) {
         await this.direct.add({
@@ -295,9 +313,12 @@ export class RequestFulfillmentService {
       } else {
         const config = await this.clients.resolveConfig(client.id);
         const adapter = this.registry.require(config.adapterType);
+        const fileUnder = categoryForMedium(config, grabMedium(mediaKind, grab));
+        category = fileUnder;
         await this.withTransientRetry(user === null, requestId, 'client', () =>
           adapter.add(
             {
+              category: fileUnder,
               magnet: grab.magnet,
               torrentFile: grab.torrentFile,
               torrentFileName: grab.torrentFileName ?? dto.torrentFileName,
@@ -323,10 +344,12 @@ export class RequestFulfillmentService {
         `[book_request.grab] [fail] requestId=${requestId} downloadId=${download.id} clientId=${client?.id ?? 'direct'} error="${sanitizeLogValue(message)}" - the download could not be started`,
       );
       // Which half refused decides what another attempt should do: a client that is down refuses
-      // every torrent alike, while a file BookOrbit fetches itself was refused by the source.
+      // every torrent alike, while a file BookOrbit fetches itself was refused by the source. The
+      // client's configured name lets the picker say which one, in the reader's language.
       throw withGrabCode(
         error,
         client === null ? 'GRAB_SOURCE_REFUSED' : isServiceUnavailable(error) ? 'GRAB_CLIENT_UNAVAILABLE' : 'GRAB_CLIENT_REFUSED',
+        client === null ? undefined : { client: client.name },
       );
     }
 
@@ -337,11 +360,11 @@ export class RequestFulfillmentService {
     // the book when it lands. Leaving the dismissal on would hide the arrival too.
     await this.requests.clearDismissals(requestId);
     this.logger.log(
-      `[book_request.grab] [end] requestId=${requestId} downloadId=${download.id} clientId=${client?.id ?? 'direct'} indexerId=${grab.indexerId ?? 'none'} indexer="${sanitizeLogValue(grab.indexerName ?? 'pasted by hand')}" userId=${user?.id ?? 'automation'} source=${grab.source} key=${grab.clientKey} - release grab started`,
+      `[book_request.grab] [end] requestId=${requestId} downloadId=${download.id} clientId=${client?.id ?? 'direct'} indexerId=${grab.indexerId ?? 'none'} indexer="${sanitizeLogValue(grab.indexerName ?? 'pasted by hand')}" userId=${user?.id ?? 'automation'} source=${grab.source} key=${grab.clientKey} category="${sanitizeLogValue(category ?? 'none')}" - release grab started`,
     );
     this.gateway.emitChanged();
 
-    return this.toItem(requestId, user?.id ?? null);
+    return this.toItem(requestId, user);
   }
 
   private async withTransientRetry<T>(automated: boolean, requestId: number, phase: 'source' | 'client', run: () => Promise<T>): Promise<T> {
@@ -436,7 +459,7 @@ export class RequestFulfillmentService {
     requestId: number,
     status: BookRequestStatus,
     statusReason?: string | null,
-    failure?: { code: BookRequestHandbackCode; meta?: BookRequestFailureMeta } | null,
+    failure?: ClassifiedRequestFailure | null,
     from: readonly BookRequestStatus[] = WORKER_WRITABLE_BOOK_REQUEST_STATUSES,
   ): Promise<boolean> {
     const updated = await this.requests.updateIf(requestId, from, {
@@ -450,9 +473,10 @@ export class RequestFulfillmentService {
 
   /**
    * The single way an attempt ends badly, so every caller produces the same request state, the
-   * same audit trail and the same approver notification.
+   * same audit trail and the same approver notification. `reason` is always recorded; `failure`
+   * only adds a code a client can translate, so a client that does not know it still has the prose.
    */
-  async failDownload(download: BookRequestDownloadRow, reason: string): Promise<void> {
+  async failDownload(download: BookRequestDownloadRow, reason: string, failure?: ClassifiedRequestFailure): Promise<void> {
     // Both writes are conditional, and both callers are sweeps over rows read some time ago: the
     // poll loop and the watchdog. An attempt somebody already settled keeps the reason it settled
     // for, and a request somebody already cancelled, rejected or filed stays that way rather than
@@ -466,7 +490,12 @@ export class RequestFulfillmentService {
     ) {
       return;
     }
-    if (!(await this.requests.updateIf(download.requestId, WORKER_WRITABLE_BOOK_REQUEST_STATUSES, { status: 'failed', statusReason: reason }))) {
+    const failed: Partial<NewBookRequestRow> = {
+      status: 'failed',
+      statusReason: reason,
+      ...(failure ? { failureCode: failure.code, failureMeta: failure.meta ?? null } : {}),
+    };
+    if (!(await this.requests.updateIf(download.requestId, WORKER_WRITABLE_BOOK_REQUEST_STATUSES, failed))) {
       this.logger.log(
         `[book_request.download] [end] requestId=${download.requestId} downloadId=${download.id} - the attempt failed after the request was settled, so the request was left alone`,
       );
@@ -487,8 +516,13 @@ export class RequestFulfillmentService {
       {
         title: 'Book request download failed',
         message: `"${title}": ${reason}`,
-        actionUrl: '/requests',
-        meta: { requestId: download.requestId, downloadId: download.id },
+        actionUrl: requestLink(download.requestId, joined?.request.selfServe ?? false),
+        meta: {
+          requestId: download.requestId,
+          downloadId: download.id,
+          bookTitle: joined?.request.title ?? null,
+          ...(failure ? { code: failure.code, codeMeta: failure.meta ?? {} } : {}),
+        },
       },
     );
     this.gateway.emitChanged();
@@ -506,7 +540,7 @@ export class RequestFulfillmentService {
     download: BookRequestDownloadRow,
     request: Pick<BookRequestRow, 'id' | 'title' | 'selfServe'>,
     reason: string,
-    extra: { releaseUnits?: ReleaseUnitChoice[] } = {},
+    extra: { releaseUnits?: ReleaseUnitChoice[]; notice?: BookRequestReviewNotice } = {},
   ): Promise<void> {
     const message = `Held for review: ${reason}`;
     // Same conditional shape as `failDownload`: the download that reached this point started well
@@ -526,22 +560,23 @@ export class RequestFulfillmentService {
     await this.notifier.notifyResponsible(request, NotificationType.BookRequestNeedsReview, {
       title: 'Book request needs review',
       message: `"${request.title}": ${reason}`,
-      actionUrl: '/requests',
-      meta: { requestId: request.id, dockFileId: download.bookDockFileId },
+      actionUrl: requestLink(request.id, request.selfServe),
+      meta: { requestId: request.id, dockFileId: download.bookDockFileId, bookTitle: request.title, ...extra.notice },
     });
     this.gateway.emitChanged();
   }
 
   /** Reads back through the repository so the caller gets the row exactly as the lists serve it. */
-  private async toItem(requestId: number, viewerId: number | null): Promise<BookRequestItem> {
+  private async toItem(requestId: number, viewer: RequestUser | null): Promise<BookRequestItem> {
     const joined = await this.requests.findById(requestId);
     if (!joined) throw new NotFoundException('Book request not found');
-    const [subscribers, downloads, dismissed] = await Promise.all([
+    const [subscribers, downloads, dismissed, canSeeDestination] = await Promise.all([
       this.requests.findSubscribers([requestId]),
       this.downloads.findLatestForRequests([requestId]),
-      viewerId === null ? Promise.resolve(new Set<number>()) : this.requests.findDismissedRequestIds(viewerId, [requestId]),
+      viewer === null ? new Set<number>() : this.requests.findDismissedRequestIds(viewer.id, [requestId]),
+      viewer !== null && joined.request.targetLibraryId !== null && this.libraryScope.canSee(viewer, joined.request.targetLibraryId),
     ]);
-    return mapBookRequestRow(joined, subscribers.get(requestId) ?? [], downloads.get(requestId) ?? null, dismissed.has(requestId));
+    return mapBookRequestRow(joined, subscribers.get(requestId) ?? [], downloads.get(requestId) ?? null, dismissed.has(requestId), canSeeDestination);
   }
 
   /**
@@ -784,7 +819,7 @@ export class RequestFulfillmentService {
     }
 
     const client = await this.clients.findOne(requestedId);
-    if (!client.enabled) throw grabError('GRAB_CLIENT_REFUSED', `Download client "${client.name}" is disabled`);
+    if (!client.enabled) throw grabError('GRAB_CLIENT_REFUSED', `Download client "${client.name}" is disabled`, { client: client.name });
     this.assertClientCanDeliver(client, source);
     this.assertClientCanImport(client);
     return client;
@@ -794,13 +829,24 @@ export class RequestFulfillmentService {
    * A client with no path mapping declares no directory the import is allowed to read out of, so
    * the attempt would seed for hours and then be refused the moment it finished. Rows that predate
    * mappings being mandatory are what reaches this; refusing now says so while somebody is looking.
+   *
+   * A client that stages its own files is the exception: it lands them under a root BookOrbit owns,
+   * so it has no import root to declare and is saved without mappings by design.
    */
-  private assertClientCanImport(client: { name: string; pathMappings: readonly unknown[] }): void {
-    if (client.pathMappings.length > 0) return;
+  private assertClientCanImport(client: {
+    name: string;
+    adapterType: keyof typeof DOWNLOAD_CLIENT_DELIVERY;
+    pathMappings: readonly unknown[];
+  }): void {
+    if (client.pathMappings.length > 0 || this.stagesLocally(client.adapterType)) return;
     throw grabError(
       'GRAB_CLIENT_REFUSED',
       `Download client "${client.name}" has no path mapping, so nothing it downloads could be imported. ${ADD_PATH_MAPPING_HINT}`,
     );
+  }
+
+  private stagesLocally(adapterType: keyof typeof DOWNLOAD_CLIENT_DELIVERY): boolean {
+    return typeof this.registry.find(adapterType)?.stage === 'function';
   }
 
   private assertClientCanDeliver(client: { name: string; adapterType: keyof typeof DOWNLOAD_CLIENT_DELIVERY }, source: BookRequestDownloadSource) {
@@ -883,16 +929,16 @@ function errorCodeOf(error: unknown): string {
   return typeof code === 'string' ? code : 'UNKNOWN';
 }
 
-function grabError(errorCode: GrabFailureCode, message: string): BadRequestException {
-  return new BadRequestException({ message, errorCode, statusCode: HttpStatus.BAD_REQUEST });
+function grabError(errorCode: GrabFailureCode, message: string, errorMeta?: BookRequestFailureMeta): BadRequestException {
+  return new BadRequestException({ message, errorCode, ...(errorMeta ? { errorMeta } : {}), statusCode: HttpStatus.BAD_REQUEST });
 }
 
-function grabUnavailable(errorCode: GrabFailureCode, message: string): ServiceUnavailableException {
-  return new ServiceUnavailableException({ message, errorCode, statusCode: HttpStatus.SERVICE_UNAVAILABLE });
+function grabUnavailable(errorCode: GrabFailureCode, message: string, errorMeta?: BookRequestFailureMeta): ServiceUnavailableException {
+  return new ServiceUnavailableException({ message, errorCode, ...(errorMeta ? { errorMeta } : {}), statusCode: HttpStatus.SERVICE_UNAVAILABLE });
 }
 
-function grabConflict(errorCode: GrabFailureCode, message: string): ConflictException {
-  return new ConflictException({ message, errorCode, statusCode: HttpStatus.CONFLICT });
+function grabConflict(errorCode: GrabFailureCode, message: string, errorMeta?: BookRequestFailureMeta): ConflictException {
+  return new ConflictException({ message, errorCode, ...(errorMeta ? { errorMeta } : {}), statusCode: HttpStatus.CONFLICT });
 }
 
 /**
@@ -914,14 +960,14 @@ export class RequestAlreadyClaimedException extends ConflictException {
  * Anything that is not an HTTP failure is handed back untouched: an unexpected error is a fault
  * on our side, and dressing it as a refusal would let the failover route around a real bug.
  */
-function withGrabCode(error: unknown, errorCode: GrabFailureCode): unknown {
+function withGrabCode(error: unknown, errorCode: GrabFailureCode, errorMeta?: BookRequestFailureMeta): unknown {
   if (!(error instanceof HttpException)) return error;
 
   const status = error.getStatus();
-  if (status === (HttpStatus.SERVICE_UNAVAILABLE as number)) return grabUnavailable(errorCode, error.message);
-  if (status === (HttpStatus.CONFLICT as number)) return grabConflict(errorCode, error.message);
-  if (status === (HttpStatus.BAD_REQUEST as number)) return grabError(errorCode, error.message);
-  return new HttpException({ message: error.message, errorCode, statusCode: status }, status);
+  if (status === (HttpStatus.SERVICE_UNAVAILABLE as number)) return grabUnavailable(errorCode, error.message, errorMeta);
+  if (status === (HttpStatus.CONFLICT as number)) return grabConflict(errorCode, error.message, errorMeta);
+  if (status === (HttpStatus.BAD_REQUEST as number)) return grabError(errorCode, error.message, errorMeta);
+  return new HttpException({ message: error.message, errorCode, ...(errorMeta ? { errorMeta } : {}), statusCode: status }, status);
 }
 
 function isServiceUnavailable(error: unknown): boolean {
@@ -955,6 +1001,19 @@ interface ParsedGrab {
   /** The size of what the release carries, which a magnet does not state. */
   releaseSizeBytes: number | null;
   inspection: ReleaseFileInspection;
+}
+
+/**
+ * An audiobook request is an audiobook whatever its release holds. An ebook request is a comic only
+ * when its release is nothing but comic archives: the files say so when the release lists them, and
+ * the stated format stands in only when it does not, as for a magnet. A mixed or unknown release
+ * keeps the default category.
+ */
+function grabMedium(mediaKind: BookRequestRow['mediaKind'], grab: ResolvedGrab): GrabMedium {
+  if (mediaKind === 'audiobook') return 'audiobook';
+  const { units, unitCount } = grab.inspection;
+  if (unitCount > 0) return units.length === unitCount && units.every((unit) => unit.mediaKind === 'comic') ? 'comic' : 'ebook';
+  return grab.releaseFormat && isComicFormat(grab.releaseFormat) ? 'comic' : 'ebook';
 }
 
 /** A parsed grab plus what an indexer knows about it, which a hand-pasted link cannot supply. */

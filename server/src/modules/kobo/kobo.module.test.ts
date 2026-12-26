@@ -8,6 +8,7 @@ import { KoboModule } from './kobo.module';
 import { KoboReadingServicesController } from './kobo-reading-services.controller';
 import { KoboSyncController } from './kobo-sync.controller';
 import { KoboUserController } from './kobo-user.controller';
+import { KoboDeviceIdFailureLimiter } from './guards/kobo-device-id-failure-limiter';
 import { KoboTokenGuard } from './guards/kobo-token.guard';
 import { KepubConversionService } from './services/kepub-conversion.service';
 import { KepubifyBinaryService } from './services/kepubify-binary.service';
@@ -19,6 +20,7 @@ import { KoboDeviceService } from './services/kobo-device.service';
 import { KoboDeliveryService } from './services/kobo-delivery.service';
 import { KoboDeliveryRepository } from './kobo-delivery.repository';
 import { KoboAnnotationServeRepository } from './kobo-annotation-serve.repository';
+import { KoboTombstoneRepository } from './kobo-tombstone.repository';
 import { KoboBookmarkLinkRepository } from './kobo-bookmark-link.repository';
 import { BookmarkModule } from '../bookmark/bookmark.module';
 import { KoboDownloadRepository } from './kobo-download.repository';
@@ -58,6 +60,7 @@ describe('KoboModule', () => {
     expect(controllers).toEqual([KoboUserController, KoboAuthController, KoboSyncController, KoboDeviceController, KoboReadingServicesController]);
     expect(providers).toEqual([
       KoboTokenGuard,
+      KoboDeviceIdFailureLimiter,
       KepubifyBinaryService,
       KepubConversionService,
       KoboDeviceService,
@@ -78,6 +81,7 @@ describe('KoboModule', () => {
       KoboDeliveryRepository,
       KoboBookmarkLinkRepository,
       KoboAnnotationServeRepository,
+      KoboTombstoneRepository,
       KoboReadingProgressRepository,
       KoboDeliveryService,
       KoboDownloadHashBackfillService,

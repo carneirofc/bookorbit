@@ -43,7 +43,7 @@ export class GoodreadsAuthorMetadataProvider implements IdentifiableAuthorMetada
 
   // A scraper cannot prove an empty page is a genuine "no results", so empty answers are never kept.
   readonly cache: ProviderCacheSpec<AuthorMetadataSearchParams> = {
-    version: 1,
+    version: 2,
     trustEmpty: false,
     context: async () => authorProviderCacheContext(await this.isEnabled()),
     describeSearch: (params) => {
@@ -163,7 +163,18 @@ export class GoodreadsAuthorMetadataProvider implements IdentifiableAuthorMetada
         });
       }
       const body = await res.text();
-      if (isWafChallenge(res.status, body)) markProviderDegraded('goodreads_challenge_page');
+      if (isWafChallenge(res.status, body) || res.headers.get('x-amzn-waf-action') === 'challenge') {
+        if (op === 'lookup') {
+          this.logger.warn(
+            `[goodreads_author] [fail] op=${op} method=GET status=${res.status} durationMs=${Date.now() - startedAt} errorClass=AuthorMetadataProviderError error="Goodreads challenge page"`,
+          );
+          throw new AuthorMetadataProviderError('Goodreads returned a challenge for the author profile', {
+            httpStatus: res.status,
+            transient: true,
+          });
+        }
+        markProviderDegraded('goodreads_challenge_page');
+      }
       this.logger.log(`[goodreads_author] [end] op=${op} method=GET status=${res.status} durationMs=${Date.now() - startedAt}`);
       return body;
     } catch (error) {

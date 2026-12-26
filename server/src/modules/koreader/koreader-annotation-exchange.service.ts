@@ -1,3 +1,4 @@
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 
@@ -11,7 +12,7 @@ import { PositionConverterService } from '../position-converter/position-convert
 import type { AnnotationExchangeAckDto, AnnotationExchangeDto, AnnotationPendingDto, ExchangeBookDto } from './dto';
 import type { KoreaderAnnotationDto } from './dto';
 import { KoreaderRepository } from './koreader.repository';
-import { exchangeDeviceId } from './koreader-exchange-device';
+import { exchangeDeviceId } from '../../common/utils/koreader-exchange-device.utils';
 
 const EXCHANGE_EVENT = 'koreader.annotation_exchange';
 const ACK_EVENT = 'koreader.annotation_exchange_ack';
@@ -88,11 +89,17 @@ export interface ExchangeBookResult {
 export interface ExchangeResponse {
   results: ExchangeBookResult[];
   unmatched: string[];
+  /**
+   * Matched books whose device copy differs from the library file, so its positions cannot be placed.
+   * Reported apart from `unmatched`, which plugins read as "not in your library" and act on.
+   */
+  positionIncompatible: string[];
 }
 
 export interface ExchangeAckResponse {
   results: { hash: string; acked: number }[];
   unmatched: string[];
+  positionIncompatible: string[];
 }
 
 @Injectable()
@@ -103,6 +110,7 @@ export class KoreaderAnnotationExchangeService {
     private readonly koreaderRepo: KoreaderRepository,
     private readonly annotationSync: AnnotationSyncService,
     private readonly positionConverter: PositionConverterService,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   async exchange(user: RequestUser, dto: AnnotationExchangeDto): Promise<ExchangeResponse> {
@@ -117,7 +125,7 @@ export class KoreaderAnnotationExchangeService {
         throw new BadRequestException(`Too many annotation changes in one request (max ${MAX_CHANGES_PER_REQUEST})`);
       }
 
-      const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+      const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
       const hashes = [...new Set(dto.books.map((book) => book.hash.toLowerCase()))];
       const matches = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
       const deviceClockOffsetMs = this.deviceClockOffsetMs(dto.deviceTime);
@@ -125,13 +133,18 @@ export class KoreaderAnnotationExchangeService {
 
       const results: ExchangeBookResult[] = [];
       const unmatched: string[] = [];
+      const positionIncompatible: string[] = [];
       let pushedTotal = 0;
 
       for (const book of dto.books) {
         const hash = book.hash.toLowerCase();
         const match = matches.get(hash);
-        if (!match || match.progressCompatible === false) {
+        if (!match) {
           unmatched.push(hash);
+          continue;
+        }
+        if (match.progressCompatible === false) {
+          positionIncompatible.push(hash);
           continue;
         }
         const result = await this.exchangeBook(
@@ -149,9 +162,9 @@ export class KoreaderAnnotationExchangeService {
       }
 
       this.logger.log(
-        `[${EXCHANGE_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} pushed=${pushedTotal} unmatched=${unmatched.length} - annotation exchange completed`,
+        `[${EXCHANGE_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} pushed=${pushedTotal} unmatched=${unmatched.length} positionIncompatible=${positionIncompatible.length} - annotation exchange completed`,
       );
-      return { results, unmatched };
+      return { results, unmatched, positionIncompatible };
     } catch (error) {
       const errorClass = error instanceof Error ? error.constructor.name : 'UnknownError';
       this.logger.warn(
@@ -167,21 +180,15 @@ export class KoreaderAnnotationExchangeService {
    */
   async pendingBooks(user: RequestUser, dto: AnnotationPendingDto): Promise<{ pending: string[] }> {
     const startedAtMs = Date.now();
-    const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+    const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
     const hashes = [...new Set(dto.hashes.map((hash) => hash.toLowerCase()))];
     const matches = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
     const pairs = hashes.flatMap((hash) => {
       const match = matches.get(hash);
       if (!match || match.progressCompatible === false) return [];
-      return [{ hash, deviceId: exchangeDeviceId(dto.deviceId, hash), bookId: match.bookId }];
+      return [{ hash, deviceId: exchangeDeviceId(dto.deviceId, hash), bookId: match.bookId, bookFileId: match.bookFileId }];
     });
-    const pendingKeys = await this.annotationSync.findPendingDeviceBooks(
-      user.id,
-      'koreader',
-      pairs.map(({ deviceId, bookId }) => ({ deviceId, bookId })),
-      'xpointer',
-      this.positionConverter.version,
-    );
+    const pendingKeys = await this.annotationSync.findPendingDeviceBooks(user.id, 'koreader', pairs, 'xpointer', this.positionConverter.version);
     const pending = pairs.filter((pair) => pendingKeys.has(`${pair.deviceId}:${pair.bookId}`)).map((pair) => pair.hash);
     this.logger.log(
       `[${PENDING_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} asked=${hashes.length} matched=${pairs.length} pending=${pending.length} - pending annotation books listed`,
@@ -192,17 +199,22 @@ export class KoreaderAnnotationExchangeService {
   async exchangeAck(user: RequestUser, dto: AnnotationExchangeAckDto): Promise<ExchangeAckResponse> {
     const startedAtMs = Date.now();
     try {
-      const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+      const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
       const hashes = [...new Set(dto.books.map((book) => book.hash.toLowerCase()))];
       const matches = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
 
       const results: { hash: string; acked: number }[] = [];
       const unmatched: string[] = [];
+      const positionIncompatible: string[] = [];
       for (const book of dto.books) {
         const hash = book.hash.toLowerCase();
         const match = matches.get(hash);
-        if (!match || match.progressCompatible === false) {
+        if (!match) {
           unmatched.push(hash);
+          continue;
+        }
+        if (match.progressCompatible === false) {
+          positionIncompatible.push(hash);
           continue;
         }
         const { acked } = await this.annotationSync.applyExchangeAck({
@@ -229,9 +241,9 @@ export class KoreaderAnnotationExchangeService {
       }
 
       this.logger.log(
-        `[${ACK_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} unmatched=${unmatched.length} - annotation exchange ack applied`,
+        `[${ACK_EVENT}] [end] userId=${user.id} deviceId=${dto.deviceId.slice(0, 8)} durationMs=${Date.now() - startedAtMs} books=${results.length} unmatched=${unmatched.length} positionIncompatible=${positionIncompatible.length} - annotation exchange ack applied`,
       );
-      return { results, unmatched };
+      return { results, unmatched, positionIncompatible };
     } catch (error) {
       const errorClass = error instanceof Error ? error.constructor.name : 'UnknownError';
       this.logger.warn(
@@ -308,7 +320,10 @@ export class KoreaderAnnotationExchangeService {
       deviceDeleted = await this.annotationSync.detectDeviceDeletions({ userId, source: 'koreader', deviceId, bookId, presentKeys });
     }
 
-    const pushDown = await this.annotationSync.computePushDown(userId, 'koreader', deviceId, bookId, PUSH_DOWN_PAGE);
+    const pushDown = await this.annotationSync.computePushDown(userId, 'koreader', deviceId, bookId, PUSH_DOWN_PAGE, {
+      bookFileId,
+      converterVersion: this.positionConverter.version,
+    });
 
     const deleteEntries: ExchangeDeleteEntry[] = pushDown.deletes.map(({ state, annotation }) => ({
       serverId: annotation.id,
@@ -405,14 +420,12 @@ export class KoreaderAnnotationExchangeService {
         !differentFile &&
         position.status !== 'failed' &&
         (position.converterVersion == null || position.converterVersion >= converterVersion);
-      const retryable = differentFile || position == null || position.converterVersion == null || position.converterVersion < converterVersion;
-
       if (!usable) {
-        if (conversionBudget > 0 && retryable) {
+        if (conversionBudget > 0) {
           conversionBudget -= 1;
           convertible.push(annotation);
         } else {
-          conversionDeferred ||= retryable;
+          conversionDeferred = true;
           skippedNoPosition += 1;
         }
         continue;
@@ -451,7 +464,7 @@ export class KoreaderAnnotationExchangeService {
       pageno: ((position.extras as { pageno?: number } | null)?.pageno ?? null) as number | null,
     }));
 
-    return { addEntries, skippedNoPosition, conversionDeferred: conversionDeferred && converted.size > 0 };
+    return { addEntries, skippedNoPosition, conversionDeferred };
   }
 
   private async loadDevicePositions(adds: AnnotationRow[]): Promise<Map<number, DevicePositionsByFormat>> {
@@ -477,6 +490,7 @@ export class KoreaderAnnotationExchangeService {
     positions: Map<number, DevicePositionsByFormat>,
   ): Promise<Map<number, Pick<AnnotationPosition, 'format' | 'pos0' | 'pos1' | 'extras'>>> {
     const converted = new Map<number, Pick<AnnotationPosition, 'format' | 'pos0' | 'pos1' | 'extras'>>();
+    const failed: AnnotationRow[] = [];
     for (const annotation of annotationRows) {
       const formats = positions.get(annotation.id);
       let cfi = formats?.cfi?.pos0;
@@ -490,14 +504,20 @@ export class KoreaderAnnotationExchangeService {
         });
         if (outcome.status !== 'failed' && outcome.cfi) cfi = outcome.cfi;
       }
-      if (!cfi) continue;
+      if (!cfi) {
+        failed.push(annotation);
+        continue;
+      }
 
       const outcome = await this.positionConverter.cfiToXpointer({
         bookFileId,
         cfi,
         text: annotation.text || null,
       });
-      if (outcome.status === 'failed' || !outcome.pos0 || !outcome.pos1) continue;
+      if (outcome.status === 'failed' || !outcome.pos0 || !outcome.pos1) {
+        failed.push(annotation);
+        continue;
+      }
 
       await this.annotationSync.upsertGeneratedPosition({
         annotationId: annotation.id,
@@ -516,6 +536,9 @@ export class KoreaderAnnotationExchangeService {
         pos1: outcome.pos1,
         extras: outcome.chapterIndex != null ? { chapterIndex: outcome.chapterIndex } : null,
       });
+    }
+    if (failed.length > 0) {
+      await this.annotationSync.recordXpointerFailures(userId, { bookFileId, converterVersion: this.positionConverter.version }, failed);
     }
     return converted;
   }

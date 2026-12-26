@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
-import { mkdir, readFile, stat, writeFile } from 'fs/promises';
+import { mkdir, readFile, stat, utimes, writeFile } from 'fs/promises';
 import { dirname, join, relative } from 'path';
 
+import { load } from 'cheerio';
 import { eq, inArray } from 'drizzle-orm';
 import { Permission } from '@bookorbit/types';
 import { ConfigService } from '@nestjs/config';
@@ -398,6 +399,11 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expect(response.headers['www-authenticate']).toContain('Basic realm=');
     });
 
+    it('rejects a name with a NUL byte as invalid credentials', async () => {
+      const response = await opdsGet('/api/v1/opds/libraries', { username: 'rea\0der', password: 'WrongPassword123' });
+      expectError(response, 401, 'Invalid credentials');
+    });
+
     it('rejects OPDS auth for disabled parent users', async () => {
       const response = await opdsGet('/api/v1/opds/libraries', disabledCredentials);
       expectError(response, 401, 'disabled');
@@ -521,13 +527,12 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
           })),
         )
         .returning({ id: schema.books.id });
-      const [publicCollection, ownCollection, emptyCollection, podcastCollection] = await ctx.db
+      const [publicCollection, ownCollection, emptyCollection] = await ctx.db
         .insert(schema.collections)
         .values([
           { userId: intruder.userId, name: `public-collection-${randomUUID()}`, isPublic: true },
           { userId: reader.userId, name: `private-own-${randomUUID()}` },
           { userId: intruder.userId, name: `public-empty-${randomUUID()}`, isPublic: true },
-          { userId: intruder.userId, name: `public-podcast-${randomUUID()}`, isPublic: true, mediaType: 'podcasts' as const },
         ])
         .returning();
       await ctx.db.insert(schema.collectionBooks).values(
@@ -548,7 +553,6 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
         expect(navigation.body).toContain(`collectionId=${publicCollection.id}`);
         expect(navigation.body).toContain('<content type="text">1 books</content>');
         expect(navigation.body).not.toContain(`collectionId=${foreignCollectionId}`);
-        expect(navigation.body).not.toContain(`collectionId=${podcastCollection.id}`);
 
         const section = await koreaderGet('/api/v1/koreader/plugin/catalog/sections/collections');
         expect(section.statusCode).toBe(200);
@@ -574,8 +578,6 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
         }
         const privateCatalog = await koreaderGet(`/api/v1/koreader/plugin/catalog/books?collectionId=${foreignCollectionId}`);
         expect(privateCatalog.statusCode).toBe(403);
-        const podcastCatalog = await opdsGet(`/api/v1/opds/catalog?collectionId=${podcastCollection.id}`, credentials);
-        expect(podcastCatalog.statusCode).toBe(403);
 
         const emptyNavigation = await opdsGet('/api/v1/opds/collections', {
           username: noLibraryOpds.row.username,
@@ -596,9 +598,7 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
         const revokedDashboard = await koreaderGet('/api/v1/koreader/plugin/catalog/dashboard');
         expect(revokedDashboard.json().browseCounts.collections).toBe(2);
       } finally {
-        await ctx.db
-          .delete(schema.collections)
-          .where(inArray(schema.collections.id, [publicCollection.id, ownCollection.id, emptyCollection.id, podcastCollection.id]));
+        await ctx.db.delete(schema.collections).where(inArray(schema.collections.id, [publicCollection.id, ownCollection.id, emptyCollection.id]));
         await ctx.db.delete(schema.books).where(
           inArray(
             schema.books.id,
@@ -676,6 +676,62 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       expect(isbnSearchResponse.body).not.toContain('Visible Beta');
       expect(isbnSearchResponse.body).not.toContain('Hidden Gamma');
     });
+    it('orders the catalog by the requested sort facet and keeps default URLs unchanged', async () => {
+      // Alpha has a full date; Beta only a year, which sorts as January 1 of that year.
+      await ctx.db
+        .update(schema.bookMetadata)
+        .set({ publishedDate: '1999-06-15', publishedYear: 1999 })
+        .where(eq(schema.bookMetadata.bookId, visibleBookAlpha.bookId));
+      await ctx.db
+        .update(schema.bookMetadata)
+        .set({ publishedDate: null, publishedYear: 1999 })
+        .where(eq(schema.bookMetadata.bookId, visibleBookBeta.bookId));
+      const betaBeforeAlpha = (body: string) => {
+        const beta = body.indexOf('<title>Visible Beta</title>');
+        const alpha = body.indexOf('<title>Visible Alpha</title>');
+        expect(beta).toBeGreaterThanOrEqual(0);
+        expect(alpha).toBeGreaterThanOrEqual(0);
+        return beta < alpha;
+      };
+
+      const newest = await opdsGet('/api/v1/opds/catalog?sort=published_desc', ownerCredentials);
+      expect(newest.statusCode).toBe(200);
+      expect(betaBeforeAlpha(newest.body)).toBe(false);
+      expect(newest.body).toMatch(/<link rel="self" href="[^"]*sort=published_desc/);
+      expect(newest.body).toMatch(/<link rel="http:\/\/opds-spec\.org\/facet"[^>]*sort=published_desc[^>]*opds:activeFacet="true"/);
+
+      const oldest = await opdsGet('/api/v1/opds/catalog?sort=published_asc', ownerCredentials);
+      expect(oldest.statusCode).toBe(200);
+      expect(betaBeforeAlpha(oldest.body)).toBe(true);
+
+      const titleDescPath = `/api/v1/opds/catalog?libraryId=${visibleLibrary.libraryId}&sort=title_desc`;
+      const titleDesc = await opdsGet(titleDescPath, ownerCredentials);
+      expect(titleDesc.statusCode).toBe(200);
+      expect(betaBeforeAlpha(titleDesc.body)).toBe(true);
+
+      const secondPage = await opdsGet(`${titleDescPath}&page=2&size=1`, ownerCredentials);
+      expect(secondPage.statusCode).toBe(200);
+      const $ = load(secondPage.body, { xml: true });
+      const facets = $('feed > link[rel="http://opds-spec.org/facet"]');
+      expect(facets).toHaveLength(10);
+      for (const facet of facets) {
+        const params = new URL(facet.attribs.href, 'http://localhost').searchParams;
+        expect(params.get('libraryId')).toBe(String(visibleLibrary.libraryId));
+        expect(params.get('page')).toBe('1');
+      }
+
+      for (const path of [
+        '/api/v1/opds/catalog?page=1&size=10',
+        '/api/v1/opds/catalog?page=1&size=10&sort=bogus',
+        '/api/v1/opds/catalog?page=1&size=10&sort=title_asc&sort=title_desc',
+      ]) {
+        const response = await opdsGet(path, ownerCredentials);
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toContain(
+          '<link rel="self" href="/api/v1/opds/catalog?page=1&amp;size=10" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>',
+        );
+      }
+    });
   });
 
   describe('tokenized image access and download behavior', () => {
@@ -738,6 +794,60 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
         ownerCredentials,
       );
       expectError(forbiddenBookDownloadResponse, 403, 'No access to this book');
+    });
+
+    it('recovers a stale OPDS file after a timestamp-only change without a manual scan', async () => {
+      const file = visibleBookBeta;
+      const unsigned = `/api/v1/opds/${file.bookId}/download?fileId=${file.bookFileId}`;
+      const catalogLink = async () => {
+        const feed = await opdsGet('/api/v1/opds/catalog', ownerCredentials);
+        const href = feed.body.match(new RegExp(`href="([^"]*/${file.bookId}/download[^"]*selection=[^"]+)"`))?.[1];
+        expect(href).toBeDefined();
+        return href!.replaceAll('&amp;', '&');
+      };
+      const oldLink = await catalogLink();
+      const original = await opdsGet(oldLink, ownerCredentials);
+      expect(original.statusCode).toBe(200);
+      const info = await stat(file.absolutePath);
+      await utimes(file.absolutePath, info.atime, new Date());
+
+      const conflict = await opdsGet(unsigned, ownerCredentials);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({ errorCode: 'DELIVERY_SOURCE_CHANGED' });
+      await expect.poll(catalogLink, { timeout: 25_000, interval: 500 }).not.toBe(oldLink);
+      expect((await opdsGet(unsigned, ownerCredentials)).statusCode).toBe(200);
+
+      const freshLink = await catalogLink();
+      expect(freshLink).not.toBe(oldLink);
+      const recovered = await opdsGet(freshLink, ownerCredentials);
+      expect(recovered.statusCode).toBe(200);
+      expect(recovered.rawPayload).toEqual(original.rawPayload);
+      const expired = await opdsGet(oldLink, ownerCredentials);
+      expect(expired.statusCode).toBe(409);
+      expect(expired.json()).toMatchObject({ errorCode: 'DELIVERY_SELECTION_EXPIRED' });
+    });
+
+    it('recovers an externally rewritten secondary format and retains its sibling editions', async () => {
+      const fileId = visibleAlphaAlternativeFileIds.fb2;
+      const url = `/api/v1/opds/${visibleBookAlpha.bookId}/download?fileId=${fileId}`;
+      const path = join(visibleLibrary.folderPath, 'visible-alpha.fb2');
+      const replacement = (await readFile(path, 'utf8')).replace('fixture content', 'updated contents');
+      await writeFile(path, replacement);
+      const past = new Date(Date.now() - 120_000);
+      await utimes(path, past, past);
+      const conflict = await opdsGet(url, ownerCredentials);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toMatchObject({ errorCode: 'DELIVERY_SOURCE_CHANGED' });
+
+      await expect.poll(async () => (await opdsGet(url, ownerCredentials)).statusCode, { timeout: 5000 }).toBe(200);
+      expect((await opdsGet(url, ownerCredentials)).body).toBe(replacement);
+      const files = await ctx.db
+        .select({ id: schema.bookFiles.id })
+        .from(schema.bookFiles)
+        .where(eq(schema.bookFiles.bookId, visibleBookAlpha.bookId));
+      expect(files.map((file) => file.id)).toEqual(
+        expect.arrayContaining([visibleBookAlpha.bookFileId, ...Object.values(visibleAlphaAlternativeFileIds)]),
+      );
     });
 
     it('exposes every content file for multi-format books', async () => {
@@ -807,7 +917,7 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
         relPath: relative(library.folderPath, absolutePath),
         ino: fileStat.ino,
         sizeBytes: fileStat.size,
-        mtime: fileStat.mtime,
+        mtime: new Date(Math.floor(fileStat.mtimeMs)),
         format,
         role: 'content',
         sortOrder,
@@ -826,7 +936,7 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
       .insert(schema.bookSeries)
       .values({ name: seriesName, normalizedName })
       .onConflictDoUpdate({
-        target: schema.bookSeries.normalizedName,
+        target: [schema.bookSeries.normalizedName, schema.bookSeries.kind],
         set: { name: seriesName, updatedAt: new Date() },
       })
       .returning({ id: schema.bookSeries.id });

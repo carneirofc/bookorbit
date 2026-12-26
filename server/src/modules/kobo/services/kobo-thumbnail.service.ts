@@ -80,7 +80,7 @@ export class KoboThumbnailService {
         reply.status(304).send();
         return;
       }
-      reply.header('Cache-Control', 'max-age=86400');
+      reply.header('Cache-Control', 'private, max-age=86400');
       reply.header('ETag', etag);
       reply.type('image/jpeg');
       reply.send(createReadStream(thumbnailPath));
@@ -99,7 +99,7 @@ export class KoboThumbnailService {
         reply.status(304).send();
         return;
       }
-      reply.header('Cache-Control', 'max-age=86400');
+      reply.header('Cache-Control', 'private, max-age=86400');
       reply.header('ETag', etag);
       reply.type(imageContentTypeFromPath(coverPath));
       reply.send(createReadStream(coverPath));
@@ -139,7 +139,7 @@ export class KoboThumbnailService {
       );
       return false;
     }
-    reply.header('Cache-Control', 'max-age=86400');
+    reply.header('Cache-Control', 'private, max-age=86400');
     reply.header('ETag', etag);
     reply.type('image/jpeg');
     reply.send(image);

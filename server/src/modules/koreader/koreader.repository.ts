@@ -1,9 +1,10 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { and, asc, desc, eq, inArray, notExists, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, notExists, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
-import type { ReadAloudDeliveryPreference } from '@bookorbit/types';
+import type { ContentFilterRules, ReadAloudDeliveryPreference } from '@bookorbit/types';
 import { chunk } from '../../common/utils/batch.utils';
+import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
 
@@ -80,7 +81,9 @@ export interface ReadingProgressUpsert {
   xpointer?: string | null;
   /** 1-based page for paged formats; null for reflowable and audio. */
   pageNumber?: number | null;
-  /** When the device read to this position; the write's own time when it does not say. */
+  /** Server time when the push arrived, shared with its per-device row. */
+  receivedAt?: Date;
+  /** Time of the text move, which can differ from when it was received. */
   readAt?: Date;
   /** When the reading happened, for last_read_at; defaults to readAt. Never moves the stored value back. */
   lastReadAt?: Date;
@@ -500,6 +503,7 @@ export class KoreaderRepository {
         koreaderTitle: schema.koreaderBookHashLinks.koreaderTitle,
         koreaderAuthors: schema.koreaderBookHashLinks.koreaderAuthors,
         koreaderLastOpen: schema.koreaderBookHashLinks.koreaderLastOpen,
+        positionCompatible: compatibleProgressHash(schema.koreaderBookHashLinks.hash),
         createdAt: schema.koreaderBookHashLinks.createdAt,
         updatedAt: schema.koreaderBookHashLinks.updatedAt,
       })
@@ -530,6 +534,80 @@ export class KoreaderRepository {
     }
 
     return rows.map((row) => ({ ...row, bookAuthors: authorsByBook.get(row.bookId) ?? [] }));
+  }
+
+  /**
+   * Present books in the given libraries whose lowercased title is one of `titleKeys`, at most
+   * `perTitleLimit` per title (lowest ids first), with their primary file and authors. Pass
+   * `contentFilters` for a non-superuser so hidden books are never offered.
+   */
+  async findBooksByTitleKeys(
+    titleKeys: string[],
+    accessibleLibraryIds: number[] | null,
+    contentFilters: ContentFilterRules | null,
+    perTitleLimit: number,
+  ) {
+    if (titleKeys.length === 0) return [];
+    if (accessibleLibraryIds !== null && accessibleLibraryIds.length === 0) return [];
+
+    const titleKey = sql<string>`lower(${schema.bookMetadata.title})`;
+    const ranked = this.db
+      .select({
+        bookId: sql<number>`${schema.books.id}`.as('ranked_book_id'),
+        titleKey: sql<string>`lower(${schema.bookMetadata.title})`.as('ranked_title_key'),
+        rank: sql<number>`row_number() over (partition by lower(${schema.bookMetadata.title}) order by ${schema.books.id})`.as('ranked_rank'),
+      })
+      .from(schema.bookMetadata)
+      .innerJoin(schema.books, eq(schema.books.id, schema.bookMetadata.bookId))
+      .where(
+        and(
+          inArray(titleKey, titleKeys),
+          eq(schema.books.status, 'present'),
+          accessibleLibraryIds ? inArray(schema.books.libraryId, accessibleLibraryIds) : undefined,
+          ...(contentFilters ? buildContentFilterClauses(contentFilters, this.db) : []),
+        ),
+      )
+      .as('ranked');
+
+    const rows = await this.db
+      .select({
+        bookId: ranked.bookId,
+        titleKey: ranked.titleKey,
+        title: schema.bookMetadata.title,
+        subtitle: schema.bookMetadata.subtitle,
+        language: schema.bookMetadata.language,
+        publishedYear: schema.bookMetadata.publishedYear,
+        format: schema.bookFiles.format,
+        role: schema.bookFiles.role,
+        libraryName: schema.libraries.name,
+      })
+      .from(ranked)
+      .innerJoin(schema.books, eq(schema.books.id, ranked.bookId))
+      .innerJoin(schema.bookMetadata, eq(schema.bookMetadata.bookId, schema.books.id))
+      .innerJoin(schema.bookFiles, eq(schema.bookFiles.id, schema.books.primaryFileId))
+      .innerJoin(schema.libraries, eq(schema.libraries.id, schema.books.libraryId))
+      .where(lte(ranked.rank, perTitleLimit))
+      .orderBy(asc(ranked.bookId));
+
+    const authorsByBook = new Map<number, string[]>();
+    for (const ids of chunk(
+      rows.map((row) => row.bookId),
+      BATCH_QUERY_SIZE,
+    )) {
+      const authorRows = await this.db
+        .select({ bookId: schema.bookAuthors.bookId, name: schema.authors.name })
+        .from(schema.bookAuthors)
+        .innerJoin(schema.authors, eq(schema.authors.id, schema.bookAuthors.authorId))
+        .where(inArray(schema.bookAuthors.bookId, ids))
+        .orderBy(schema.bookAuthors.bookId, schema.bookAuthors.displayOrder);
+      for (const row of authorRows) {
+        const list = authorsByBook.get(row.bookId) ?? [];
+        list.push(row.name);
+        authorsByBook.set(row.bookId, list);
+      }
+    }
+
+    return rows.map((row) => ({ ...row, authors: authorsByBook.get(row.bookId) ?? [] }));
   }
 
   async upsertBookHashLink(userId: number, hash: string, bookFileId: number, metadata: KoreaderHashLinkMetadata = {}) {
@@ -607,30 +685,7 @@ export class KoreaderRepository {
     return result.rows[0] ?? null;
   }
 
-  async getAccessibleLibraryIds(userId: number): Promise<number[] | null> {
-    const user = await this.db.query.users.findFirst({
-      where: eq(schema.users.id, userId),
-      columns: { isSuperuser: true },
-    });
-    if (user?.isSuperuser) return null;
-
-    const rows = await this.db
-      .select({ libraryId: schema.userLibraryAccess.libraryId })
-      .from(schema.userLibraryAccess)
-      .where(eq(schema.userLibraryAccess.userId, userId));
-    return rows.map((r) => r.libraryId);
-  }
-
-  async upsertDeviceProgress(data: {
-    bookFileId: number;
-    userId: number;
-    device: string;
-    deviceId: string;
-    percentage: number;
-    progress: string | null;
-    chapterIndex: number | null;
-    syncTimestamp: number | null;
-  }) {
+  async upsertDeviceProgress(data: DeviceProgressUpsert, updatedAt = new Date()) {
     await this.db
       .insert(schema.koreaderDeviceProgress)
       .values({
@@ -644,6 +699,7 @@ export class KoreaderRepository {
         syncTimestamp: data.syncTimestamp,
         orphaned: false,
         orphanedHash: null,
+        updatedAt,
       })
       .onConflictDoUpdate({
         target: [
@@ -658,7 +714,7 @@ export class KoreaderRepository {
           progress: data.progress,
           chapterIndex: data.chapterIndex,
           syncTimestamp: data.syncTimestamp,
-          updatedAt: new Date(),
+          updatedAt,
         },
       });
   }
@@ -730,14 +786,37 @@ export class KoreaderRepository {
     return row ?? null;
   }
 
-  async upsertReadingProgress(entry: ReadingProgressUpsert) {
-    const { bookFileId, userId, percentage, cfi = null, xpointer = null, pageNumber = null, readAt = new Date(), lastReadAt = readAt } = entry;
+  async upsertReadingProgress(entry: ReadingProgressUpsert): Promise<boolean> {
+    const {
+      bookFileId,
+      userId,
+      percentage,
+      cfi = null,
+      xpointer = null,
+      pageNumber = null,
+      receivedAt = new Date(),
+      readAt = receivedAt,
+      lastReadAt = readAt,
+    } = entry;
 
-    await this.db
+    const rows = await this.db
       .insert(schema.readingProgress)
-      .values({ bookFileId, userId, percentage, cfi, pageNumber, koreaderProgress: xpointer, textUpdatedAt: readAt, lastReadAt })
+      // Give the first shared row the device row's time so the device owns a tied pull.
+      .values({
+        bookFileId,
+        userId,
+        percentage,
+        cfi,
+        pageNumber,
+        koreaderProgress: xpointer,
+        updatedAt: receivedAt,
+        textUpdatedAt: readAt,
+        lastReadAt,
+      })
       .onConflictDoUpdate({
         target: [schema.readingProgress.bookFileId, schema.readingProgress.userId],
+        // XPointer conversion can outlast a newer save. Check again against the locked row.
+        setWhere: sql`greatest(${schema.readingProgress.updatedAt}, ${schema.readingProgress.textUpdatedAt}) <= ${receivedAt.toISOString()}::timestamptz`,
         // Deliberately do NOT update updatedAt here. reading_progress.updatedAt must only
         // change when the web reader writes it, so getProgress can use it as an accurate
         // "last web-reader sync time" for comparison against koreader_device_progress.updatedAt.
@@ -763,7 +842,9 @@ export class KoreaderRepository {
           // just read. Held to the stored value so an older push never sinks a newer read elsewhere.
           lastReadAt: sql`greatest("reading_progress"."last_read_at", ${lastReadAt.toISOString()}::timestamptz)`,
         },
-      });
+      })
+      .returning({ bookFileId: schema.readingProgress.bookFileId });
+    return rows.length > 0;
   }
 
   async getAllDeviceProgress(bookFileId: number, userId: number) {
@@ -1031,6 +1112,37 @@ export class KoreaderRepository {
       .where(and(eq(schema.koreaderDeviceRetirements.userId, userId), eq(schema.koreaderDeviceRetirements.deviceId, deviceId)));
   }
 
+  /** Names for the given devices, or for every named device of the user when none are given. */
+  async getDeviceNames(userId: number, deviceIds?: readonly string[]): Promise<Map<string, string>> {
+    if (deviceIds && deviceIds.length === 0) return new Map();
+    const rows = await this.db
+      .select({ deviceId: schema.koreaderDeviceNames.deviceId, name: schema.koreaderDeviceNames.name })
+      .from(schema.koreaderDeviceNames)
+      .where(
+        and(
+          eq(schema.koreaderDeviceNames.userId, userId),
+          deviceIds ? inArray(schema.koreaderDeviceNames.deviceId, [...new Set(deviceIds)]) : undefined,
+        ),
+      );
+    return new Map(rows.map((row) => [row.deviceId, row.name]));
+  }
+
+  async setDeviceName(userId: number, deviceId: string, name: string): Promise<void> {
+    await this.db
+      .insert(schema.koreaderDeviceNames)
+      .values({ userId, deviceId, name })
+      .onConflictDoUpdate({
+        target: [schema.koreaderDeviceNames.userId, schema.koreaderDeviceNames.deviceId],
+        set: { name, updatedAt: new Date() },
+      });
+  }
+
+  async clearDeviceName(userId: number, deviceId: string): Promise<void> {
+    await this.db
+      .delete(schema.koreaderDeviceNames)
+      .where(and(eq(schema.koreaderDeviceNames.userId, userId), eq(schema.koreaderDeviceNames.deviceId, deviceId)));
+  }
+
   async getKoreaderUserDefaultPattern(userId: number): Promise<string | null> {
     const row = await this.db.query.koreaderUserSettings.findFirst({
       where: eq(schema.koreaderUserSettings.userId, userId),
@@ -1140,10 +1252,13 @@ export class KoreaderRepository {
         .delete(schema.koreaderDeviceDeliverySettings)
         .where(and(eq(schema.koreaderDeviceDeliverySettings.userId, userId), eq(schema.koreaderDeviceDeliverySettings.deviceId, deviceId)));
 
-      // Not counted towards the deleted-row total: a marker on its own never made the device listable.
+      // Not counted towards the deleted-row total: a marker or a name on its own never made the device listable.
       await tx
         .delete(schema.koreaderDeviceRetirements)
         .where(and(eq(schema.koreaderDeviceRetirements.userId, userId), eq(schema.koreaderDeviceRetirements.deviceId, deviceId)));
+      await tx
+        .delete(schema.koreaderDeviceNames)
+        .where(and(eq(schema.koreaderDeviceNames.userId, userId), eq(schema.koreaderDeviceNames.deviceId, deviceId)));
 
       // Only drop unmatched-book rows this device orphaned - a hash still reported by another
       // device must stay visible until that device is removed (or the hash is matched/linked).
@@ -1195,12 +1310,53 @@ export class KoreaderRepository {
     return Number(result?.count ?? 0);
   }
 
-  async getChapters(bookFileId: number) {
+  async findChapterExtractionFile(bookFileId: number) {
+    const [file] = await this.db
+      .select({ absolutePath: schema.bookFiles.absolutePath, format: schema.bookFiles.format })
+      .from(schema.bookFiles)
+      .where(eq(schema.bookFiles.id, bookFileId))
+      .limit(1);
+    return file;
+  }
+
+  async getChapters(bookFileId: number, minExtractorVersion?: number) {
     return this.db
-      .select()
+      .select({ chapterIndex: schema.bookFileChapters.chapterIndex, href: schema.bookFileChapters.href, title: schema.bookFileChapters.title })
       .from(schema.bookFileChapters)
-      .where(eq(schema.bookFileChapters.bookFileId, bookFileId))
+      .where(
+        and(
+          eq(schema.bookFileChapters.bookFileId, bookFileId),
+          minExtractorVersion == null ? undefined : gte(schema.bookFileChapters.extractorVersion, minExtractorVersion),
+        ),
+      )
       .orderBy(schema.bookFileChapters.chapterIndex);
+  }
+
+  async replaceExtractedChapters(
+    bookFileId: number,
+    absolutePath: string,
+    extractorVersion: number,
+    chapters: Pick<typeof schema.bookFileChapters.$inferInsert, 'chapterIndex' | 'href' | 'title'>[],
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [file] = await tx
+        .select({ absolutePath: schema.bookFiles.absolutePath, format: schema.bookFiles.format })
+        .from(schema.bookFiles)
+        .where(eq(schema.bookFiles.id, bookFileId))
+        .for('update');
+      if (file?.absolutePath !== absolutePath || file.format !== 'epub') return false;
+
+      const [current] = await tx
+        .select({ index: schema.bookFileChapters.chapterIndex })
+        .from(schema.bookFileChapters)
+        .where(and(eq(schema.bookFileChapters.bookFileId, bookFileId), gte(schema.bookFileChapters.extractorVersion, extractorVersion)))
+        .limit(1);
+      if (current) return false;
+
+      await tx.delete(schema.bookFileChapters).where(eq(schema.bookFileChapters.bookFileId, bookFileId));
+      await tx.insert(schema.bookFileChapters).values(chapters.map((chapter) => ({ ...chapter, bookFileId, extractorVersion })));
+      return true;
+    });
   }
 
   async getLastFileWriteTime(bookFileId: number): Promise<Date | null> {

@@ -1,5 +1,19 @@
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 import { READ_ALOUD_DELIVERY_VARIANTS, type ReadAloudDeliveryVariant, KOREADER_DASHBOARD_SECTION_TYPES } from '@bookorbit/types';
 import { MAX_OFFSET_ROWS } from '../../../common/constants/pagination.constants';
@@ -17,6 +31,7 @@ import { KOREADER_DEVICE_ID_REGEX } from './koreader-device-param.dto';
 export const KOREADER_CATALOG_SORTS = [
   'title',
   'author',
+  'published',
   'recently_added',
   'recently_updated',
   'recently_read',
@@ -153,6 +168,36 @@ export class KoreaderCatalogBooksQueryDto {
   @Transform(({ value }) => parseQueryBoolean(value))
   @IsBoolean()
   buckets?: boolean;
+}
+
+// Enough for a device holding a whole large library, and still well inside the 1 MiB body limit.
+export const KOREADER_CATALOG_MAX_EXCLUDED_IDS = 50_000;
+
+// The list query sent as a request body, for an exclusion too long for a URL: the books already
+// on a KOReader device, which only the device knows. Fields keep their query-string forms, so a
+// body is the GET query as an object. Sent only to a server advertising catalogBooksQuery.
+export class KoreaderCatalogBooksSearchDto extends KoreaderCatalogBooksQueryDto {
+  @IsOptional()
+  @Transform(({ value }) => parseIdList(value))
+  @IsArray()
+  @ArrayMaxSize(KOREADER_CATALOG_MAX_EXCLUDED_IDS)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  excludeIds?: number[];
+}
+
+export const KOREADER_CATALOG_MAX_DEVICE_BOOK_IDS = 200;
+const MAX_ID = 2_147_483_647;
+
+// The books on a KOReader device, a batch at a time, for the plugin's offline lists.
+export class KoreaderCatalogDeviceBooksDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(KOREADER_CATALOG_MAX_DEVICE_BOOK_IDS)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  @Max(MAX_ID, { each: true })
+  ids!: number[];
 }
 
 // Bulk download enumeration. Deliberately not a subclass of the list query:

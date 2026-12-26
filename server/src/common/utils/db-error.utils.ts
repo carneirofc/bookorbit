@@ -9,16 +9,20 @@
  */
 
 import { DrizzleQueryError } from 'drizzle-orm';
+import { DatabaseError } from 'pg';
 
 /** Postgres `unique_violation`. */
 const UNIQUE_VIOLATION = '23505';
 
-export function isUniqueViolation(error: unknown): boolean {
+type PostgresErrorFields = { code?: unknown; constraint?: string };
+
+export function isUniqueViolation(error: unknown, constraints?: readonly string[]): boolean {
   if (!error || typeof error !== 'object') return false;
 
-  if ((error as { code?: unknown }).code === UNIQUE_VIOLATION) return true;
-
-  return (error as { cause?: { code?: unknown } }).cause?.code === UNIQUE_VIOLATION;
+  const candidate = error as PostgresErrorFields & { cause?: PostgresErrorFields };
+  const violation = candidate.code === UNIQUE_VIOLATION ? candidate : candidate.cause;
+  if (violation?.code !== UNIQUE_VIOLATION) return false;
+  return !constraints || (violation.constraint !== undefined && constraints.includes(violation.constraint));
 }
 
 /**
@@ -29,4 +33,14 @@ export function isUniqueViolation(error: unknown): boolean {
 export function queryFailureReason(error: unknown): string | null {
   if (!(error instanceof DrizzleQueryError)) return null;
   return error.cause?.message || null;
+}
+
+/**
+ * The SQLSTATE of a failed query, raised straight off the pool or wrapped by Drizzle. Only the
+ * driver's own error type is read: Node system errors carry five-character codes such as `EPIPE`
+ * and `EPERM` that would otherwise pass for SQLSTATE values.
+ */
+export function postgresErrorCode(error: unknown): string | null {
+  const driverError = error instanceof DrizzleQueryError ? error.cause : error;
+  return driverError instanceof DatabaseError ? (driverError.code ?? null) : null;
 }

@@ -1,24 +1,32 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BookDockUploadFailures from '../BookDockUploadFailures.vue'
 import { useBookDockUpload } from '../../composables/useBookDockUpload'
-import { UploadSessionError } from '@/features/upload/uploadSession'
 
-const { calls, uploadViaSessionMock } = vi.hoisted(() => {
-  const calls: Array<{ file: File; reject: (err: unknown) => void }> = []
-  const uploadViaSessionMock = vi.fn<(options: { file: File }) => Promise<never>>(
-    (options) =>
-      new Promise<never>((_resolve, reject) => {
-        calls.push({ file: options.file, reject })
-      }),
-  )
-  return { calls, uploadViaSessionMock }
-})
+const { getValidTokenMock } = vi.hoisted(() => ({ getValidTokenMock: vi.fn<() => Promise<string | null>>() }))
 
-vi.mock('@/features/upload/uploadSession', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/features/upload/uploadSession')>()),
-  uploadViaSession: uploadViaSessionMock,
+vi.mock('@/lib/api', () => ({
+  api: vi.fn<() => Promise<Response>>(),
+  getValidToken: getValidTokenMock,
 }))
+
+class FakeXhr {
+  static sent: FakeXhr[] = []
+  status = 0
+  responseText = ''
+  upload = { onprogress: null }
+  onloadend: (() => void) | null = null
+  open() {}
+  setRequestHeader() {}
+  send() {
+    FakeXhr.sent.push(this)
+  }
+  respond(status: number, body: object) {
+    this.status = status
+    this.responseText = JSON.stringify(body)
+    this.onloadend?.()
+  }
+}
 
 function book(name: string): File {
   return new File([new Uint8Array(8)], name)
@@ -28,14 +36,20 @@ async function failWithServerError(name: string, status: number, message: string
   const upload = useBookDockUpload()
   upload.addFiles([book(name)])
   await flushPromises()
-  calls.at(-1)?.reject(new UploadSessionError(message, status, undefined, message, true))
+  FakeXhr.sent.at(-1)?.respond(status, { statusCode: status, message, path: '/api/v1/book-dock/upload', timestamp: 'now', requestId: 'req-1' })
   await flushPromises()
 }
 
 beforeEach(() => {
   useBookDockUpload().clearAll()
-  calls.length = 0
-  uploadViaSessionMock.mockClear()
+  FakeXhr.sent = []
+  getValidTokenMock.mockReset()
+  getValidTokenMock.mockResolvedValue('token')
+  vi.stubGlobal('XMLHttpRequest', FakeXhr)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
 })
 
 describe('BookDockUploadFailures', () => {
@@ -94,7 +108,7 @@ describe('BookDockUploadFailures', () => {
     await wrapper.get('button[aria-label="Retry uploading dune.epub"]').trigger('click')
     await flushPromises()
 
-    expect(calls).toHaveLength(2)
+    expect(FakeXhr.sent).toHaveLength(2)
     expect(wrapper.find('[data-testid="book-dock-upload-failures"]').exists()).toBe(false)
   })
 

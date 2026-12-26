@@ -2,12 +2,14 @@ vi.mock('fs/promises', async () => {
   const actual = await vi.importActual('fs/promises');
   return { ...actual, rename: vi.fn(), stat: vi.fn() };
 });
+vi.mock('../../db/book-file-hash-history', () => ({ recordBookFileHashHistory: vi.fn() }));
 vi.mock('../scanner/lib/hash', () => ({ computeFileHash: vi.fn() }));
 vi.mock('../reader/epub/epub-media-overlay-capability', () => ({ inspectEpubMediaOverlayFields: vi.fn() }));
 
 import { rename, stat } from 'fs/promises';
 import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
-import { bookFileChapters, bookFileHashHistory, bookFiles, books } from '../../db/schema';
+import { recordBookFileHashHistory } from '../../db/book-file-hash-history';
+import { bookFileChapters, bookFiles, books } from '../../db/schema';
 import { FileLockService } from '../file-write/file-lock.service';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
 import { computeFileHash } from '../scanner/lib/hash';
@@ -15,6 +17,7 @@ import { BookFileReplaceService } from './book-file-replace.service';
 
 const mockRename = rename as MockedFunction<typeof rename>;
 const mockStat = stat as MockedFunction<typeof stat>;
+const mockRecordHashHistory = recordBookFileHashHistory as MockedFunction<typeof recordBookFileHashHistory>;
 const mockComputeFileHash = computeFileHash as MockedFunction<typeof computeFileHash>;
 const mockInspectMediaOverlay = inspectEpubMediaOverlayFields as MockedFunction<typeof inspectEpubMediaOverlayFields>;
 
@@ -25,6 +28,7 @@ function targetRow(overrides: Record<string, unknown> = {}) {
     fileId: 12,
     bookId: 7,
     libraryId: 3,
+    readOnly: false,
     absolutePath: ORIGINAL_PATH,
     format: 'epub',
     role: 'content',
@@ -49,13 +53,13 @@ describe('BookFileReplaceService', () => {
   const fileUpdateReturning = vi.fn();
   const fileUpdateSet = vi.fn();
   const bookUpdateSet = vi.fn();
-  const historyValues = vi.fn();
   const chaptersDeleteWhere = vi.fn();
 
   const tx = {
     select: vi.fn(),
     update: vi.fn(),
     insert: vi.fn(),
+    execute: vi.fn(),
     delete: vi.fn(),
   };
 
@@ -64,7 +68,8 @@ describe('BookFileReplaceService', () => {
     transaction: vi.fn(),
   };
 
-  const libraryService = { verifyUserAccess: vi.fn() };
+  const libraryService = { verifyAccess: vi.fn() };
+  const paths = { beginFileWrites: vi.fn() };
   const validator = { sanitizeFilename: vi.fn(), validateFormat: vi.fn(), validateContent: vi.fn() };
   const storage = { streamToTemp: vi.fn(), moveToPath: vi.fn(), cleanup: vi.fn() };
   const processor = {
@@ -96,11 +101,14 @@ describe('BookFileReplaceService', () => {
       processor as any,
       pathPolicy as any,
       new FileLockService(),
+      paths as any,
     );
 
     db.select.mockReturnValue(targetSelectChain([targetRow()]));
     db.transaction.mockImplementation(async (callback: (trx: typeof tx) => Promise<unknown>) => callback(tx));
-    libraryService.verifyUserAccess.mockResolvedValue(undefined);
+    libraryService.verifyAccess.mockResolvedValue(undefined);
+    paths.beginFileWrites.mockImplementation(() => Promise.resolve(new DisposableStack()));
+    mockRecordHashHistory.mockResolvedValue(undefined);
     validator.sanitizeFilename.mockImplementation((name: string) => name);
     validator.validateFormat.mockReturnValue('epub');
     validator.validateContent.mockResolvedValue(undefined);
@@ -125,8 +133,6 @@ describe('BookFileReplaceService', () => {
     fileUpdateSet.mockReturnValue({ where: vi.fn().mockReturnValue({ returning: fileUpdateReturning }) });
     bookUpdateSet.mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) });
     tx.update.mockImplementation((table: unknown) => (table === bookFiles ? { set: fileUpdateSet } : { set: bookUpdateSet }));
-    historyValues.mockReturnValue({ onConflictDoNothing: vi.fn().mockResolvedValue(undefined) });
-    tx.insert.mockReturnValue({ values: historyValues });
     chaptersDeleteWhere.mockResolvedValue(undefined);
     tx.delete.mockReturnValue({ where: chaptersDeleteWhere });
   });
@@ -147,10 +153,16 @@ describe('BookFileReplaceService', () => {
 
       expect(tx.update).toHaveBeenCalledWith(bookFiles);
       expect(fileUpdateSet).toHaveBeenCalledWith(
-        expect.objectContaining({ ino: 99n, sizeBytes: 4096, fileHash: 'new-hash', durationSeconds: null, isFixedLayout: null }),
+        expect.objectContaining({
+          ino: 99n,
+          sizeBytes: 4096,
+          fileHash: 'new-hash',
+          durationSeconds: null,
+          chapterWriteProvenance: null,
+          isFixedLayout: null,
+        }),
       );
-      expect(tx.insert).toHaveBeenCalledWith(bookFileHashHistory);
-      expect(historyValues).toHaveBeenCalledWith({ bookFileId: 12, fileHash: 'old-hash', reason: 'external_change' });
+      expect(mockRecordHashHistory).toHaveBeenCalledWith(tx, 12, 'old-hash', 'external_change');
       expect(tx.delete).toHaveBeenCalledWith(bookFileChapters);
       expect(tx.update).toHaveBeenCalledWith(books);
 
@@ -188,7 +200,7 @@ describe('BookFileReplaceService', () => {
 
       await service.replaceFile(7, 12, 'fic.epub', {} as any, user);
 
-      expect(tx.insert).not.toHaveBeenCalled();
+      expect(mockRecordHashHistory).not.toHaveBeenCalled();
     });
 
     it('swaps the file at its current path when the book was renamed while the upload streamed', async () => {
@@ -221,10 +233,28 @@ describe('BookFileReplaceService', () => {
     });
 
     it('propagates ForbiddenException when the user cannot access the library', async () => {
-      libraryService.verifyUserAccess.mockRejectedValue(new ForbiddenException('No access'));
+      libraryService.verifyAccess.mockRejectedValue(new ForbiddenException('No access'));
 
       await expect(service.replaceFile(7, 12, 'fic.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
       expect(storage.streamToTemp).not.toHaveBeenCalled();
+    });
+
+    it('refuses to replace a file in a read-only library', async () => {
+      db.select.mockReturnValue(targetSelectChain([targetRow({ readOnly: true })]));
+
+      await expect(service.replaceFile(7, 12, 'fic.epub', {} as any, user)).rejects.toMatchObject({
+        response: { errorCode: 'LIBRARY_READ_ONLY' },
+      });
+      expect(storage.streamToTemp).not.toHaveBeenCalled();
+    });
+
+    it('leaves the original in place when the path is claimed by a read-only library', async () => {
+      paths.beginFileWrites.mockRejectedValue(new ForbiddenException('This library is read-only.'));
+
+      await expect(service.replaceFile(7, 12, 'fic.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(paths.beginFileWrites).toHaveBeenCalledWith([ORIGINAL_PATH], [3]);
+      expect(mockRename).not.toHaveBeenCalled();
+      expect(storage.cleanup).toHaveBeenCalledWith('/tmp/upload.bin');
     });
 
     it('rejects non-content files', async () => {

@@ -9,7 +9,6 @@ regular methods.
 
 local Device = require("device")
 local Event = require("ui/event")
-local InfoMessage = require("ui/widget/infomessage")
 local Math = require("optmath")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
@@ -17,10 +16,11 @@ local logger = require("logger")
 local time = require("ui/time")
 local util = require("util")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BookOrbitStateManager = require("bookorbit_state_manager")
 local DeviceNames = require("bookorbit_device_names")
+local WifiSession = require("bookorbit_wifi_session")
 -- Loaded on first use: specs load this module without KOReader's widgets.
 local Toast = setmetatable({}, { __index = function(_t, key) return require("bookorbit_toast")[key] end })
 
@@ -42,7 +42,7 @@ end
 
 -- Where the reader now is, after following BookOrbit's position.
 local function showMoved(body)
-    local device = DeviceNames.label(body.device)
+    local device = DeviceNames.label(body.device, body.device_name)
     if device then
         Toast.show(T(_("Now at %1, from %2"), pctLabel(body.percentage), device))
     else
@@ -52,13 +52,14 @@ end
 
 -- The This book sheet, opened as the prompt.
 local function openPrompt(self, body, newer, before_upload, on_jump, on_stay)
-    require("bookorbit_book_sheet").openPrompt(self, {
-        remote = { percentage = body.percentage, device = body.device, timestamp = body.timestamp },
+    local page = require("bookorbit_book_sheet").openPrompt(self, {
+        remote = { percentage = body.percentage, device = body.device, device_name = body.device_name, timestamp = body.timestamp },
         newer = newer,
         before_upload = before_upload,
         on_jump = on_jump,
         on_stay = on_stay,
     })
+    if before_upload then WifiSession.holdForAnswer(page) end
 end
 
 function ProgressSync:getLastPercent()
@@ -114,9 +115,19 @@ function ProgressSync:syncToProgress(progress, percentage_fallback)
     logger.dbg("BookOrbit: syncing to progress", progress, "percent", percentage_fallback)
     local has_position = progress ~= nil and progress ~= ""
     if not has_position and percentage_fallback then
-        -- No exact position (push came from web/audio sync); jump by percentage.
-        -- kosync percentage is 0-1; GotoPercent expects 0-100.
-        self.ui:handleEvent(Event:new("GotoPercent", percentage_fallback * 100))
+        -- No exact position (web or audio sync, or a different copy of the
+        -- book); jump by percentage. In page mode KOReader reports a place as
+        -- page / pages but GotoPercent floors percent * pages, which lands one
+        -- page short of the page another device sent, so go to the nearest page.
+        local rolling = self.ui.rolling
+        local pages = self.ui.document.info and self.ui.document.info.number_of_pages
+        if rolling and rolling.view and rolling.view.view_mode == "page" and type(pages) == "number" and pages > 0 then
+            local page = math.max(1, math.min(pages, math.floor(percentage_fallback * pages + 0.5)))
+            self.ui:handleEvent(Event:new("GotoPage", page))
+        else
+            -- kosync percentage is 0-1; GotoPercent expects 0-100.
+            self.ui:handleEvent(Event:new("GotoPercent", percentage_fallback * 100))
+        end
         if self.book_sheet then self.book_sheet:refreshProgress() end
         return
     end
@@ -128,14 +139,35 @@ function ProgressSync:syncToProgress(progress, percentage_fallback)
     if self.book_sheet then self.book_sheet:refreshProgress() end
 end
 
+-- A place BookOrbit holds without a position (a different copy of the book, or
+-- a web or audio place it could not convert) is reachable only by percentage,
+-- which lands on a page boundary. Within one page of it is the same place; an
+-- exact comparison would offer a jump to where the reader already is on every
+-- sync.
+function ProgressSync:isSamePlace(body, local_percentage, local_progress)
+    if local_percentage == body.percentage or body.progress == local_progress then return true end
+    if body.progress ~= nil and body.progress ~= "" then return false end
+    local doc = self.ui and self.ui.document
+    local pages = doc and doc.getPageCount and doc:getPageCount()
+    if type(pages) ~= "number" or pages <= 0 or type(local_percentage) ~= "number" or type(body.percentage) ~= "number" then
+        return false
+    end
+    -- Plus the 4-decimal rounding both percentages go through on the way.
+    return math.abs(body.percentage - local_percentage) <= 1 / pages + 0.0001
+end
+
+-- A pending reset is served as a timestamped web position at the start of the
+-- book. It must still reach the reader on open, before the first page turn.
+local function isBookOrbitReset(body)
+    return body.device == "web" and body.device_id == "bookorbit-web" and body.percentage == 0
+        and (body.progress == "1" or body.progress == "/body/DocFragment[1]/body")
+end
+
 function ProgressSync:remoteProgressIsNewer(body, local_percentage)
     local local_timestamp = self.last_page_turn_timestamp or 0
-    if body.timestamp ~= nil then
-        if local_timestamp > 0 then
-            return body.timestamp > local_timestamp
-                or self:furtherBeforeCompared(body.percentage, local_percentage)
-        end
-        return body.percentage > local_percentage
+    if body.timestamp ~= nil and (local_timestamp > 0 or isBookOrbitReset(body)) then
+        return body.timestamp > local_timestamp
+            or self:furtherBeforeCompared(body.percentage, local_percentage)
     end
     return body.percentage > local_percentage
 end
@@ -155,8 +187,31 @@ function ProgressSync:progressComparedSinceOpen()
     return compared ~= nil and compared == self:getDocumentDigest()
 end
 
+-- Outlives the plugin instance: a layout change makes KOReader rebuild the reader
+-- and with it this plugin, but the book and its reading session carry on.
+local carried_compared_digest
+
 function ProgressSync:noteProgressCompared(digest)
     self.progress_compared_digest = digest or self:getDocumentDigest()
+    carried_compared_digest = self.progress_compared_digest
+end
+
+-- Whether this reader is the open book rebuilt by a reload (rotation, font or
+-- margin change) whose place was already weighed against BookOrbit's. The new
+-- layout paginates differently, so percentages from before the reload no longer
+-- line up and a fresh open-time pull would move the reader about a page.
+-- Hands the weighed state to this instance when it is. `reloading` is the
+-- reader's own flag, which KOReader clears again right after ReaderReady.
+function ProgressSync:continuesReloadedBook(reloading)
+    local carried = carried_compared_digest
+    if not reloading then
+        carried_compared_digest = nil
+        return false
+    end
+    local digest = self:getDocumentDigest()
+    if not digest or digest ~= carried then return false end
+    self.progress_compared_digest = digest
+    return true
 end
 
 function ProgressSync:applyRemoteProgress(body, on_done)
@@ -170,11 +225,11 @@ end
 
 function ProgressSync:reconcileProgressBeforeBookSync(digest, on_done)
     if not self.ui or not self.ui.document then
-        UIManager:show(InfoMessage:new{ text = _("No reader book is open."), timeout = 2 })
+        Toast.error(_("No book is open"))
         return false
     end
     if self:getDocumentDigest() ~= digest then
-        UIManager:show(InfoMessage:new{ text = _("The open book changed. Start the sync again."), timeout = 3 })
+        Toast.error(_("The open book changed. Sync again"))
         return false
     end
 
@@ -207,7 +262,7 @@ function ProgressSync:reconcileProgressBeforeBookSync(digest, on_done)
     local local_progress = self:getLastProgress()
     local local_percentage = self:getLastPercent()
 
-    if local_percentage == body.percentage or body.progress == local_progress then
+    if self:isSamePlace(body, local_percentage, local_progress) then
         self:noteProgressCompared(digest)
         on_done(false)
         return true
@@ -273,7 +328,7 @@ function ProgressSync:updateProgress(ensure_networking, interactive, on_suspend)
     end
     if not self.ui or not self.ui.document then
         if interactive then
-            UIManager:show(InfoMessage:new{ text = _("No reader book is open."), timeout = 2 })
+            Toast.error(_("No book is open"))
         end
         return
     end
@@ -284,11 +339,11 @@ function ProgressSync:updateProgress(ensure_networking, interactive, on_suspend)
         return
     end
 
-    if ensure_networking and NetworkMgr:willRerunWhenConnected(function()
+    if ensure_networking and WifiSession.willRerunWhenConnected(function()
             self:runInSyncCoroutine(function()
                 self:updateProgress(ensure_networking, interactive, on_suspend)
             end)
-        end) then
+        end, { manual = interactive }) then
         return
     end
 
@@ -300,7 +355,7 @@ function ProgressSync:updateProgress(ensure_networking, interactive, on_suspend)
     if interactive then
         if body then
             if self.recordSyncSuccess then
-                self:recordSyncSuccess("progress_push", _("Progress pushed"))
+                self:recordSyncSuccess("progress_push", require("bookorbit_activity").detail("progress_pushed"))
             end
             Toast.show(_("Progress sent to BookOrbit"))
             if not on_suspend then
@@ -323,7 +378,7 @@ function ProgressSync:updateProgress(ensure_networking, interactive, on_suspend)
         logger.dbg("BookOrbit: push failed:", err)
     elseif not on_suspend then
         if self.recordSyncSuccess then
-            self:recordSyncSuccess("progress_push", _("Progress pushed"))
+            self:recordSyncSuccess("progress_push", require("bookorbit_activity").detail("progress_pushed"))
         end
         if self.requestUpdateCheck then
             self:requestUpdateCheck(false, "progress_push")
@@ -349,7 +404,7 @@ function ProgressSync:getProgress(ensure_networking, interactive)
     end
     if not self.ui or not self.ui.document then
         if interactive then
-            UIManager:show(InfoMessage:new{ text = _("No reader book is open."), timeout = 2 })
+            Toast.error(_("No book is open"))
         end
         return
     end
@@ -360,11 +415,11 @@ function ProgressSync:getProgress(ensure_networking, interactive)
         return
     end
 
-    if ensure_networking and NetworkMgr:willRerunWhenConnected(function()
+    if ensure_networking and WifiSession.willRerunWhenConnected(function()
             self:runInSyncCoroutine(function()
                 self:getProgress(ensure_networking, interactive)
             end)
-        end) then
+        end, { manual = interactive }) then
         return
     end
 
@@ -417,7 +472,7 @@ function ProgressSync:getProgress(ensure_networking, interactive)
     local progress = self:getLastProgress()
     local percentage = self:getLastPercent()
 
-    if percentage == body.percentage or body.progress == progress then
+    if self:isSamePlace(body, percentage, progress) then
         self:noteProgressCompared(digest)
         if interactive then
             Toast.show(_("Already in sync"))
@@ -429,27 +484,20 @@ function ProgressSync:getProgress(ensure_networking, interactive)
         self:noteProgressCompared(digest)
         self:syncToProgress(body.progress, body.percentage)
         if self.recordSyncSuccess then
-            self:recordSyncSuccess("progress_pull", _("Progress pulled"))
+            self:recordSyncSuccess("progress_pull", require("bookorbit_activity").detail("progress_pulled"))
         end
         showMoved(body)
         return
     end
 
-    local self_older
-    if body.timestamp ~= nil then
-        self_older = (body.timestamp > self.last_page_turn_timestamp)
-            or self:furtherBeforeCompared(body.percentage, percentage)
-    else
-        self_older = (body.percentage > percentage)
-    end
-
-    local strategy = self_older and self.settings.sync_forward or self.settings.sync_backward
+    local remote_newer = self:remoteProgressIsNewer(body, percentage)
+    local strategy = remote_newer and self.settings.sync_forward or self.settings.sync_backward
     if strategy == SYNC_STRATEGY.PROMPT then
-        openPrompt(self, body, self_older, false, function()
+        openPrompt(self, body, remote_newer, false, function()
             self:noteProgressCompared(digest)
             self:syncToProgress(body.progress, body.percentage)
             if self.recordSyncSuccess then
-                self:recordSyncSuccess("progress_pull", _("Progress pulled"))
+                self:recordSyncSuccess("progress_pull", require("bookorbit_activity").detail("progress_pulled"))
             end
             showMoved(body)
         end, function()
@@ -461,7 +509,7 @@ function ProgressSync:getProgress(ensure_networking, interactive)
     if strategy == SYNC_STRATEGY.SILENT then
         self:syncToProgress(body.progress, body.percentage)
         if self.recordSyncSuccess then
-            self:recordSyncSuccess("progress_pull", _("Progress pulled"))
+            self:recordSyncSuccess("progress_pull", require("bookorbit_activity").detail("progress_pulled"))
         end
         showMoved(body)
     end
@@ -483,6 +531,7 @@ function ProgressSync:rememberRemoteProgress(digest, body)
         percentage = Math.roundPercent(body.percentage),
         progress = body.progress,
         device = body.device,
+        device_name = body.device_name,
         timestamp = body.timestamp,
         checked_at = os.time(),
     }

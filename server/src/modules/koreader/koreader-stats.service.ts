@@ -1,3 +1,5 @@
+import { KoreaderReadingAttemptService } from '../user-book-status/koreader-reading-attempt.service';
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { BadRequestException, HttpException, Injectable, Logger } from '@nestjs/common';
 
 import type { UserSettings } from '@bookorbit/types';
@@ -39,6 +41,8 @@ export class KoreaderStatsService {
     private readonly pluginRepo: KoreaderPluginRepository,
     private readonly achievementEvents: AchievementEventsService,
     private readonly bookService: BookService,
+    private readonly libraryScope: LibraryScopeService,
+    private readonly attempts: KoreaderReadingAttemptService,
   ) {}
 
   async uploadPageStats(user: RequestUser, dto: PageStatsUploadDto): Promise<PageStatsUploadResult> {
@@ -53,7 +57,7 @@ export class KoreaderStatsService {
         throw new BadRequestException(`Too many page stat events in one request (max ${MAX_EVENTS_PER_REQUEST})`);
       }
 
-      const accessibleLibraryIds = await this.koreaderRepo.getAccessibleLibraryIds(user.id);
+      const accessibleLibraryIds = await this.libraryScope.visibleIdsOrAll(user);
       const timeZone = resolveTimeZone((user.settings as unknown as UserSettings | undefined)?.timezone, 'UTC');
       const hashes = [...new Set(dto.books.map((book) => book.hash.toLowerCase()))];
       const matches = await this.koreaderRepo.resolveBookFilesByHashes(hashes, accessibleLibraryIds, user.id);
@@ -89,15 +93,20 @@ export class KoreaderStatsService {
           continue;
         }
 
-        const result = await this.pluginRepo.ingestAndDeriveForBook({
+        const scope = {
           userId: user.id,
-          bookFileId: match.bookFileId,
           bookId: match.bookId,
           libraryId: match.libraryId,
+          bookFileId: match.bookFileId,
           deviceId: dto.deviceId,
-          events: book.events,
           timeZone,
-        });
+        };
+        const result = await this.attempts.recordUpload(scope, (tx) =>
+          this.pluginRepo.ingestAndDeriveForBook(tx, {
+            ...scope,
+            events: book.events,
+          }),
+        );
 
         acceptedTotal += result.accepted;
         insertedSessionCount += result.insertedSessions.length;

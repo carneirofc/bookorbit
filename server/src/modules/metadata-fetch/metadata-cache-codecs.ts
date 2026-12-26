@@ -19,6 +19,7 @@ const CANDIDATE_FIELDS: Record<keyof MetadataCandidate, CacheFieldKind> = {
   publisher: 'string',
   publishedDate: 'string',
   publishedYear: 'number',
+  originalPublishedYear: 'number',
   language: 'string',
   pageCount: 'number',
   isbn10: 'string',
@@ -41,6 +42,7 @@ const CANDIDATE_FIELDS: Record<keyof MetadataCandidate, CacheFieldKind> = {
   comicMetadata: 'object',
   communityRating: 'number',
   communityRatingCount: 'number',
+  mediaKind: 'string',
 };
 
 function sanitizeCandidate(candidate: MetadataCandidate): MetadataCandidate {

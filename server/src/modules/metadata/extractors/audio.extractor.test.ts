@@ -4,16 +4,24 @@ vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   return { ...actual, execFile: vi.fn(), spawn: vi.fn() };
 });
+vi.mock('music-metadata', async (importOriginal) => {
+  const { selectCover, TrackType } = await importOriginal<typeof import('music-metadata')>();
+  return { selectCover, TrackType, parseFile: vi.fn() };
+});
 
 import { execFile as execFileCallback, spawn } from 'child_process';
-import { extractAudioMetadata, parseAudioDuration, probeAudioChapters } from './audio.extractor';
+import { parseFile, TrackType } from 'music-metadata';
+import { pngClaimingSize, progressiveJpeg } from '../lib/cover-test-fixtures';
+import { extractAudioCover, extractAudioMetadata, probeAudioChapters, probeAudioFile } from './audio.extractor';
 import { EventEmitter } from 'events';
 
 const mockExecFile = execFileCallback as unknown as Mock;
 const mockSpawn = spawn as unknown as Mock;
+const mockParseFile = parseFile as unknown as Mock;
 
 interface FfprobeOutput {
   format?: {
+    format_name?: string;
     duration?: string;
     tags?: Record<string, string>;
   };
@@ -73,7 +81,139 @@ function makeSpawnError() {
 function resetMocks() {
   vi.resetAllMocks();
   mockSpawn.mockReturnValue(makeSpawnProcess(null));
+  // Unreadable in-process by default, so the ffprobe path stays what these tests exercise.
+  mockParseFile.mockRejectedValue(new Error('unsupported file'));
 }
+
+function makeParsed(format: Record<string, unknown>) {
+  mockParseFile.mockResolvedValue({ format, common: {}, native: {}, quality: { warnings: [] } });
+}
+
+describe('extractAudioMetadata falling back to ffprobe', () => {
+  beforeEach(() => resetMocks());
+
+  it('reads the file with ffprobe when the parser cannot read it', async () => {
+    makeExecFileSuccess(makeProbeOutput({ format: { tags: { album: 'Book' } } }));
+
+    await expect(extractAudioMetadata('/path/book.m4b')).resolves.toMatchObject({ title: 'Book', durationSeconds: 3600 });
+    expect(mockParseFile).toHaveBeenCalledOnce();
+    expect(mockExecFile).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['states an implausible length', { duration: 8 * 24 * 60 * 60 }],
+    ['finds no audio', { duration: 60, hasAudio: false }],
+    [
+      'reads chapters out of order',
+      {
+        duration: 60,
+        chapters: [
+          { title: 'Two', start: 30 },
+          { title: 'One', start: 0 },
+        ],
+      },
+    ],
+  ])('reads the file with ffprobe when the parser %s', async (_case, format) => {
+    makeParsed(format);
+    makeExecFileSuccess(makeProbeOutput({ format: { tags: { album: 'From ffprobe' } } }));
+
+    await expect(extractAudioMetadata('/path/book.m4b')).resolves.toMatchObject({ title: 'From ffprobe' });
+  });
+
+  it('keeps the tags the parser read and takes only the length from ffprobe when the parser has none', async () => {
+    mockParseFile.mockResolvedValue({ format: {}, common: { album: 'From the parser' }, native: {}, quality: { warnings: [] } });
+    makeExecFileSuccess(makeProbeOutput({ format: { duration: '542.1', tags: { album: 'From ffprobe' } } }));
+
+    await expect(extractAudioMetadata('/path/book.mp3', { cover: false })).resolves.toMatchObject({ title: 'From the parser', durationSeconds: 542 });
+    expect(mockExecFile).toHaveBeenCalledOnce();
+    expect(mockExecFile).toHaveBeenCalledWith(
+      'ffprobe',
+      expect.arrayContaining(['-show_entries', 'format=duration']),
+      expect.any(Object),
+      expect.any(Function),
+    );
+  });
+
+  it('validates chapters against the fractional length before rounding to stored seconds', async () => {
+    makeParsed({ chapters: [{ title: 'Closing', start: 11.3 }] });
+    makeExecFileSuccess(makeProbeOutput({ format: { duration: '10.4' } }));
+    expect(await extractAudioMetadata('/path/book.mp3')).toMatchObject({ durationSeconds: 10, chapters: [{ title: 'Closing', startMs: 11300 }] });
+    expect(mockExecFile).toHaveBeenCalledOnce();
+  });
+
+  it('reads the file with ffprobe when neither the parser nor ffprobe states a length', async () => {
+    makeParsed({});
+    makeExecFileSuccess(makeProbeOutput({ format: { duration: undefined, tags: { album: 'From ffprobe' } } }));
+
+    await expect(extractAudioMetadata('/path/book.mp3', { cover: false })).resolves.toMatchObject({ title: 'From ffprobe', durationSeconds: null });
+    expect(mockExecFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps what the parser read without starting ffprobe', async () => {
+    mockParseFile.mockResolvedValue({ format: { duration: 60 }, common: { album: 'From the parser' }, native: {}, quality: { warnings: [] } });
+
+    await expect(extractAudioMetadata('/path/book.m4b', { cover: false })).resolves.toMatchObject({ title: 'From the parser', durationSeconds: 60 });
+    expect(mockExecFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('extractAudioMetadata cover from ffmpeg after the parser', () => {
+  beforeEach(() => resetMocks());
+
+  const frame = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+  function parsedWith(format: Record<string, unknown>, picture?: { format: string; data: Uint8Array }[]) {
+    mockParseFile.mockResolvedValue({ format: { duration: 60, ...format }, common: { picture }, native: {}, quality: { warnings: [] } });
+  }
+
+  it.each([
+    ['a picture sharp cannot decode, such as a BMP', {}, [{ format: 'image/bmp', data: Uint8Array.of(0x42, 0x4d, 1, 2) }]],
+    [
+      'a video track as cover and no picture',
+      { container: 'M4A/mp42/isom', trackInfo: [{ type: TrackType.audio }, { type: TrackType.video }] },
+      undefined,
+    ],
+  ])('takes the first video frame from ffmpeg for %s', async (_case, format, picture) => {
+    parsedWith(format, picture);
+    mockSpawn.mockImplementation(() => makeSpawnProcess(frame));
+
+    expect((await extractAudioMetadata('/path/book.m4b'))?.coverBytes).toEqual(frame);
+    expect(mockSpawn).toHaveBeenCalledOnce();
+    expect(mockExecFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no picture and no video track', { container: 'MPEG', trackInfo: [{ type: TrackType.audio }] }],
+    [
+      'an Ogg video stream, which is a film rather than a cover',
+      { container: 'Ogg', trackInfo: [{ type: TrackType.audio }, { type: TrackType.video }] },
+    ],
+  ])('starts no ffmpeg for %s', async (_case, format) => {
+    parsedWith(format);
+
+    expect((await extractAudioMetadata('/path/book.ogg'))?.coverBytes).toBeNull();
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['image/jpeg', progressiveJpeg(64, 101)],
+    ['image/png', pngClaimingSize(10000, 10000)],
+  ])('does not retry a refused %s in ffmpeg', async (format, data) => {
+    parsedWith({}, [{ format, data }]);
+    expect(await extractAudioMetadata('/path/book.mp3')).toMatchObject({ durationSeconds: 60, coverBytes: null });
+    expect(await extractAudioCover('/path/book.mp3')).toBeNull();
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(mockExecFile).not.toHaveBeenCalled();
+  });
+
+  it('reads the length to the end only for formats which keep it there', async () => {
+    parsedWith({});
+    await extractAudioMetadata('/path/book.mp3', { cover: false });
+    expect(mockParseFile).toHaveBeenLastCalledWith('/path/book.mp3', expect.objectContaining({ duration: false, estimateCbrDuration: true }));
+    await extractAudioMetadata('/path/book.opus', { cover: false });
+    expect(mockParseFile).toHaveBeenLastCalledWith('/path/book.opus', expect.objectContaining({ duration: true }));
+  });
+});
 
 // ── AUTHOR / NARRATOR SPLIT ───────────────────────────────────────────────────
 
@@ -630,6 +770,150 @@ describe('extractAudioMetadata — misc fields', () => {
   });
 });
 
+// ── STREAM-LEVEL TAGS (OGG OPUS / VORBIS) ────────────────────────────────────
+
+describe('extractAudioMetadata - stream-level tags', () => {
+  beforeEach(() => resetMocks());
+
+  it('reads every mapped field from the audio stream when the format carries no tags', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        format: { duration: '1800', tags: {} },
+        streams: [
+          {
+            codec_type: 'audio',
+            codec_name: 'opus',
+            tags: {
+              title: 'Track One',
+              album: 'Blinkist Summary',
+              artist: 'Jane Author',
+              albumartist: 'Jane Author',
+              composer: 'Sam Narrator',
+              date: '2021-05-04',
+              genre: 'Business; Self-help',
+              comment: 'A short summary',
+              publisher: 'Blinkist',
+              series: 'Summaries',
+              'series-part': '3',
+              language: 'eng',
+            },
+          },
+        ],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/summary.opus');
+
+    expect(result?.title).toBe('Blinkist Summary');
+    expect(result?.authors).toEqual([{ name: 'Jane Author', sortName: null }]);
+    expect(result?.narrators).toEqual(['Sam Narrator']);
+    expect(result?.publishedYear).toBe(2021);
+    expect(result?.genres).toEqual(['Business', 'Self-help']);
+    expect(result?.description).toBe('A short summary');
+    expect(result?.publisher).toBe('Blinkist');
+    expect(result?.seriesName).toBe('Summaries');
+    expect(result?.seriesIndex).toBe('3');
+    expect(result?.language).toBe('eng');
+    expect(result?.durationSeconds).toBe(1800);
+  });
+
+  it('normalizes the upper-case keys Vorbis comments use', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        streams: [{ codec_type: 'audio', codec_name: 'vorbis', tags: { ALBUM: 'Upper Album', ARTIST: 'Upper Artist', ALBUMARTIST: 'Upper Author' } }],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/upper.ogg');
+
+    expect(result?.title).toBe('Upper Album');
+    expect(result?.authors).toEqual([{ name: 'Upper Author', sortName: null }]);
+    expect(result?.narrators).toEqual(['Upper Artist']);
+  });
+
+  it('prefers a format tag over the same tag on the stream', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        format: { tags: { album: 'Format Album' } },
+        streams: [{ codec_type: 'audio', codec_name: 'aac', tags: { album: 'Stream Album' } }],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/book.m4b');
+
+    expect(result?.title).toBe('Format Album');
+  });
+
+  it('fills a tag the format lacks from the stream while keeping the format tags it has', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        format: { tags: { album: 'Format Album' } },
+        streams: [{ codec_type: 'audio', codec_name: 'opus', tags: { album: 'Stream Album', artist: 'Stream Artist' } }],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/mixed.opus');
+
+    expect(result?.title).toBe('Format Album');
+    expect(result?.authors).toEqual([{ name: 'Stream Artist', sortName: null }]);
+  });
+
+  it('takes the stream value when the format tag is blank', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        format: { tags: { album: '   ' } },
+        streams: [{ codec_type: 'audio', codec_name: 'opus', tags: { album: 'Stream Album' } }],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/blank.opus');
+
+    expect(result?.title).toBe('Stream Album');
+  });
+
+  it('prefers the earlier audio stream when several carry the same tag', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        streams: [
+          { codec_type: 'audio', codec_name: 'vorbis', tags: { album: 'First Stream' } },
+          { codec_type: 'audio', codec_name: 'vorbis', tags: { album: 'Second Stream', publisher: 'Second Publisher' } },
+        ],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/chained.ogg');
+
+    expect(result?.title).toBe('First Stream');
+    expect(result?.publisher).toBe('Second Publisher');
+  });
+
+  it('ignores the tags of an attached cover picture', async () => {
+    makeExecFileSuccess(
+      makeProbeOutput({
+        streams: [
+          { codec_type: 'audio', codec_name: 'opus', tags: { album: 'Real Album' } },
+          { codec_type: 'video', codec_name: 'mjpeg', tags: { title: 'Cover', comment: 'Cover (front)' } },
+        ],
+      }),
+    );
+
+    const result = await extractAudioMetadata('/path/with-cover.opus');
+
+    expect(result?.title).toBe('Real Album');
+    expect(result?.description).toBeNull();
+  });
+
+  it('still reads as untagged when neither the format nor the audio stream has tags', async () => {
+    makeExecFileSuccess(makeProbeOutput({ streams: [{ codec_type: 'audio', codec_name: 'opus' }] }));
+
+    const result = await extractAudioMetadata('/path/untagged.opus');
+
+    expect(result).not.toBeNull();
+    expect(result?.title).toBeNull();
+    expect(result?.authors).toEqual([]);
+  });
+});
+
 // ── FAILURE TOLERANCE ────────────────────────────────────────────────────────
 
 describe('extractAudioMetadata — failure tolerance', () => {
@@ -689,54 +973,239 @@ describe('extractAudioMetadata — failure tolerance', () => {
   });
 });
 
-// ── parseAudioDuration ────────────────────────────────────────────────────────
+// ── probeAudioFile ────────────────────────────────────────────────────────────
 
-describe('parseAudioDuration', () => {
+describe('probeAudioFile', () => {
   beforeEach(() => resetMocks());
 
-  it('returns rounded duration in seconds', async () => {
-    makeExecFileSuccess(JSON.stringify({ format: { duration: '7200.4' } }));
+  it('returns the rounded length in seconds alongside the exact milliseconds and chapters', async () => {
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '7200.4' }, chapters: [{ start_time: '0.000000', tags: { title: 'Opening' } }] }));
 
-    const result = await parseAudioDuration('/path/book.m4b');
+    const result = await probeAudioFile('/path/book.m4b');
 
-    expect(result).toBe(7200);
+    expect(result).toEqual({ durationSeconds: 7200, durationMs: 7_200_400, chapters: [{ title: 'Opening', startMs: 0 }] });
   });
 
-  it('returns null when format.duration is missing', async () => {
+  it('rounds seconds from the raw value, not from the rounded milliseconds', async () => {
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '2.4996' } }));
+
+    const result = await probeAudioFile('/path/book.m4b');
+
+    expect(result).toMatchObject({ durationSeconds: 2, durationMs: 2_500 });
+  });
+
+  it('reports an unknown length when format.duration is missing', async () => {
     makeExecFileSuccess(JSON.stringify({ format: {} }));
 
-    const result = await parseAudioDuration('/path/no-duration.mp3');
+    const result = await probeAudioFile('/path/no-duration.mp3');
 
-    expect(result).toBeNull();
+    expect(result).toEqual({ durationSeconds: null, durationMs: null, chapters: [] });
   });
 
-  it('returns null when format.duration is not numeric', async () => {
+  it('reports an unknown length when format.duration is not numeric', async () => {
     makeExecFileSuccess(JSON.stringify({ format: { duration: 'N/A' } }));
 
-    const result = await parseAudioDuration('/path/bad-duration.mp3');
+    const result = await probeAudioFile('/path/bad-duration.mp3');
 
-    expect(result).toBeNull();
+    expect(result).toEqual({ durationSeconds: null, durationMs: null, chapters: [] });
   });
 
-  it('returns null when ffprobe throws', async () => {
+  it('returns null when ffprobe throws, so a failed read is never taken for a chapterless file', async () => {
     makeExecFileError('read error');
 
-    const result = await parseAudioDuration('/path/bad.mp3');
+    const result = await probeAudioFile('/path/bad.mp3');
 
     expect(result).toBeNull();
   });
 
-  it('invokes ffprobe with format-only arguments (no chapters or streams)', async () => {
-    makeExecFileSuccess(JSON.stringify({ format: { duration: '100' } }));
+  it('reads format and chapters in one ffprobe run, and never extracts a cover', async () => {
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '100' }, chapters: [] }));
 
-    await parseAudioDuration('/books/test.mp3');
+    await probeAudioFile('/books/test.mp3');
 
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
     expect(mockExecFile).toHaveBeenCalledWith(
       'ffprobe',
-      ['-protocol_whitelist', 'file,subfile', '-v', 'quiet', '-print_format', 'json', '-show_format', '/books/test.mp3'],
+      ['-protocol_whitelist', 'file,subfile', '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_chapters', '/books/test.mp3'],
       expect.objectContaining({ timeout: expect.any(Number), maxBuffer: expect.any(Number) }),
       expect.any(Function),
     );
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+});
+
+describe('probeAudioFile with the built-in reader', () => {
+  beforeEach(() => resetMocks());
+
+  it('reads length and MP4 chapters without launching ffprobe, counting chapter starts in their time scale', async () => {
+    makeParsed({
+      duration: 21148.235464,
+      containerDuration: 21148.235011,
+      chapters: [
+        { title: 'Chapter 1', timeScale: 44100, start: 0 },
+        { title: 'Chapter 2', timeScale: 44100, start: 24227702 },
+      ],
+    });
+
+    const result = await probeAudioFile('/books/Book/book.m4b', 'builtin');
+
+    expect(result).toEqual({
+      durationSeconds: 21148,
+      durationMs: 21_148_235,
+      chapters: [
+        { title: 'Chapter 1', startMs: 0 },
+        { title: 'Chapter 2', startMs: 549_381 },
+      ],
+    });
+    expect(mockExecFile).not.toHaveBeenCalled();
+    expect(mockParseFile).toHaveBeenCalledWith('/books/Book/book.m4b', {
+      duration: false,
+      includeChapters: true,
+      maxChapterCount: 1000,
+      signal: expect.any(AbortSignal),
+      skipCovers: true,
+    });
+  });
+
+  it('takes ID3v2 chapter starts as seconds and names an untitled one after its element ID, as ffprobe does', async () => {
+    makeParsed({
+      duration: 180,
+      chapters: [
+        { id: 'ch0', title: 'Opening', start: 0 },
+        { id: 'ch1', title: '', start: 61.5 },
+        { id: 'ch2', start: 125.25 },
+      ],
+    });
+
+    const result = await probeAudioFile('/books/Book/part-01.mp3', 'builtin');
+
+    expect(result?.chapters).toEqual([
+      { title: 'Opening', startMs: 0 },
+      { title: 'ch1', startMs: 61_500 },
+      { title: 'ch2', startMs: 125_250 },
+    ]);
+  });
+
+  it('keeps an untitled MP4 chapter untitled, as ffprobe does', async () => {
+    makeParsed({ duration: 180, chapters: [{ title: '', timeScale: 1000, start: 0 }] });
+
+    expect((await probeAudioFile('/books/Book/book.m4b', 'builtin'))?.chapters).toEqual([{ title: '', startMs: 0 }]);
+  });
+
+  it('prefers the container length, which is what ffprobe reports for MP4', async () => {
+    makeParsed({ duration: 180.023, containerDuration: 180 });
+
+    expect(await probeAudioFile('/books/Book/book.m4b', 'builtin')).toMatchObject({ durationSeconds: 180, durationMs: 180_000 });
+  });
+
+  it('asks for the end-of-file read only for Ogg, whose length is in its last page', async () => {
+    makeParsed({ duration: 228.107 });
+
+    await probeAudioFile('/books/Book/part.opus', 'builtin');
+    await probeAudioFile('/books/Book/part.OGG', 'builtin');
+    await probeAudioFile('/books/Book/part.flac', 'builtin');
+
+    expect(mockParseFile.mock.calls.map(([, options]) => (options as { duration: boolean }).duration)).toEqual([true, true, false]);
+  });
+
+  it('falls back to ffprobe when the parser states no length', async () => {
+    makeParsed({ duration: undefined, chapters: [{ title: 'Ignored', start: 0 }] });
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '142.958' }, chapters: [] }));
+
+    const result = await probeAudioFile('/books/Book/part.ogg', 'builtin');
+
+    expect(result).toEqual({ durationSeconds: 143, durationMs: 142_958, chapters: [] });
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to ffprobe when the parser cannot read the file', async () => {
+    mockParseFile.mockRejectedValue(new Error('Unexpected end of stream'));
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '60' }, chapters: [] }));
+
+    expect(await probeAudioFile('/books/Book/odd.m4a', 'builtin')).toMatchObject({ durationSeconds: 60 });
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      'a chapter starts before the one ahead of it',
+      [
+        { title: 'B', start: 20 },
+        { title: 'A', start: 10 },
+      ],
+    ],
+    [
+      'a chapter starts past the end of the file',
+      [
+        { title: 'A', start: 0 },
+        { title: 'B', start: 102 },
+      ],
+    ],
+    ['a chapter start is not a number', [{ title: 'A', start: Number.NaN }]],
+    ['a chapter starts before zero', [{ title: 'A', start: -1 }]],
+  ])('hands the file to ffprobe when %s', async (_case, chapters) => {
+    makeParsed({ duration: 100, chapters });
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '100' }, chapters: [{ start_time: '0.000000', tags: { title: 'From ffprobe' } }] }));
+
+    expect((await probeAudioFile('/books/Book/part.mp3', 'builtin'))?.chapters).toEqual([{ title: 'From ffprobe', startMs: 0 }]);
+  });
+
+  it('hands the file to ffprobe when the parser hits its chapter cap, which drops the rest', async () => {
+    makeParsed({ duration: 100_000, chapters: Array.from({ length: 1000 }, (_, index) => ({ title: `C${index}`, timeScale: 1, start: index })) });
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '100000' }, chapters: [] }));
+
+    await probeAudioFile('/books/Book/huge.m4b', 'builtin');
+
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands the file to ffprobe when the length is implausibly long', async () => {
+    makeParsed({ duration: 8 * 24 * 60 * 60 });
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '3600' }, chapters: [] }));
+
+    expect(await probeAudioFile('/books/Book/part.mp3', 'builtin')).toMatchObject({ durationSeconds: 3600 });
+  });
+
+  it('hands the file to ffprobe when the parser has not answered within 30 seconds', async () => {
+    vi.useFakeTimers();
+    try {
+      mockParseFile.mockReturnValue(new Promise(() => undefined));
+      makeExecFileSuccess(JSON.stringify({ format: { duration: '60' }, chapters: [] }));
+
+      const pending = probeAudioFile('/books/Book/stuck.mp3', 'builtin');
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(await pending).toMatchObject({ durationSeconds: 60 });
+      expect(mockExecFile).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops the parser once ffprobe takes over a read that took too long', async () => {
+    vi.useFakeTimers();
+    try {
+      mockParseFile.mockReturnValue(new Promise(() => undefined));
+      makeExecFileSuccess(JSON.stringify({ format: { duration: '60' }, chapters: [] }));
+
+      const pending = extractAudioMetadata('/books/Book/stuck.m4b');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await pending;
+
+      const { signal } = mockParseFile.mock.calls[0][1] as { signal: AbortSignal };
+      expect(signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads with ffprobe alone unless the built-in reader is asked for', async () => {
+    makeExecFileSuccess(JSON.stringify({ format: { duration: '60' }, chapters: [] }));
+
+    await probeAudioFile('/books/Book/part.mp3');
+
+    expect(mockParseFile).not.toHaveBeenCalled();
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
   });
 });
 

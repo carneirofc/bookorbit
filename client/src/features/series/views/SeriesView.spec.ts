@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import type { SeriesFacets, SeriesSummary } from '@bookorbit/types'
 import en from '@/locales/en.json'
@@ -38,6 +38,9 @@ function makeSeries(overrides: Partial<SeriesSummary> = {}): SeriesSummary {
     lastAddedAt: null,
     libraryNames: ['Novels'],
     expectedBookCount: null,
+    ownedVolumeCount: 2,
+    readVolumeCount: 1,
+    readingVolumeCount: 0,
     volumes: [
       { index: 1, bookId: 10, title: 'One', status: 'read' },
       { index: 2, bookId: null, title: null, status: 'missing' },
@@ -58,6 +61,7 @@ const mocks = vi.hoisted(() => ({
   routerPush: vi.fn<(to: unknown) => Promise<void>>(),
   routerReplace: vi.fn<(to: unknown) => Promise<void>>(),
   fetchLibraries: vi.fn<() => Promise<void>>(),
+  libraries: null as unknown as { value: { id: number; name: string }[] },
   load: vi.fn<(reset?: boolean) => Promise<void>>(),
   storageSet: vi.fn<(key: string, value: unknown) => void>(),
   storageValues: {} as Record<string, unknown>,
@@ -71,13 +75,14 @@ const mocks = vi.hoisted(() => ({
   completionStatus: null as unknown as { value: CompletionStatus | null },
 }))
 
-vi.mock('vue-router', () => ({
+vi.mock('vue-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('vue-router')>()),
   useRoute: () => mocks.route,
   useRouter: () => ({ push: mocks.routerPush, replace: mocks.routerReplace }),
 }))
 
 vi.mock('@/features/library/composables/useLibraries', () => ({
-  useLibraries: () => ({ libraries: ref([{ id: 5, name: 'Novels' }]), fetchLibraries: mocks.fetchLibraries }),
+  useLibraries: () => ({ libraries: mocks.libraries, fetchLibraries: mocks.fetchLibraries }),
 }))
 
 vi.mock('../composables/useSeriesList', () => ({
@@ -124,9 +129,11 @@ async function mountView() {
         BrowseHeader: { template: '<div><slot name="bar" /></div>' },
         BrowseInlineGroup: { template: '<div><slot /></div>' },
         Popover: { template: '<div><slot /></div>' },
+        PopoverAnchor: { template: '<div><slot /></div>' },
         PopoverTrigger: { template: '<div><slot /></div>' },
         PopoverContent: { template: '<div><slot /></div>' },
         BookCoverArtwork: true,
+        RouterLink: RouterLinkStub,
       },
     },
   })
@@ -143,6 +150,7 @@ describe('SeriesView', () => {
     mocks.routerPush.mockResolvedValue()
     mocks.routerReplace.mockResolvedValue()
     mocks.fetchLibraries.mockResolvedValue()
+    mocks.libraries = ref([{ id: 5, name: 'Novels' }])
     mocks.load.mockResolvedValue()
     mocks.items = ref([makeSeries()])
     mocks.total = ref(1)
@@ -233,5 +241,16 @@ describe('SeriesView', () => {
     const wrapper = await mountView()
 
     expect(wrapper.text()).toContain(en.series.list.empty)
+  })
+
+  it('offers the library picker on phones as well as wider screens', async () => {
+    mocks.libraries = ref([
+      { id: 5, name: 'Novels' },
+      { id: 6, name: 'Manga' },
+    ])
+    const wrapper = await mountView()
+
+    const picker = wrapper.get(`button[aria-label="${en.components.browseHeader.facets.library}"]`)
+    expect(picker.classes()).not.toContain('hidden')
   })
 })

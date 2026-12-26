@@ -24,11 +24,6 @@ package.loaded["datetime"] = {
     longMonthTranslation = {},
     shortMonthTranslation = {},
     secondsToHour = function() return "12:00" end,
-    stringISO8601ToSeconds = function(iso)
-        local y, m, d, hh, mm, ss = iso:match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
-        if not y then return nil end
-        return os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = tonumber(hh), min = tonumber(mm), sec = tonumber(ss) })
-    end,
 }
 package.loaded["device"] = { hasFrontlight = function() return false end }
 package.loaded["ui/network/manager"] = { isConnected = function() return true end }
@@ -166,5 +161,14 @@ assertEqual(w.has_next, false, "with nothing after it")
 w = ListData.windowPaging(5, 12, nil, true)
 assertEqual(w.pages, nil, "an unknown total leaves the count open")
 assertEqual(w.has_next, true, "and trusts the server's next")
+
+local share = ListData.shareRows(8, { 242, 5, 12 })
+assertEqual(table.concat(share, ","), "3,3,2", "eight rows split evenly, the spare ones to the first sections")
+share = ListData.shareRows(8, { 242, 1, 12 })
+assertEqual(table.concat(share, ","), "4,1,3", "a section never takes more rows than it holds")
+share = ListData.shareRows(3, { 10, 10, 10 })
+assertEqual(table.concat(share, ","), "1,1,1", "every section gets one row before any gets two")
+share = ListData.shareRows(9, { 1, 2 })
+assertEqual(table.concat(share, ","), "1,2", "rows left over stay unused")
 
 print("bookorbit_list_data_test.lua: ok")

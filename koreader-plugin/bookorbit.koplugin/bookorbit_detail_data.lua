@@ -9,7 +9,7 @@ screen; DetailData.build gathers their inputs from the catalog.
 ]]
 
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local CatalogUtil = require("bookorbit_catalog_util")
 
@@ -351,25 +351,32 @@ end
 
 -- ---------------------------------------------------------------- facts
 
-local LANGUAGES = { en = "English", eng = "English", english = "English", ja = "Japanese", ["ja-jp"] = "Japanese",
-    fr = "French", de = "German", es = "Spanish", it = "Italian", pt = "Portuguese", nl = "Dutch" }
+local function english() return _.pgettext("Book language", "English") end
+local function japanese() return _.pgettext("Book language", "Japanese") end
+local LANGUAGES = { en = english, eng = english, english = english, ja = japanese, ["ja-jp"] = japanese,
+    fr = function() return _.pgettext("Book language", "French") end,
+    de = function() return _.pgettext("Book language", "German") end,
+    es = function() return _.pgettext("Book language", "Spanish") end,
+    it = function() return _.pgettext("Book language", "Italian") end,
+    pt = function() return _.pgettext("Book language", "Portuguese") end,
+    nl = function() return _.pgettext("Book language", "Dutch") end }
 
 function DetailData.languageName(code)
     local text = trim(code)
     if not text then return nil end
-    return LANGUAGES[text:lower()] or text
+    local name = LANGUAGES[text:lower()]
+    return name and name() or text
 end
-
-local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
 
 -- "18 Jun 2013" from an ISO date or timestamp.
 function DetailData.dateLabel(value, with_year)
     if type(value) ~= "string" then return nil end
     local y, m, d = value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
     if not y then return nil end
-    local month = _(MONTHS[tonumber(m)] or m)
-    if with_year == false then return T(_("%1 %2"), tonumber(d), month) end
-    return T(_("%1 %2 %3"), tonumber(d), month, y)
+    local month = require("bookorbit_dates").monthInDate(m, false)
+    if with_year == false then return T(_.pgettext("Day and month", "%1 %2"), tonumber(d), month) end
+    -- TRANSLATORS: %1 is the day of the month, %2 the short month as it reads inside a date, %3 the year.
+    return T(_.pgettext("Day, month and year", "%1 %2 %3"), tonumber(d), month, y)
 end
 
 -- The More details ledger: every field the payload has.
@@ -422,7 +429,8 @@ end
 -- ---------------------------------------------------------------- action
 
 -- The page's one action, with shorter labels for narrow buttons.
--- state: on_device, status, pct, offline, downloading = { pct, done, total }.
+-- state: on_device, status, pct, offline, waiting, files_unknown,
+-- downloading = { pct, done, total }.
 function DetailData.primary(state, usable, other)
     if state.downloading then
         return { kind = "downloading", icon = "download", pct = state.downloading.pct, sub = state.downloading.sub }
@@ -433,10 +441,10 @@ function DetailData.primary(state, usable, other)
         elseif (state.pct or 0) > 0 then
             return { kind = "continue", icon = "play", labels = { _("Continue reading"), _("Continue") } }
         end
-        return { kind = "start", icon = "book-open", labels = { _("Start reading"), _("Read") } }
+        return { kind = "start", icon = "book-open", labels = { _("Start reading"), _.pgettext("Action", "Read") } }
     end
     local file = usable[1]
-    if not file then
+    if not file and not state.files_unknown then
         for _i, entry in ipairs(other or {}) do
             if entry.audio then
                 return { kind = "none", icon = "headphones", labels = { _("Audiobook · listen in BookOrbit"), _("Audiobook only") } }
@@ -444,7 +452,11 @@ function DetailData.primary(state, usable, other)
         end
         return { kind = "none", icon = "x", labels = { _("No file KOReader can open"), _("Unavailable") } }
     end
-    if state.offline then return { kind = "offline", icon = "cloud-off", labels = { _("Download when online"), _("Offline") } } end
+    if state.offline and state.waiting then
+        return { kind = "queued", icon = "clock", labels = { _("Waiting for Wi-Fi"), _.pgettext("Download", "Waiting") } }
+    elseif state.offline or not file then
+        return { kind = "later", icon = "download", labels = { _("Download when online"), _("Download later") } }
+    end
     -- The format rides the label only when there is a choice to make.
     local choice = #usable > 1
     local labels = {}
@@ -493,7 +505,7 @@ function DetailData.progress(detail, forecast)
     if pages and pages > 0 then
         local at = math.floor(pages * p / 100 + 0.5)
         out.page = T(_("p. %1 of %2"), at, pages)
-        out.page_short = T(_("%1 / %2 pages"), at, pages)
+        out.page_short = T(_.ngettext("%1 / 1 page", "%1 / %2 pages", pages), at, pages)
     end
     if forecast and forecast.minutes_left and detail.readStatus ~= "read" then
         out.left = T(_("%1 left"), fmtDuration(forecast.minutes_left))
@@ -542,13 +554,16 @@ function DetailData.pager(list)
         index = list.index,
         total = list.total,
         prev = list.has_prev and (DetailData.pagerTitle(list.prev_title, list.titles) or _("Previous")) or nil,
-        next = list.has_next and (DetailData.pagerTitle(list.next_title, list.titles) or _("Next")) or nil,
+        next = list.has_next and (DetailData.pagerTitle(list.next_title, list.titles) or _.pgettext("Next book", "Next")) or nil,
     }
 end
 
 -- ---------------------------------------------------------------- build
 
 local STATUS_LABELS = CatalogUtil.READ_STATUS_LABELS
+
+-- The statuses a reader picks from, in the order the sheet shows them.
+DetailData.STATUSES = { "want_to_read", "reading", "on_hold", "read", "abandoned", "unread" }
 
 function DetailData.statusLabel(status)
     return STATUS_LABELS[status or "unread"] or STATUS_LABELS.unread or _("Unread")
@@ -590,7 +605,6 @@ DetailData.highlightView = highlightView
 -- detail context; now: os.time().
 function DetailData.build(catalog, context, now)
     now = now or os.time()
-    local NetworkMgr = require("ui/network/manager")
     local datetime = require("datetime")
     local BoardData = require("bookorbit_board_data")
     local detail = context.detail or {}
@@ -609,10 +623,10 @@ function DetailData.build(catalog, context, now)
     d.pages = tonumber(detail.pageCount)
     d.description = DetailData.cleanDescription(detail.description)
     d.excerpt = DetailData.excerpt(d.description)
+    d.partial = detail.partial == true
     d.chips = DetailData.chips(detail)
     d.facts = DetailData.facts(detail)
-    d.online = NetworkMgr:isConnected()
-    d.offline = context.stale == true or not d.online
+    d.offline = context.stale == true or catalog:isOffline()
     d.clock = datetime.secondsToHour(now, G_reader_settings:isTrue("twelve_hour_clock"))
 
     local path, state = catalog:thumbnailDisplay(detail)
@@ -620,6 +634,13 @@ function DetailData.build(catalog, context, now)
 
     d.read_path = catalog:detailReadPath(detail)
     d.on_device = d.read_path ~= nil
+    -- Without the server only a book that is here can be rated or marked, and
+    -- only as KOReader's own record of it can hold.
+    d.verdict_locked = d.offline and not d.on_device
+    d.status_locked = {}
+    for _i, id in ipairs(d.offline and DetailData.STATUSES or {}) do
+        if not catalog.offlineSettable(id) then d.status_locked[id] = true end
+    end
     local lfs = require("libs/libkoreader-lfs")
     d.usable, d.other = DetailData.files(detail, {
         opens = function(fmt) return CatalogUtil.isSupportedFormat(fmt) and true or false end,
@@ -669,7 +690,7 @@ function DetailData.build(catalog, context, now)
             time_short = fmtShort(journal.seconds / 60),
             days = journal.days,
             last_read = relativeDay(journal.last_read, now),
-            pace = per_hour and T(_("%1 pages an hour"), per_hour) or nil,
+            pace = per_hour and T(_.ngettext("1 page an hour", "%1 pages an hour", per_hour), per_hour) or nil,
             pace_short = per_hour and T(_("%1 p/h"), per_hour) or nil,
             path = DetailData.readingPath(journal, now, 120),
         }
@@ -691,7 +712,9 @@ function DetailData.build(catalog, context, now)
         on_device = d.on_device,
         status = d.status,
         pct = d.pct,
-        offline = not d.online,
+        offline = d.offline,
+        waiting = d.offline and catalog:isWaiting(detail.id),
+        files_unknown = d.offline and #(detail.files or {}) == 0 and detail.formats == nil,
         downloading = context.downloading,
     }, d.usable, d.other)
 

@@ -1,27 +1,31 @@
 import { computed, ref, watchEffect } from 'vue'
+import type { Library } from '@bookorbit/types'
 import { useLibraries } from './useLibraries'
 
 interface BookDestinationOptions {
   libraryId?: number | null
   folderId?: number | null
   defaultToFirstLibrary?: boolean
+  filterLibrary?: (library: Library) => boolean
 }
 
 export function useBookDestination(options: BookDestinationOptions = {}) {
   const source = useLibraries()
-  const libraries = computed(() => source.libraries.value.filter((library) => library.type === 'books'))
+  const { filterLibrary } = options
+  const libraries = filterLibrary ? computed(() => source.libraries.value.filter(filterLibrary)) : source.libraries
   const libraryId = ref<number | null>(options.libraryId ?? null)
   const folderId = ref<number | null>(options.folderId ?? null)
   const selectedLibrary = computed(() => libraries.value.find((library) => library.id === libraryId.value))
   const folders = computed(() => selectedLibrary.value?.folders ?? [])
   const selectedFolder = computed(() => folders.value.find((folder) => folder.id === folderId.value))
   const available = computed(() => source.loaded.value && !source.loading.value && !source.error.value)
-  const hasDestination = computed(() => available.value && !!selectedLibrary.value && !!selectedFolder.value)
+  const hasDestination = computed(() => available.value && !!selectedLibrary.value && !selectedLibrary.value.readOnly && !!selectedFolder.value)
 
   watchEffect(() => {
     if (!available.value) return
-    if (libraryId.value === null && (libraries.value.length === 1 || options.defaultToFirstLibrary)) {
-      libraryId.value = libraries.value[0]?.id ?? null
+    const writable = libraries.value.filter((library) => !library.readOnly)
+    if (libraryId.value === null && (writable.length === 1 || options.defaultToFirstLibrary)) {
+      libraryId.value = writable[0]?.id ?? null
     }
     if (folderId.value === null) folderId.value = folders.value[0]?.id ?? null
   })

@@ -30,7 +30,9 @@ function validDisplayPreferences(overrides: Partial<DisplayPreferences> = {}): D
     gridCardPrimaryLabel: 'hidden',
     gridCardSecondaryLabel: 'hidden',
     thumbnailClickAction: 'reader',
+    openHighlightsInPeek: false,
     placeholderCoverStyle: 'bauhaus',
+    formatBadgeStyle: 'primary',
     ...overrides,
   }
 }
@@ -73,14 +75,13 @@ describe('useDisplaySettingsSync', () => {
     const { apiMock, displaySettings, sync } = await loadModules()
     apiMock.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ settings: validDisplayPreferences({ bookCoverDisplayMode: 'natural-bottom', thumbnailClickAction: 'details' }) }),
+      json: async () => ({ settings: validDisplayPreferences({ bookCoverDisplayMode: 'natural-bottom' }) }),
     })
 
     await sync.loadDisplaySettingsFromServer()
 
     expect(apiMock).toHaveBeenCalledWith('/api/v1/user-preferences/display')
     expect(displaySettings.useDisplaySettings().bookCoverDisplayMode.value).toBe('natural-bottom')
-    expect(displaySettings.useDisplaySettings().thumbnailClickAction.value).toBe('details')
   })
 
   it('ignores missing or non-ok server display settings responses', async () => {
@@ -379,33 +380,70 @@ describe('useDisplaySettingsSync', () => {
     expect(s.gridCardSecondaryLabel.value).toBe('author')
   })
 
-  it('syncs thumbnailClickAction changes to the server', async () => {
+  it('no longer sends the retired thumbnail click setting to the server', async () => {
     vi.useFakeTimers()
     const { apiMock, displaySettings, sync } = await loadModules()
     apiMock.mockResolvedValue({ ok: true })
 
     sync.initDisplaySettingsSync()
-    displaySettings.useDisplaySettings().thumbnailClickAction.value = 'details'
+    displaySettings.useDisplaySettings().cardInfoMode.value = 'below-cover'
+    await vi.advanceTimersByTimeAsync(1500)
+
+    const body = String((apiMock.mock.calls.at(-1)?.[1] as { body?: string } | undefined)?.body)
+    expect(body).toContain('"cardInfoMode":"below-cover"')
+    expect(body).not.toContain('thumbnailClickAction')
+  })
+
+  it('syncs openHighlightsInPeek changes to the server', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    displaySettings.useDisplaySettings().openHighlightsInPeek.value = true
     await vi.advanceTimersByTimeAsync(1500)
 
     expect(apiMock).toHaveBeenCalledWith(
       '/api/v1/user-preferences/display',
       expect.objectContaining({
         method: 'PUT',
-        body: expect.stringContaining('"thumbnailClickAction":"details"'),
+        body: expect.stringContaining('"openHighlightsInPeek":true'),
       }),
     )
   })
 
-  it('loads thumbnailClickAction from the server', async () => {
+  it('loads openHighlightsInPeek from the server', async () => {
     const { apiMock, displaySettings, sync } = await loadModules()
     apiMock.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({ settings: validDisplayPreferences({ thumbnailClickAction: 'details' }) }),
+      json: async () => ({ settings: validDisplayPreferences({ openHighlightsInPeek: true }) }),
     })
 
     await sync.loadDisplaySettingsFromServer()
 
-    expect(displaySettings.useDisplaySettings().thumbnailClickAction.value).toBe('details')
+    expect(displaySettings.useDisplaySettings().openHighlightsInPeek.value).toBe(true)
+  })
+
+  it('loads and syncs the book card primary action', async () => {
+    vi.useFakeTimers()
+    const { apiMock, displaySettings, sync } = await loadModules()
+    apiMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ settings: validDisplayPreferences({ bookCardPrimaryAction: 'peek' }) }),
+    })
+    apiMock.mockResolvedValue({ ok: true })
+
+    sync.initDisplaySettingsSync()
+    await sync.loadDisplaySettingsFromServer()
+    const { bookCardPrimaryAction } = displaySettings.useDisplaySettings()
+    expect(bookCardPrimaryAction.value).toBe('peek')
+
+    bookCardPrimaryAction.value = 'read'
+    await vi.advanceTimersByTimeAsync(1500)
+
+    expect(apiMock).toHaveBeenLastCalledWith(
+      '/api/v1/user-preferences/display',
+      expect.objectContaining({ method: 'PUT', body: expect.stringContaining('"bookCardPrimaryAction":"read"') }),
+    )
   })
 })

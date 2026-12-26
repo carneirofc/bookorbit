@@ -2,6 +2,7 @@ import type { DisplayPreferences } from '@bookorbit/types'
 import { watch } from 'vue'
 import { toast } from 'vue-sonner'
 import { useAuth } from '@/features/auth/composables/useAuth'
+import { isPublicDemo } from '@/composables/usePublicDemo'
 import { api, getAccessToken } from '@/lib/api'
 import { applyDisplayPreferences, getDisplayPreferencesSnapshot, useDisplaySettings } from '@/composables/useDisplaySettings'
 
@@ -12,7 +13,7 @@ let pagehideRegistered = false
 
 function isSyncEnabled(): boolean {
   const { user } = useAuth()
-  return user.value?.settings?.syncThemePreferences === true
+  return user.value?.settings?.syncThemePreferences === true && !isPublicDemo()
 }
 
 function flushPendingSave(): void {
@@ -109,6 +110,7 @@ export function initDisplaySettingsSync(): void {
         settings.squareGridGap.value,
         settings.viewMode.value,
         settings.cardOverlays.value.join('\u0000'),
+        settings.formatBadgeStyle.value,
         settings.showJumpRails.value,
         settings.smartScopeFilterExpanded.value,
         settings.authorCoverSize.value,
@@ -126,7 +128,8 @@ export function initDisplaySettingsSync(): void {
         settings.gridCardPrimaryLabel.value,
         settings.gridCardSecondaryLabel.value,
         settings.cardInfoMode.value,
-        settings.thumbnailClickAction.value,
+        settings.bookCardPrimaryAction.value,
+        settings.openHighlightsInPeek.value,
         settings.placeholderCoverStyle.value,
       ] as const,
     () => {

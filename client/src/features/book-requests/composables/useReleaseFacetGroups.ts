@@ -2,7 +2,7 @@ import { computed, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { IndexerColor } from '@bookorbit/types'
 
-import { sourceChipClass } from '../sourceColors'
+import { sourceDotClass } from '../sourceColors'
 import type { ReleaseFilters } from './useReleaseFilters'
 
 export interface FacetOption {
@@ -10,7 +10,8 @@ export interface FacetOption {
   label: string
   count: number | null
   active: boolean
-  className?: string
+  /** The colour the operator gave a source, as a dot beside its name. */
+  dotClass?: string
   select: () => void
 }
 
@@ -75,6 +76,34 @@ export function useReleaseFacetGroups(filters: ReleaseFilters, colorByIndexer: R
       })
     }
 
+    if (filters.narratorFacets.value.length > 1) {
+      groups.push({
+        key: 'narrator',
+        label: t('bookRequests.releases.narrator'),
+        options: filters.narratorFacets.value.map((facet) => ({
+          id: `narrator-${facet.value}`,
+          label: facet.value,
+          count: facet.count,
+          active: filters.narrator.value === facet.value,
+          select: () => filters.selectNarrator(facet.value),
+        })),
+      })
+    }
+
+    if (filters.seriesFacets.value.length > 1) {
+      groups.push({
+        key: 'series',
+        label: t('bookRequests.releases.series'),
+        options: filters.seriesFacets.value.map((facet) => ({
+          id: `series-${facet.value}`,
+          label: facet.value,
+          count: facet.count,
+          active: filters.series.value === facet.value,
+          select: () => filters.selectSeries(facet.value),
+        })),
+      })
+    }
+
     if (filters.fileFacets.value.length > 1) {
       groups.push({
         key: 'files',
@@ -134,6 +163,26 @@ export function useReleaseFacetGroups(filters: ReleaseFilters, colorByIndexer: R
         select: filters.toggleHideVipOnly,
       })
     }
+    // Offered only where hiding them would leave something: a list that is all dramatizations is
+    // what the approver is choosing between, not something to filter away.
+    if (filters.abridgedCount.value > 0 && !filters.allAbridged.value) {
+      flagOptions.push({
+        id: 'flag-abridged',
+        label: t('bookRequests.releases.hideAbridged'),
+        count: filters.abridgedCount.value,
+        active: filters.hideAbridged.value,
+        select: filters.toggleHideAbridged,
+      })
+    }
+    if (filters.dramatizedCount.value > 0 && !filters.allDramatized.value) {
+      flagOptions.push({
+        id: 'flag-dramatized',
+        label: t('bookRequests.releases.hideDramatized'),
+        count: filters.dramatizedCount.value,
+        active: filters.hideDramatized.value,
+        select: filters.toggleHideDramatized,
+      })
+    }
     if (flagOptions.length > 0) {
       groups.push({ key: 'flags', label: t('bookRequests.releases.flags'), options: flagOptions })
     }
@@ -147,7 +196,7 @@ export function useReleaseFacetGroups(filters: ReleaseFilters, colorByIndexer: R
           label: facet.name,
           count: facet.count,
           active: filters.source.value === facet.indexerId,
-          className: sourceChipClass(colorByIndexer.value.get(facet.indexerId)),
+          dotClass: sourceDotClass(colorByIndexer.value.get(facet.indexerId)),
           select: () => filters.selectSource(facet.indexerId),
         })),
       })

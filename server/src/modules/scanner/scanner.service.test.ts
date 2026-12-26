@@ -1,6 +1,6 @@
 vi.mock('./lib/walk');
 vi.mock('./lib/hash');
-vi.mock('../../common/utils/fs-stability.utils', () => ({ waitForStability: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../../common/utils/fs-stability.utils', () => ({ waitForStability: vi.fn().mockResolvedValue(true) }));
 vi.mock('../../common/utils/path-identity.utils', () => ({ pathsReferToSameEntry: vi.fn() }));
 vi.mock('../reader/epub/epub-media-overlay-capability', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../reader/epub/epub-media-overlay-capability')>();
@@ -21,6 +21,7 @@ import type { MockedFunction } from 'vitest';
 import type { Dirent } from 'fs';
 import { readdir, stat } from 'fs/promises';
 
+import { LibraryOperationGate } from '../../common/services/library-operation-gate.service';
 import { SelfWriteRegistry } from '../../common/services/self-write-registry.service';
 import { ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED } from '../achievement/achievement-events.service';
 import { ScannerService } from './scanner.service';
@@ -81,7 +82,7 @@ function makeBookFile(overrides: Record<string, unknown> = {}) {
 }
 
 function makeRepo(overrides: Record<string, unknown> = {}) {
-  return {
+  const repo: Record<string, unknown> = {
     failAllRunningJobs: vi.fn().mockResolvedValue(undefined),
     findRecentScanJobs: vi.fn().mockResolvedValue([]),
     findLatestScanJobs: vi.fn().mockResolvedValue([]),
@@ -108,6 +109,9 @@ function makeRepo(overrides: Record<string, unknown> = {}) {
     updateBookFile: vi.fn().mockResolvedValue(makeBookFile()),
     findBookFileByAbsolutePath: vi.fn().mockResolvedValue(null),
     findBookFileByHash: vi.fn().mockResolvedValue(null),
+    // Says a file might be known elsewhere, so the per-file transfer lookups below decide.
+    hasBookFileWithAnyIno: vi.fn().mockResolvedValue(true),
+    hasBookFileWithAnyHash: vi.fn().mockResolvedValue(true),
     findBookFileWithContextByIno: vi.fn().mockResolvedValue(null),
     findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(null),
     findBookFileWithContextByHash: vi.fn().mockResolvedValue(null),
@@ -138,6 +142,10 @@ function makeRepo(overrides: Record<string, unknown> = {}) {
     clearDirScanState: vi.fn().mockResolvedValue(1),
     ...overrides,
   };
+  // Every library's folders, which a test sets up through the one library it scans.
+  repo.findAllLibraryRoots ??= vi.fn(async () => (await (repo.findLibraryFolders as () => Promise<unknown[]>)()) ?? []);
+  repo.findBooksToClaim ??= vi.fn().mockResolvedValue([]);
+  return repo;
 }
 
 const mockGateway = {
@@ -149,13 +157,16 @@ const mockGateway = {
   emitBooksAdded: vi.fn(),
   emitCoverRefreshed: vi.fn(),
   emitCoverRefreshProgress: vi.fn(),
+  hasLibraryListeners: vi.fn(() => true),
 };
 
 const mockMetadata = {
   extractAndSave: vi.fn().mockResolvedValue(undefined),
   extractAndSaveWithRegex: vi.fn().mockResolvedValue(undefined),
+  applyRegexMetadataRules: vi.fn().mockResolvedValue('unchanged'),
   refreshCoverForBook: vi.fn().mockResolvedValue(false),
   extractAudioFileDuration: vi.fn().mockResolvedValue(undefined),
+  measureAudioFile: vi.fn().mockResolvedValue(null),
   aggregateAudioDuration: vi.fn().mockResolvedValue(undefined),
   extractAudioChaptersAndNarrators: vi.fn().mockResolvedValue(undefined),
   extractMergedAudioChapters: vi.fn().mockResolvedValue(undefined),
@@ -172,6 +183,8 @@ function makeService(
   const achievementEvents = { emit: vi.fn() };
   const selfWriteRegistry = new SelfWriteRegistry();
   const regexMetadata = { evaluate: vi.fn() };
+  const libraryGate = new LibraryOperationGate();
+  const jobChanges = { notify: vi.fn() };
   const service = new ScannerService(
     repo as any,
     mockMetadata as any,
@@ -181,11 +194,13 @@ function makeService(
     selfWriteRegistry,
     coverStore as any,
     regexMetadata as any,
+    libraryGate,
+    jobChanges as any,
     autoFetchOrchestrator as any,
     achievementEvents as any,
     coverReconciler as any,
   );
-  return { service, jobStore, notificationService, achievementEvents, selfWriteRegistry, regexMetadata };
+  return { service, jobStore, notificationService, achievementEvents, selfWriteRegistry, regexMetadata, libraryGate, jobChanges };
 }
 
 /**
@@ -218,6 +233,7 @@ beforeEach(() => {
   mockPathsReferToSameEntry.mockResolvedValue(false);
   mockReaddir.mockResolvedValue([]);
   mockStat.mockResolvedValue({ isFile: () => true, ino: 2001n, size: 1024, mtime: new Date('2024-01-01') } as any);
+  mockMetadata.measureAudioFile.mockResolvedValue(null);
   delete (mockMetadata as Record<string, unknown>).extractAndSaveIfAvailable;
 });
 
@@ -284,6 +300,53 @@ describe('scan history', () => {
   });
 });
 
+describe('Jobs area changes', () => {
+  const stateChange = { type: 'library-scan', ownerId: null, state: true };
+  const progressChange = { type: 'library-scan', ownerId: null, state: false };
+
+  it('tells the Jobs area when a scan starts and when it completes', async () => {
+    const repo = makeRepo();
+    const done = awaitScan(repo);
+    const { service, jobChanges } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    await vi.waitFor(() => expect(jobChanges.notify).toHaveBeenCalledTimes(3));
+    expect(jobChanges.notify.mock.calls.map(([change]) => change)).toEqual([stateChange, stateChange, stateChange]);
+  });
+
+  it('reports a scan moving along as progress only, through the store throttle', async () => {
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate('/library/Author/Book', [makeFileStat()])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    const repo = makeRepo();
+    const done = awaitScan(repo);
+    const { service, jobChanges } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    await vi.waitFor(() => expect(jobChanges.notify).toHaveBeenLastCalledWith(stateChange));
+    expect(jobChanges.notify).toHaveBeenCalledWith(progressChange);
+  });
+
+  it('tells the Jobs area when a scan fails', async () => {
+    const repo = makeRepo({ findAllLibraryRoots: vi.fn().mockRejectedValue(new Error('roots unavailable')) });
+    const done = awaitScan(repo);
+    const { service, jobChanges } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    await vi.waitFor(() =>
+      expect(mockGateway.emitProgress).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed', errorMessage: 'roots unavailable' })),
+    );
+    expect(jobChanges.notify).toHaveBeenLastCalledWith(stateChange);
+    expect(jobChanges.notify).not.toHaveBeenCalledWith(progressChange);
+  });
+});
+
 describe('startScan — preconditions', () => {
   it('throws ConflictException when a scan is already running for the library', async () => {
     const repo = makeRepo();
@@ -308,11 +371,151 @@ describe('startScan — preconditions', () => {
     const result = await service.startScan(1, 'manual');
     expect(result).toHaveProperty('jobId', 100);
   });
+
+  it('refuses to start while another operation holds the library, and leaves that holder in place', async () => {
+    const repo = makeRepo();
+    const { service, libraryGate } = makeService(repo);
+    const releaseMove = libraryGate.tryAcquire(1, 'book_move')!;
+
+    await expect(service.startScan(1, 'manual')).rejects.toThrow(ConflictException);
+    expect(libraryGate.current(1)).toBe('book_move');
+    expect(repo.createScanJob).not.toHaveBeenCalled();
+
+    releaseMove();
+  });
+
+  it('holds the library for the whole scan and frees it when the scan finishes', async () => {
+    const repo = makeRepo();
+    const done = awaitScan(repo);
+    const { service, libraryGate } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    expect(libraryGate.current(1)).toBe('scan');
+
+    await done;
+    await vi.waitFor(() => expect(libraryGate.isHeld(1)).toBe(false));
+  });
+
+  it('frees the library when the scan fails to start after taking it', async () => {
+    const repo = makeRepo({ findLibraryFolders: vi.fn().mockResolvedValue([]) });
+    const { service, libraryGate } = makeService(repo);
+
+    await expect(service.startScan(1, 'manual')).rejects.toThrow(NotFoundException);
+    expect(libraryGate.isHeld(1)).toBe(false);
+  });
+});
+
+describe('library operation gate: deferred scans', () => {
+  it('defers a watcher full scan until the operation releases the library', async () => {
+    const repo = makeRepo();
+    const { service, libraryGate } = makeService(repo);
+    const startScanSpy = vi.spyOn(service, 'startScan').mockResolvedValue({ jobId: 1 });
+    const release = libraryGate.tryAcquire(1, 'book_merge')!;
+
+    service.startScanAsync(1);
+    service.startScanAsync(1);
+    expect(startScanSpy).not.toHaveBeenCalled();
+
+    release();
+    await vi.waitFor(() => expect(startScanSpy).toHaveBeenCalledTimes(1));
+  });
+
+  it('runs a targeted directory scan after a move, exactly once, instead of dropping it', async () => {
+    const repo = makeRepo();
+    const { service, libraryGate } = makeService(repo);
+    const scanDirectory = vi.spyOn(service as any, 'scanBookDirectory').mockResolvedValue(undefined);
+    const release = libraryGate.tryAcquire(1, 'book_move')!;
+
+    service.scanBookDirectoryAsync('/library/Book', 1);
+    service.scanBookDirectoryAsync('/library/Book', 1);
+    service.scanBookDirectoryAsync('/library/Other', 2);
+    await vi.waitFor(() => expect(scanDirectory).toHaveBeenCalledWith('/library/Other', 2));
+    expect(scanDirectory).not.toHaveBeenCalledWith('/library/Book', 1);
+
+    release();
+    await vi.waitFor(() => expect(scanDirectory).toHaveBeenCalledWith('/library/Book', 1));
+    expect(scanDirectory.mock.calls.filter(([path]) => path === '/library/Book')).toHaveLength(1);
+  });
+
+  it('does not defer targeted scans behind a full scan, which keeps its own skip rule', async () => {
+    const repo = makeRepo();
+    const { service, libraryGate } = makeService(repo);
+    const scanDirectory = vi.spyOn(service as any, 'scanBookDirectory').mockResolvedValue(undefined);
+    const release = libraryGate.tryAcquire(1, 'scan')!;
+
+    service.scanBookDirectoryAsync('/library/Book', 1);
+    await vi.waitFor(() => expect(scanDirectory).toHaveBeenCalledWith('/library/Book', 1));
+
+    release();
+  });
 });
 
 // ── Missing book detection ────────────────────────────────────────────────────
 
 describe('missing book detection', () => {
+  it.each([
+    ['book_per_folder', 'EIO'],
+    ['book_per_file', 'ETIMEDOUT'],
+  ])('skips reconciliation for a failed %s walk (%s) and scans the next folder', async (organizationMode, code) => {
+    const walk = await vi.importActual<typeof import('./lib/walk')>('./lib/walk');
+    mockFindCandidates.mockImplementation(walk.findBookCandidates);
+    mockFindLooseCandidates.mockImplementation(walk.findLooseFileCandidates);
+    const entry = { name: 'book.epub', isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false } as Dirent;
+    mockReaddir.mockResolvedValueOnce([entry]);
+    const file = makeBookFile({ absolutePath: '/library/book.epub', relPath: 'book.epub' });
+    const book = { id: file.bookId, folderPath: file.absolutePath, status: 'present' };
+    mockStat.mockRejectedValue(Object.assign(new Error(code), { code }));
+    const repo = makeRepo({
+      findLibrarySettings: vi.fn().mockResolvedValue({ organizationMode, readOnly: true }),
+      findLibraryFolders: vi.fn().mockResolvedValue([
+        { id: 1, libraryId: 1, path: '/library' },
+        { id: 2, libraryId: 1, path: '/other' },
+      ]),
+      findBooksByLibraryFolder: vi.fn((id: number) => Promise.resolve(id === 1 ? [book] : [])),
+      findBookFilesByLibraryFolder: vi.fn((id: number) => Promise.resolve(id === 1 ? [file] : [])),
+      findBookFilesByBookIds: vi.fn().mockResolvedValue([file]),
+    });
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(mockStat).toHaveBeenCalledWith(file.absolutePath, { bigint: true });
+    expect(repo.markBooksAsMissing).not.toHaveBeenCalled();
+    expect(repo.findBooksByLibraryFolder).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mockGateway.emitBookMissing).not.toHaveBeenCalled();
+    expect(repo.completeScanJob).toHaveBeenCalledWith(100, expect.objectContaining({ missingCount: 0 }));
+  });
+
+  it.each(['EIO', 'ETIMEDOUT', 'EACCES'])('keeps a book when one content file returns %s while marking confirmed losses', async (code) => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([
+        { id: 5, folderPath: '/library/Book', status: 'present' },
+        { id: 6, folderPath: '/library/Gone', status: 'present' },
+      ]),
+      findBookFilesByBookIds: vi
+        .fn()
+        .mockResolvedValue([
+          makeBookFile({ id: 10, bookId: 5, absolutePath: '/library/Book/book.epub' }),
+          makeBookFile({ id: 11, bookId: 5, absolutePath: '/library/Book/book.pdf' }),
+          makeBookFile({ id: 12, bookId: 6, absolutePath: '/library/Gone/book.epub' }),
+        ]),
+    });
+    mockStat.mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    mockStat.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+    mockStat.mockRejectedValueOnce(Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' }));
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.markBooksAsMissing).toHaveBeenCalledExactlyOnceWith([6]);
+    expect(mockGateway.emitBookMissing).toHaveBeenCalledExactlyOnceWith({ libraryId: 1, bookIds: [6] });
+    expect(repo.completeScanJob).toHaveBeenCalledWith(100, expect.objectContaining({ missingCount: 1 }));
+  });
+
   it('marks books as missing when they are in the DB but not found in candidates', async () => {
     const repo = makeRepo({
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([
@@ -409,6 +612,105 @@ describe('missing book detection', () => {
     await done;
 
     expect(repo.markBooksAsMissing).toHaveBeenCalledWith([5]);
+  });
+});
+
+describe('folders the walk could not read', () => {
+  const bookPath = '/library/Author/Audiobook';
+  const book = { id: 5, libraryId: 1, libraryFolderId: 1, folderPath: bookPath, status: 'present' };
+  const discOneTrack = makeBookFile({
+    id: 10,
+    bookId: 5,
+    absolutePath: `${bookPath}/CD 1/01.mp3`,
+    relPath: 'Author/Audiobook/CD 1/01.mp3',
+    ino: 5010n,
+    format: 'mp3',
+  });
+  const discTwoTrack = makeBookFile({
+    id: 11,
+    bookId: 5,
+    absolutePath: `${bookPath}/CD 2/01.mp3`,
+    relPath: 'Author/Audiobook/CD 2/01.mp3',
+    ino: 5011n,
+    format: 'mp3',
+  });
+  const discTwoTrackGone = makeBookFile({
+    id: 12,
+    bookId: 5,
+    absolutePath: `${bookPath}/CD 2/02.mp3`,
+    relPath: 'Author/Audiobook/CD 2/02.mp3',
+    ino: 5012n,
+    format: 'mp3',
+  });
+  const discTwoTrackOnDisk = makeFileStat({
+    absolutePath: discTwoTrack.absolutePath,
+    relPath: discTwoTrack.relPath,
+    ino: discTwoTrack.ino,
+    format: 'mp3',
+    role: 'content',
+  });
+
+  it('keeps the files of a partly read book that sit under an unreadable folder', async () => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([book]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([discOneTrack, discTwoTrack, discTwoTrackGone]),
+    });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate(bookPath, [discTwoTrackOnDisk])],
+      skippedDirs: new Set([`${bookPath}/CD 1`]),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.deleteBookFile).toHaveBeenCalledTimes(1);
+    expect(repo.deleteBookFile).toHaveBeenCalledWith(discTwoTrackGone.id);
+    expect(repo.markBooksAsMissing).not.toHaveBeenCalled();
+  });
+
+  it('does not mark a book missing when every folder holding its files could not be read', async () => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([book]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([discOneTrack, discTwoTrack]),
+      findBookFilesByBookIds: vi.fn().mockResolvedValue([discOneTrack, discTwoTrack]),
+    });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [],
+      skippedDirs: new Set([`${bookPath}/CD 1`, `${bookPath}/CD 2`]),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    mockStat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.markBooksAsMissing).not.toHaveBeenCalled();
+  });
+
+  it('keeps those files when a targeted directory scan reads the book only in part', async () => {
+    mockBuildSingleCandidate.mockResolvedValue(null);
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate(bookPath, [discTwoTrackOnDisk])],
+      skippedDirs: new Set([`${bookPath}/CD 1`]),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    const repo = makeRepo({
+      findBooksByFolderPath: vi.fn().mockResolvedValue([book]),
+      findBookFilesByBookIds: vi.fn().mockResolvedValue([discOneTrack, discTwoTrack]),
+    });
+    const { service } = makeService(repo);
+
+    await (service as any).scanBookDirectory('/library/Author', 1);
+
+    expect(repo.deleteBookFile).not.toHaveBeenCalled();
   });
 });
 
@@ -678,7 +980,7 @@ describe('excludePatterns', () => {
     await service.startScan(1, 'manual');
     await done;
 
-    expect(mockFindCandidates).toHaveBeenCalledWith('/library', ['#recycle', '*.bak'], expect.any(Function), undefined);
+    expect(mockFindCandidates).toHaveBeenCalledWith('/library', ['#recycle', '*.bak'], expect.any(Function), undefined, new Set());
   });
 });
 
@@ -793,6 +1095,52 @@ describe('genuinely new primary file', () => {
 
     expect(order).toEqual(['extract', 'promote', 'schedule']);
     expect(autoFetchOrchestrator.scheduleImportedBooksIfEligible).toHaveBeenCalledWith(1, [1]);
+  });
+
+  it('registers books one at a time in discovery order but reads several at once', async () => {
+    const folders = Array.from({ length: 6 }, (_, index) => `/library/Author/Book ${index + 1}`);
+    const candidates = folders.map((folderPath, index) =>
+      makeCandidate(folderPath, [
+        makeFileStat({ absolutePath: `${folderPath}/book.epub`, relPath: `Author/Book ${index + 1}/book.epub`, ino: BigInt(2001 + index) }),
+      ]),
+    );
+    mockFindCandidates.mockResolvedValue({ candidates, skippedDirs: new Set(), unchangedDirs: new Set(), dirMtimes: new Map() });
+
+    const registered: number[] = [];
+    let registering = 0;
+    let reading = 0;
+    let peakReading = 0;
+    let nextFileId = 500;
+    const repo = makeRepo({
+      createBook: vi.fn().mockImplementation(async ({ folderPath }: { folderPath: string }) => {
+        registering++;
+        expect(registering).toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        registering--;
+        const id = folders.indexOf(folderPath) + 1;
+        registered.push(id);
+        return { id, status: 'processing', libraryFolderId: 1, folderPath, libraryId: 1 };
+      }),
+      createBookFile: vi.fn().mockImplementation((data: Record<string, unknown>) => Promise.resolve(makeBookFile({ ...data, id: nextFileId++ }))),
+    });
+    // Earlier books read slower, so reads finish in the reverse of discovery order.
+    mockMetadata.extractAndSave.mockImplementation(async (bookId: number) => {
+      reading++;
+      peakReading = Math.max(peakReading, reading);
+      await new Promise((resolve) => setTimeout(resolve, (7 - bookId) * 5));
+      reading--;
+    });
+    const autoFetchOrchestrator = { scheduleImportedBooksIfEligible: vi.fn().mockResolvedValue(6) };
+    const done = awaitScan(repo);
+    const { service } = makeService(repo, autoFetchOrchestrator);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(registered).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(peakReading).toBe(4);
+    expect(repo.promoteProcessingBookToPresent).toHaveBeenCalledTimes(6);
+    expect(autoFetchOrchestrator.scheduleImportedBooksIfEligible).toHaveBeenCalledWith(1, [1, 2, 3, 4, 5, 6]);
   });
 
   it('does not extract metadata for non-primary files', async () => {
@@ -1533,6 +1881,87 @@ describe('file identity resolution', () => {
     expect(repo.createBookFile).toHaveBeenCalledWith(expect.objectContaining({ absolutePath: newFile.absolutePath, ino: newFile.ino }));
   });
 
+  describe('a file renamed in place whose book kept its old key', () => {
+    const perFileSettings = {
+      allowedFormats: [],
+      formatPriority: DEFAULT_FORMAT_PRIORITY,
+      metadataPrecedence: ['embedded'],
+      excludePatterns: [],
+      organizationMode: 'book_per_file',
+    };
+
+    function staleKeyRepo(oldKey: string, newPath: string, settings?: typeof perFileSettings) {
+      const recorded = makeBookFile({ id: 21, bookId: 10, absolutePath: newPath, relPath: newPath.slice('/library/'.length), ino: 5001n });
+      return makeRepo({
+        ...(settings ? { findLibrarySettings: vi.fn().mockResolvedValue(settings) } : {}),
+        findBooksByLibraryFolder: vi.fn().mockResolvedValue([{ id: 10, libraryId: 1, libraryFolderId: 1, folderPath: oldKey, status: 'present' }]),
+        findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([recorded]),
+      });
+    }
+
+    it('re-keys the book in a book-per-file library instead of importing the file again', async () => {
+      const newPath = '/library/Author/New Name.epub';
+      const repo = staleKeyRepo('/library/Author/Old Name.epub', newPath, perFileSettings);
+      mockFindLooseCandidates.mockResolvedValue({
+        candidates: [makeCandidate(newPath, [makeFileStat({ absolutePath: newPath, relPath: 'Author/New Name.epub', ino: 5001n })])],
+        skippedDirs: new Set(),
+        unchangedDirs: new Set(),
+        dirMtimes: new Map(),
+      });
+      mockStat.mockRejectedValue(Object.assign(new Error('not found'), { code: 'ENOENT' }));
+
+      const done = awaitScan(repo);
+      const { service } = makeService(repo);
+      await service.startScan(1, 'manual');
+      await done;
+
+      expect(repo.updateBookFolderPath).toHaveBeenCalledWith(10, newPath);
+      expect(repo.createBook).not.toHaveBeenCalled();
+      expect(repo.markBooksAsMissing).not.toHaveBeenCalled();
+    });
+
+    it('re-keys a loose book at the root of a book-per-folder library', async () => {
+      const newPath = '/library/New Name.epub';
+      const repo = staleKeyRepo('/library/Old Name.epub', newPath);
+      mockFindCandidates.mockResolvedValue({
+        candidates: [makeCandidate(newPath, [makeFileStat({ absolutePath: newPath, relPath: 'New Name.epub', ino: 5001n })])],
+        skippedDirs: new Set(),
+        unchangedDirs: new Set(),
+        dirMtimes: new Map(),
+      });
+      mockStat.mockRejectedValue(Object.assign(new Error('not found'), { code: 'ENOENT' }));
+
+      const done = awaitScan(repo);
+      const { service } = makeService(repo);
+      await service.startScan(1, 'manual');
+      await done;
+
+      expect(repo.updateBookFolderPath).toHaveBeenCalledWith(10, newPath);
+      expect(repo.createBook).not.toHaveBeenCalled();
+      expect(repo.markBooksAsMissing).not.toHaveBeenCalled();
+    });
+
+    it('leaves the book alone while its key still exists on disk', async () => {
+      const newPath = '/library/Author/New Name.epub';
+      const repo = staleKeyRepo('/library/Author/Old Name.epub', newPath, perFileSettings);
+      mockFindLooseCandidates.mockResolvedValue({
+        candidates: [makeCandidate(newPath, [makeFileStat({ absolutePath: newPath, relPath: 'Author/New Name.epub', ino: 5001n })])],
+        skippedDirs: new Set(),
+        unchangedDirs: new Set(),
+        dirMtimes: new Map(),
+      });
+      mockStat.mockResolvedValue({ isFile: () => true } as any);
+
+      const done = awaitScan(repo);
+      const { service } = makeService(repo);
+      await service.startScan(1, 'manual');
+      await done;
+
+      expect(repo.updateBookFolderPath).not.toHaveBeenCalled();
+      expect(repo.createBook).toHaveBeenCalledWith(expect.objectContaining({ folderPath: newPath }));
+    });
+  });
+
   it('gracefully skips a file that disappears during fingerprinting (ENOENT) — scan still completes', async () => {
     const fileStat = makeFileStat({ ino: 7777n }); // different ino so inode match fails
     mockFindCandidates.mockResolvedValue({
@@ -1652,6 +2081,34 @@ describe('format priority', () => {
 
     expect(repo.updateBookPrimaryFile).toHaveBeenCalledWith(1, 12);
   });
+
+  it('keeps the current primary when another file of the same format is listed first', async () => {
+    const merged = makeFileStat({ absolutePath: '/library/Book/a-merged-copy.epub', relPath: 'Book/a-merged-copy.epub', ino: 21n });
+    const current = makeFileStat({ absolutePath: '/library/Book/book.epub', relPath: 'Book/book.epub', ino: 22n });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate('/library/Book', [merged, current])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([{ id: 1, status: 'present', folderPath: '/library/Book', primaryFileId: 22 }]),
+      findBookFilesByLibraryFolder: vi
+        .fn()
+        .mockResolvedValue([
+          makeBookFile({ id: 21, absolutePath: merged.absolutePath, relPath: merged.relPath, ino: merged.ino }),
+          makeBookFile({ id: 22, absolutePath: current.absolutePath, relPath: current.relPath, ino: current.ino, sortOrder: 1 }),
+        ]),
+    });
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.updateBookPrimaryFile).toHaveBeenCalledWith(1, 22);
+  });
 });
 
 // ── allowedFormats filtering ──────────────────────────────────────────────────
@@ -1709,7 +2166,7 @@ describe('audio multi-file audiobook', () => {
     expect(mockMetadata.extractAndSave).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-01.mp3', 'mp3');
   });
 
-  it('calls extractAudioFileDuration for ALL new audio files including the winner', async () => {
+  it('calls measureAudioFile for ALL new audio files including the winner', async () => {
     const file1 = makeFileStat({ absolutePath: '/library/Book/chapter-01.mp3', relPath: 'Book/chapter-01.mp3' });
     const file2 = makeFileStat({ absolutePath: '/library/Book/chapter-02.mp3', relPath: 'Book/chapter-02.mp3', ino: 1002n });
     const file3 = makeFileStat({ absolutePath: '/library/Book/chapter-03.mp3', relPath: 'Book/chapter-03.mp3', ino: 1003n });
@@ -1724,10 +2181,10 @@ describe('audio multi-file audiobook', () => {
 
     // All 3 files including the first (winner) must get per-file duration so
     // aggregateAudioDuration can sum them all correctly.
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledTimes(3);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-01.mp3');
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-02.mp3');
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-03.mp3');
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledTimes(3);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-01.mp3');
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-02.mp3');
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), '/library/Book/chapter-03.mp3');
   });
 
   it('calls aggregateAudioDuration after processing audio files', async () => {
@@ -1745,7 +2202,7 @@ describe('audio multi-file audiobook', () => {
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
-  it('calls extractAudioFileDuration once and aggregates for a single-file m4b', async () => {
+  it('calls measureAudioFile once and aggregates for a single-file m4b', async () => {
     const file1 = makeFileStat({ absolutePath: '/library/Book/book.m4b', relPath: 'Book/book.m4b' });
     const candidate = makeCandidate('/library/Book', [file1]);
     mockFindCandidates.mockResolvedValue({ candidates: [candidate], skippedDirs: new Set(), unchangedDirs: new Set(), dirMtimes: new Map() });
@@ -1757,8 +2214,8 @@ describe('audio multi-file audiobook', () => {
     await done;
 
     expect(mockMetadata.extractAndSave).toHaveBeenCalledWith(expect.any(Number), '/library/Book/book.m4b', 'm4b');
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledTimes(1);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), '/library/Book/book.m4b');
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledTimes(1);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), '/library/Book/book.m4b');
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
@@ -1791,7 +2248,37 @@ describe('audio multi-file audiobook', () => {
     expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(
       expect.any(Number),
       ['/library/Book/Book - 01.m4b', '/library/Book/Book - 02.m4b', '/library/Book/Book - 10.m4b'],
-      { filesChanged: true },
+      { filesChanged: true, probes: expect.any(Map) },
+    );
+  });
+
+  it('hands the chapter merge what each duration probe read, so no file is probed twice', async () => {
+    const file1 = makeFileStat({ absolutePath: '/library/Book/01.mp3', relPath: 'Book/01.mp3', format: 'mp3', role: 'content' });
+    const file2 = makeFileStat({ absolutePath: '/library/Book/02.mp3', relPath: 'Book/02.mp3', ino: 1002n, format: 'mp3', role: 'content' });
+    const unreadable = makeFileStat({ absolutePath: '/library/Book/03.mp3', relPath: 'Book/03.mp3', ino: 1003n, format: 'mp3', role: 'content' });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate('/library/Book', [file1, file2, unreadable])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    const probeFor = (absolutePath: string) => ({ durationSeconds: 60, durationMs: 60_000, chapters: [{ title: absolutePath, startMs: 0 }] });
+    mockMetadata.measureAudioFile.mockImplementation((_bookId: number, absolutePath: string) =>
+      Promise.resolve(absolutePath === unreadable.absolutePath ? null : probeFor(absolutePath)),
+    );
+
+    const repo = makeRepo();
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    const [, , options] = mockMetadata.extractMergedAudioChapters.mock.calls[0]!;
+    expect(options.probes).toEqual(
+      new Map([
+        [file1.absolutePath, probeFor(file1.absolutePath)],
+        [file2.absolutePath, probeFor(file2.absolutePath)],
+      ]),
     );
   });
 
@@ -1819,6 +2306,7 @@ describe('audio multi-file audiobook', () => {
     expect(mockMetadata.extractAndSave).toHaveBeenCalledWith(expect.any(Number), '/library/Book/01.mp3', 'mp3');
     expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(expect.any(Number), ['/library/Book/01.mp3', '/library/Book/02.mp3'], {
       filesChanged: true,
+      probes: expect.any(Map),
     });
   });
 
@@ -1852,6 +2340,7 @@ describe('audio multi-file audiobook', () => {
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
     expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(expect.any(Number), ['/library/Book/01.m4b', '/library/Book/02.m4b'], {
       filesChanged: false,
+      probes: expect.any(Map),
     });
   });
 
@@ -2062,7 +2551,7 @@ describe('audio multi-file audiobook', () => {
       // 120 s was 20 s into CD 2/01, which now follows both CD 1 tracks.
       expect(remap(120)).toBe(420);
       expect(percentageAt(21, 20)).toBe(42);
-      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: true });
+      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: true, probes: expect.any(Map) });
     });
 
     it('leaves positions alone when the order did not change', async () => {
@@ -2085,7 +2574,7 @@ describe('audio multi-file audiobook', () => {
       await scan(repo);
 
       expect(repo.remapAudioPositions).not.toHaveBeenCalled();
-      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: false });
+      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: false, probes: expect.any(Map) });
     });
 
     it('leaves positions alone when a track is new, because they cannot be placed', async () => {
@@ -2114,14 +2603,14 @@ describe('audio multi-file audiobook', () => {
       await scan(repo);
 
       expect(repo.remapAudioPositions).not.toHaveBeenCalled();
-      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: true });
+      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: true, probes: expect.any(Map) });
     });
 
     it('still rebuilds chapters when remapping positions fails', async () => {
       const repo = reorderRepo({ remapAudioPositions: vi.fn().mockRejectedValue(new Error('deadlock detected')) });
       await scan(repo);
 
-      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: true });
+      expect(mockMetadata.extractMergedAudioChapters).toHaveBeenCalledWith(1, pathOrder, { filesChanged: true, probes: expect.any(Map) });
     });
   });
 
@@ -2241,9 +2730,9 @@ describe('audio multi-file audiobook', () => {
     await service.startScan(1, 'manual');
     await done;
 
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledTimes(2);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), mp3a.absolutePath);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), mp3b.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledTimes(2);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), mp3a.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), mp3b.absolutePath);
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
@@ -2261,8 +2750,8 @@ describe('audio multi-file audiobook', () => {
 
     expect(mockMetadata.extractAndSave).toHaveBeenCalledTimes(1);
     expect(mockMetadata.extractAndSave).toHaveBeenCalledWith(expect.any(Number), mp3a.absolutePath, 'mp3');
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), mp3a.absolutePath);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), mp3b.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), mp3a.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), mp3b.absolutePath);
   });
 });
 
@@ -2329,7 +2818,7 @@ describe('multi-format metadata source routing', () => {
     await service.startScan(1, 'manual');
     await done;
 
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath);
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
@@ -2357,7 +2846,7 @@ describe('multi-format metadata source routing', () => {
     expect(mockMetadata.extractAudioChaptersAndNarrators).toHaveBeenCalledTimes(1);
     expect(mockMetadata.extractAudioChaptersAndNarrators).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath, 'm4b');
     // per-file duration + aggregate
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath);
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
@@ -2385,9 +2874,9 @@ describe('multi-format metadata source routing', () => {
     expect(mockMetadata.extractAudioChaptersAndNarrators).toHaveBeenCalledTimes(1);
     expect(mockMetadata.extractAudioChaptersAndNarrators).toHaveBeenCalledWith(expect.any(Number), m4b1.absolutePath, 'm4b');
     // per-file duration for both m4b files
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledTimes(2);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), m4b1.absolutePath);
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), m4b2.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledTimes(2);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), m4b1.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), m4b2.absolutePath);
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
@@ -2480,7 +2969,7 @@ describe('incremental scan — no re-extraction on unchanged winner', () => {
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
     // epub is not audio — no audio extraction either
     expect(mockMetadata.extractAudioChaptersAndNarrators).not.toHaveBeenCalled();
-    expect(mockMetadata.extractAudioFileDuration).not.toHaveBeenCalled();
+    expect(mockMetadata.measureAudioFile).not.toHaveBeenCalled();
     expect(mockMetadata.aggregateAudioDuration).not.toHaveBeenCalled();
   });
 
@@ -2511,7 +3000,7 @@ describe('incremental scan — no re-extraction on unchanged winner', () => {
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
     // m4b is new audio and winner is not audio — extract audio-specific fields
     expect(mockMetadata.extractAudioChaptersAndNarrators).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath, 'm4b');
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(expect.any(Number), m4b.absolutePath);
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(expect.any(Number));
   });
 
@@ -2562,8 +3051,8 @@ describe('incremental scan — no re-extraction on unchanged winner', () => {
     await service.startScan(1, 'manual');
     await done;
 
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledOnce();
-    expect(mockMetadata.extractAudioFileDuration).toHaveBeenCalledWith(1, m4b.absolutePath);
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledOnce();
+    expect(mockMetadata.measureAudioFile).toHaveBeenCalledWith(1, m4b.absolutePath);
     expect(mockMetadata.aggregateAudioDuration).toHaveBeenCalledWith(1);
   });
 
@@ -2748,6 +3237,207 @@ describe('missing book restoration', () => {
 });
 
 describe('cross-library transfer', () => {
+  it('creates a destination book when only some tracks moved out of an existing source book', async () => {
+    const movedTrack = makeFileStat({
+      absolutePath: '/library/Topic/moved.mp3',
+      relPath: 'Topic/moved.mp3',
+      ino: 4242n,
+      format: 'mp3',
+    });
+    const remainingTrack = makeFileStat({
+      absolutePath: '/library/Source/remaining.mp3',
+      relPath: 'Source/remaining.mp3',
+      ino: 4343n,
+      format: 'mp3',
+    });
+    const oldMovedTrack = makeBookFile({
+      id: 500,
+      bookId: 42,
+      absolutePath: '/library/Source/moved.mp3',
+      relPath: 'Source/moved.mp3',
+      ino: 4242n,
+      format: 'mp3',
+    });
+    const oldRemainingTrack = makeBookFile({
+      id: 501,
+      bookId: 42,
+      absolutePath: remainingTrack.absolutePath,
+      relPath: remainingTrack.relPath,
+      ino: remainingTrack.ino,
+      format: 'mp3',
+    });
+
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi
+        .fn()
+        .mockResolvedValue([{ id: 42, libraryId: 1, libraryFolderId: 1, folderPath: '/library/Source', status: 'present' }]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([oldMovedTrack, oldRemainingTrack]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([oldMovedTrack, oldRemainingTrack]),
+      findBookFileWithContextByIno: vi.fn().mockResolvedValue({
+        file: oldMovedTrack,
+        libraryId: 1,
+        bookStatus: 'present',
+        folderPath: '/library/Source',
+        libraryFolderPath: '/library',
+      }),
+      createBook: vi.fn().mockResolvedValue({
+        id: 99,
+        libraryId: 1,
+        libraryFolderId: 1,
+        folderPath: '/library/Topic',
+        status: 'processing',
+      }),
+    });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate('/library/Topic', [movedTrack]), makeCandidate('/library/Source', [remainingTrack])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    mockStat.mockImplementation((path) => {
+      if (String(path) === oldMovedTrack.absolutePath) {
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      }
+      return Promise.resolve({ isFile: () => true, ino: 4343n, size: 1024, mtime: new Date('2024-01-01') } as any);
+    });
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
+    expect(repo.createBook).toHaveBeenCalledWith(expect.objectContaining({ folderPath: '/library/Topic' }));
+    expect(repo.updateBookFile).toHaveBeenCalledWith(
+      500,
+      expect.objectContaining({
+        bookId: 99,
+        absolutePath: '/library/Topic/moved.mp3',
+        relPath: 'Topic/moved.mp3',
+      }),
+    );
+  });
+
+  it('does not transfer a partially moved source book through the hash fallback', async () => {
+    const movedTrack = makeFileStat({
+      absolutePath: '/library/Topic/moved.mp3',
+      relPath: 'Topic/moved.mp3',
+      ino: 9999n,
+      format: 'mp3',
+    });
+    const oldMovedTrack = makeBookFile({
+      id: 500,
+      bookId: 42,
+      absolutePath: '/library/Source/moved.mp3',
+      relPath: 'Source/moved.mp3',
+      ino: 4242n,
+      fileHash: 'transfer-hash',
+      format: 'mp3',
+    });
+    const remainingTrack = makeBookFile({
+      id: 501,
+      bookId: 42,
+      absolutePath: '/library/Source/remaining.mp3',
+      relPath: 'Source/remaining.mp3',
+      ino: 4343n,
+      format: 'mp3',
+    });
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi
+        .fn()
+        .mockResolvedValue([{ id: 42, libraryId: 1, libraryFolderId: 1, folderPath: '/library/Source', status: 'present' }]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([oldMovedTrack, remainingTrack]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([oldMovedTrack, remainingTrack]),
+      findBookFileWithContextByHash: vi.fn().mockResolvedValue({
+        file: oldMovedTrack,
+        libraryId: 1,
+        bookStatus: 'present',
+        folderPath: '/library/Source',
+        libraryFolderPath: '/library',
+      }),
+      findBookFileByHash: vi.fn().mockResolvedValue(oldMovedTrack),
+      createBook: vi.fn().mockResolvedValue({
+        id: 99,
+        libraryId: 1,
+        libraryFolderId: 1,
+        folderPath: '/library/Topic',
+        status: 'processing',
+      }),
+    });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [
+        makeCandidate('/library/Topic', [movedTrack]),
+        makeCandidate('/library/Source', [
+          makeFileStat({
+            absolutePath: remainingTrack.absolutePath,
+            relPath: remainingTrack.relPath,
+            ino: remainingTrack.ino,
+            format: 'mp3',
+          }),
+        ]),
+      ],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    mockFingerprint.mockResolvedValue('transfer-hash');
+    mockStat.mockImplementation((path) => {
+      if (String(path) === oldMovedTrack.absolutePath) {
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      }
+      return Promise.resolve({ isFile: () => true, ino: 4343n, size: 1024, mtime: new Date('2024-01-01') } as any);
+    });
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
+    expect(repo.createBook).toHaveBeenCalledWith(expect.objectContaining({ folderPath: '/library/Topic' }));
+  });
+
+  it('does not transfer a source book when its old content cannot be checked', async () => {
+    const destinationFile = makeFileStat({
+      absolutePath: '/dest/Inbox/book.epub',
+      relPath: 'Inbox/book.epub',
+      ino: 4343n,
+    });
+    const sourceFile = makeBookFile({
+      id: 510,
+      bookId: 55,
+      libraryFolderId: 10,
+      absolutePath: '/source/Book/book.epub',
+      relPath: 'Book/book.epub',
+      ino: 4343n,
+    });
+    const repo = makeRepo({
+      findLibraryFolders: vi.fn().mockResolvedValue([{ id: 22, path: '/dest', libraryId: 2 }]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
+      findBookFileWithContextByIno: vi.fn().mockResolvedValue({
+        file: sourceFile,
+        libraryId: 1,
+        bookStatus: 'present',
+        folderPath: '/source/Book',
+        libraryFolderPath: '/source',
+      }),
+    });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate('/dest/Inbox', [destinationFile])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    mockStat.mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(2, 'manual');
+    await done;
+
+    expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
+  });
+
   it('transfers a missing source book into the destination library via inode match', async () => {
     const destinationFile = makeFileStat({
       absolutePath: '/dest/Inbox/book.epub',
@@ -2768,6 +3458,7 @@ describe('cross-library transfer', () => {
       findLibraryFolders: vi.fn().mockResolvedValue([{ id: 20, path: '/dest', libraryId: 2 }]),
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([]),
       findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
       findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue({
         file: sourceFile,
         libraryId: 1,
@@ -2878,6 +3569,7 @@ describe('cross-library transfer', () => {
       findLibraryFolders: vi.fn().mockResolvedValue([{ id: 22, path: '/dest', libraryId: 2 }]),
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([]),
       findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
       findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(null),
       findBookFileWithContextByIno: vi.fn().mockResolvedValue({
         file: sourceFile,
@@ -2937,6 +3629,7 @@ describe('cross-library transfer', () => {
       findLibraryFolders: vi.fn().mockResolvedValue([{ id: 22, path: '/dest', libraryId: 2 }]),
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([]),
       findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
       findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(null),
       findBookFileWithContextByIno: vi.fn().mockResolvedValue({
         file: sourceFile,
@@ -2988,6 +3681,7 @@ describe('cross-library transfer', () => {
       findLibraryFolders: vi.fn().mockResolvedValue([{ id: 21, path: '/dest', libraryId: 3 }]),
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([]),
       findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
       findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(null),
       findMissingBookFileWithContextByHash: vi.fn().mockResolvedValue({
         file: sourceFile,
@@ -3054,6 +3748,7 @@ describe('cross-library transfer', () => {
       findLibraryFolders: vi.fn().mockResolvedValue([{ id: 20, path: '/dest', libraryId: 2 }]),
       findBooksByLibraryFolder: vi.fn().mockResolvedValue([]),
       findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
       findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue({
         file: sourceFile,
         libraryId: 1,
@@ -3138,6 +3833,101 @@ describe('cross-library transfer', () => {
 
     expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
     expect(repo.createBook).not.toHaveBeenCalled();
+  });
+});
+
+// ── A reused inode ──────────────────────────────────────────────────────────
+// Linux gives a deleted file's inode to the next file created, so an inode match alone proves no move.
+
+describe('a new file that only reuses a deleted inode', () => {
+  const deletedPath = '/library/Author/Deleted/deleted.epub';
+  const addedPath = '/library/Author/Added/added.epub';
+  const added = (overrides: Partial<FileStat> = {}) =>
+    makeFileStat({ absolutePath: addedPath, relPath: 'Author/Added/added.epub', ino: 5151n, sizeBytes: 2048, ...overrides });
+  const deleted = () =>
+    makeBookFile({ id: 21, bookId: 10, absolutePath: deletedPath, relPath: 'Author/Deleted/deleted.epub', ino: 5151n, fileHash: 'deleted-content' });
+  const recordedElsewhere = (libraryId: number) => ({
+    file: deleted(),
+    libraryId,
+    bookStatus: 'missing',
+    folderPath: '/library/Author/Deleted',
+    libraryFolderPath: '/library',
+  });
+  const book = (id: number, folderPath: string) => ({ id, libraryId: 1, libraryFolderId: 1, folderPath, status: 'present' });
+
+  const scan = async (repo: ReturnType<typeof makeRepo>, candidate: BookCandidate) => {
+    mockFindCandidates.mockResolvedValue({ candidates: [candidate], skippedDirs: new Set(), unchangedDirs: new Set(), dirMtimes: new Map() });
+    mockFingerprint.mockResolvedValue('added-content');
+    mockStat.mockRejectedValue(Object.assign(new Error('not found'), { code: 'ENOENT' }));
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+    await service.startScan(1, 'manual');
+    await done;
+    expect(repo.failScanJob).not.toHaveBeenCalled();
+  };
+
+  it("does not move another library's book here", async () => {
+    const repo = makeRepo({
+      findBookFilesByBookId: vi.fn().mockResolvedValue([deleted()]),
+      findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(recordedElsewhere(2)),
+      findBookFileWithContextByIno: vi.fn().mockResolvedValue(recordedElsewhere(2)),
+    });
+
+    await scan(repo, makeCandidate('/library/Author/Added', [added()]));
+
+    expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
+    expect(repo.createBook).toHaveBeenCalled();
+  });
+
+  it('does not hand the deleted book of this library to the new folder', async () => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([book(10, '/library/Author/Deleted')]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([deleted()]),
+    });
+
+    await scan(repo, makeCandidate('/library/Author/Added', [added()]));
+
+    expect(repo.updateBookFolderPath).not.toHaveBeenCalled();
+    expect(repo.createBook).toHaveBeenCalled();
+  });
+
+  it('records it as a new file of the book it was added to', async () => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([book(9, '/library/Author/Added'), book(10, '/library/Author/Deleted')]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([deleted()]),
+      findBookFileWithContextByIno: vi.fn().mockResolvedValue(recordedElsewhere(1)),
+      findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(recordedElsewhere(1)),
+    });
+
+    await scan(repo, makeCandidate('/library/Author/Added', [added()]));
+
+    expect(repo.updateBookFile).not.toHaveBeenCalledWith(21, expect.anything());
+    expect(repo.createBookFile).toHaveBeenCalledWith(expect.objectContaining({ bookId: 9, absolutePath: addedPath }));
+  });
+
+  it('follows a moved file whose time changed but whose content did not', async () => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([book(10, '/library/Author/Deleted')]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([{ ...deleted(), sizeBytes: 2048, fileHash: 'added-content' }]),
+    });
+
+    await scan(repo, makeCandidate('/library/Author/Added', [added({ mtime: new Date('2025-06-01') })]));
+
+    expect(repo.updateBookFolderPath).toHaveBeenCalledWith(10, '/library/Author/Added');
+    expect(repo.createBook).not.toHaveBeenCalled();
+  });
+
+  it('keeps the record of a file edited and renamed inside its own book', async () => {
+    const repo = makeRepo({
+      findBooksByLibraryFolder: vi.fn().mockResolvedValue([book(10, '/library/Author/Deleted')]),
+      findBookFilesByLibraryFolder: vi.fn().mockResolvedValue([deleted()]),
+    });
+    const renamedPath = '/library/Author/Deleted/renamed.epub';
+
+    await scan(repo, makeCandidate('/library/Author/Deleted', [added({ absolutePath: renamedPath, relPath: 'Author/Deleted/renamed.epub' })]));
+
+    expect(repo.updateBookFile).toHaveBeenCalledWith(21, expect.objectContaining({ absolutePath: renamedPath }));
+    expect(repo.createBookFile).not.toHaveBeenCalled();
   });
 });
 
@@ -3669,9 +4459,50 @@ describe('targeted book scan', () => {
     await (service as any).scanBookDirectory('/library/AJ Carter', 1);
 
     expect(mockBuildSingleCandidate).toHaveBeenCalledWith('/library/AJ Carter', '/library', expect.any(Array), expect.any(Function));
-    expect(mockFindCandidates).toHaveBeenCalledWith('/library/AJ Carter', expect.any(Array), expect.any(Function));
+    expect(mockFindCandidates).toHaveBeenCalledWith('/library/AJ Carter', expect.any(Array), expect.any(Function), undefined, new Set());
     expect(repo.createBook).toHaveBeenCalledWith(expect.objectContaining({ folderPath: '/library/AJ Carter/Book', libraryId: 1 }));
     expect(repo.createBookFile).toHaveBeenCalledWith(expect.objectContaining({ relPath: 'AJ Carter/Book/book.epub' }));
+  });
+
+  it('keeps loose books and their sidecars when the targeted directory is the library root', async () => {
+    const audio = makeFileStat({ absolutePath: '/library/Book.m4b', format: 'm4b', role: 'content' });
+    const cue = makeFileStat({ absolutePath: '/library/Book.cue', ino: 1002n, format: 'cue', role: 'supplement' });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate(audio.absolutePath, [audio, cue])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    const repo = makeRepo();
+    const { service } = makeService(repo);
+
+    await (service as any).scanBookDirectory('/library', 1);
+
+    expect(mockBuildSingleCandidate).not.toHaveBeenCalled();
+    expect(repo.createBook).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ folderPath: audio.absolutePath }));
+    expect(repo.createBookFile).toHaveBeenCalledWith(expect.objectContaining({ relPath: 'Book.cue', role: 'supplement' }));
+  });
+
+  it('keeps direct files under the folder book when a retry finds files missed by the first folder read', async () => {
+    const path = '/library/Book';
+    const audio = makeFileStat({ absolutePath: `${path}/Book.m4b`, format: 'm4b', role: 'content' });
+    const cue = makeFileStat({ absolutePath: `${path}/Book.cue`, ino: 1002n, format: 'cue', role: 'supplement' });
+    mockFindCandidates.mockResolvedValue({
+      candidates: [makeCandidate(audio.absolutePath, [audio, cue])],
+      skippedDirs: new Set(),
+      unchangedDirs: new Set(),
+      dirMtimes: new Map(),
+    });
+    mockBuildSingleCandidate.mockResolvedValueOnce(null).mockResolvedValueOnce(makeCandidate(path, [audio, cue]));
+    const repo = makeRepo();
+    const { service } = makeService(repo);
+
+    await (service as any).scanBookDirectory(path, 1);
+    expect(repo.createBook).not.toHaveBeenCalled();
+
+    await (service as any).scanBookDirectory(path, 1);
+    expect(repo.createBook).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ folderPath: path }));
+    expect(repo.createBookFile).toHaveBeenCalledWith(expect.objectContaining({ relPath: 'Book/Book.cue', role: 'supplement' }));
   });
 });
 
@@ -3693,7 +4524,7 @@ describe('book_per_file mode — runScan', () => {
     await service.startScan(1, 'manual');
     await done;
 
-    expect(mockFindLooseCandidates).toHaveBeenCalledWith('/library', [], expect.any(Function), undefined);
+    expect(mockFindLooseCandidates).toHaveBeenCalledWith('/library', [], expect.any(Function), undefined, new Set());
     expect(mockFindCandidates).not.toHaveBeenCalled();
   });
 
@@ -3723,7 +4554,7 @@ describe('book_per_file mode — runScan', () => {
     await service.startScan(1, 'manual');
     await done;
 
-    expect(mockFindLooseCandidates).toHaveBeenCalledWith('/library', ['samples', '*.bak'], expect.any(Function), undefined);
+    expect(mockFindLooseCandidates).toHaveBeenCalledWith('/library', ['samples', '*.bak'], expect.any(Function), undefined, new Set());
   });
 
   it('creates one book per loose-file candidate', async () => {
@@ -3883,6 +4714,13 @@ describe('book_per_file mode — scanBookFolder', () => {
       relPath: 'Moved/Alpha.epub',
       ino: 3001n,
     });
+    const sourceFile = makeBookFile({
+      id: 9,
+      bookId: 7,
+      absolutePath: '/library/Alpha.epub',
+      relPath: 'Alpha.epub',
+      ino: 3001n,
+    });
     const repo = makeRepo({
       findLibrarySettings: vi.fn().mockResolvedValue({
         allowedFormats: [],
@@ -3894,17 +4732,10 @@ describe('book_per_file mode — scanBookFolder', () => {
       findLibraryFolders: vi.fn().mockResolvedValue([{ id: 1, path: '/library', libraryId: 1 }]),
       findBooksByFolderPath: vi.fn().mockResolvedValue([]),
       findBookFilesByBookIds: vi.fn().mockResolvedValue([]),
+      findBookFilesByBookId: vi.fn().mockResolvedValue([sourceFile]),
       findMissingBookFileWithContextByIno: vi.fn().mockResolvedValue(null),
       findBookFileWithContextByIno: vi.fn().mockResolvedValue({
-        file: {
-          id: 9,
-          bookId: 7,
-          absolutePath: '/library/Alpha.epub',
-          ino: 3001n,
-          sizeBytes: 1024,
-          mtime: new Date('2024-01-01'),
-          fileHash: null,
-        },
+        file: sourceFile,
         libraryId: 1,
         bookStatus: 'present',
         folderPath: '/library/Alpha.epub',
@@ -3983,6 +4814,28 @@ describe('bootstrap, wrappers, and cover refresh', () => {
 
     service.scanBookFolderAsync('/library/Author/Book/book.epub', 1);
     await vi.waitFor(() => expect(Logger.prototype.error).toHaveBeenCalledWith(expect.stringContaining('[scanner.targeted_book_scan] [fail]')));
+  });
+
+  it('coalesces repeated file repairs through an active library scan and permits a later repair', async () => {
+    const { service, libraryGate } = makeService(makeRepo());
+    const finish = Promise.withResolvers<void>();
+    const repair = vi
+      .spyOn(service as unknown as { refreshRegisteredFile: () => Promise<void> }, 'refreshRegisteredFile')
+      .mockReturnValue(finish.promise);
+    const release = libraryGate.tryAcquire(1, 'scan')!;
+    const request = () => service.rescanRegisteredFile(1, 2, 3, '/library/book.epub');
+    request();
+    request();
+    expect(repair).not.toHaveBeenCalled();
+    release();
+    await vi.waitFor(() => expect(repair).toHaveBeenCalledTimes(1));
+    request();
+    expect(repair).toHaveBeenCalledTimes(1);
+    finish.resolve();
+    await finish.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    request();
+    expect(repair).toHaveBeenCalledTimes(2);
   });
 
   it('limits concurrent targeted scans from watcher bursts', async () => {
@@ -4229,7 +5082,7 @@ describe('incremental scan — dir state', () => {
     await done;
 
     expect(repo.findDirScanStateSnapshot).toHaveBeenCalledWith(1);
-    expect(mockFindCandidates).toHaveBeenCalledWith('/library', [], expect.any(Function), storedMtimes);
+    expect(mockFindCandidates).toHaveBeenCalledWith('/library', [], expect.any(Function), storedMtimes, new Set());
   });
 
   it('persists dir mtimes after successful scan', async () => {
@@ -4553,6 +5406,7 @@ describe('regex metadata scan integration', () => {
       [{ key: 'embedded', absolutePath: '/library/Author/Book/book.epub', format: 'epub' }],
       { seriesName: 'Book' },
       ['regex', 'embedded', 'opfFile'],
+      { units: false },
     );
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
   });
@@ -4589,7 +5443,9 @@ describe('regex metadata scan integration', () => {
     await service.startScan(1, 'manual', true);
     await done;
     expect(regexMetadata.evaluate).toHaveBeenCalledWith(regexConfig, file.relPath);
-    expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenCalledWith(1, expect.any(Array), { title: 'renamed' }, ['regex', 'embedded']);
+    expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenCalledWith(1, expect.any(Array), { title: 'renamed' }, ['regex', 'embedded'], {
+      units: false,
+    });
     expect(repo.failScanJob).not.toHaveBeenCalled();
   });
 
@@ -4638,11 +5494,14 @@ describe('regex metadata scan integration', () => {
     await service.startScan(1, 'manual');
     await done;
     expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenCalledTimes(2);
-    expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenNthCalledWith(2, 2, expect.any(Array), { title: 'Regex title' }, [
-      'regex',
-      'embedded',
-      'opfFile',
-    ]);
+    expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenNthCalledWith(
+      2,
+      2,
+      expect.any(Array),
+      { title: 'Regex title' },
+      ['regex', 'embedded', 'opfFile'],
+      { units: false },
+    );
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
     expect(repo.failScanJob).not.toHaveBeenCalled();
     expect(repo.completeScanJob).toHaveBeenCalled();
@@ -4725,11 +5584,13 @@ describe('regex metadata scan integration', () => {
     await service.startScan(1, 'manual');
     await done;
     expect(mockMetadata.extractAndSave).toHaveBeenCalledTimes(1);
-    expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenCalledWith(2, expect.any(Array), { seriesName: 'Book1' }, [
-      'regex',
-      'embedded',
-      'opfFile',
-    ]);
+    expect(mockMetadata.extractAndSaveWithRegex).toHaveBeenCalledWith(
+      2,
+      expect.any(Array),
+      { seriesName: 'Book1' },
+      ['regex', 'embedded', 'opfFile'],
+      { units: false },
+    );
   });
 
   it('skips regex for the rest of the scan as soon as the rules themselves fail', async () => {
@@ -4789,8 +5650,23 @@ describe('regex metadata outside a scan', () => {
       [{ key: 'embedded', absolutePath: '/library/Series/Book/book.epub', format: 'epub' }],
       { seriesName: 'Series' },
       ['regex', 'embedded'],
+      { units: false },
     );
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
+  });
+
+  it('brings along how the old name of a moved magazine issue was read', async () => {
+    const { service, regexMetadata } = makeService(rulesRepo(regexConfig));
+    const previous = { number: '1207' };
+    const readIssue = vi.fn().mockResolvedValue(previous);
+    Object.assign(regexMetadata, { readIssue });
+    regexMetadata.evaluate.mockResolvedValue({ matched: true, metadata: { seriesName: 'Series', issue: {} }, diagnostics: [] });
+
+    await service.extractMetadataWithLibraryRules(7, 'Series/Book/1207.epub');
+    await service.extractMetadataWithLibraryRules(7, 'Series/Book/book.epub');
+
+    expect(readIssue).toHaveBeenCalledExactlyOnceWith(regexConfig, 'Series/Book/1207.epub');
+    expect(mockMetadata.extractAndSaveWithRegex.mock.calls.map((call) => call.at(-1))).toEqual([{ units: false, previous }, { units: false }]);
   });
 
   it('falls back to file metadata when no rule matches the path', async () => {
@@ -4808,5 +5684,371 @@ describe('regex metadata outside a scan', () => {
     selfWriteRegistry.end([primary.absolutePath]);
     expect(regexMetadata.evaluate).not.toHaveBeenCalled();
     expect(mockMetadata.extractAndSave).not.toHaveBeenCalled();
+  });
+
+  describe('applying saved rules to a book already in the library', () => {
+    const rules = { config: regexConfig, precedence: ['embedded', 'regex'] };
+
+    it('writes only rule-decided fields through the metadata service', async () => {
+      const { service, regexMetadata } = makeService(rulesRepo(regexConfig));
+      regexMetadata.evaluate.mockResolvedValue({ matched: true, metadata: { seriesName: 'Series' }, diagnostics: [] });
+      mockMetadata.applyRegexMetadataRules.mockResolvedValueOnce('updated');
+
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('updated');
+      expect(regexMetadata.evaluate).toHaveBeenCalledWith(regexConfig, 'Series/Book/book.epub');
+      expect(mockMetadata.applyRegexMetadataRules).toHaveBeenCalledWith(
+        7,
+        [{ key: 'embedded', absolutePath: '/library/Series/Book/book.epub', format: 'epub' }],
+        { seriesName: 'Series' },
+        ['embedded', 'regex'],
+        { units: false },
+      );
+      expect(mockMetadata.extractAndSaveWithRegex).not.toHaveBeenCalled();
+    });
+
+    it('tells what a series folder would number an issue whose name has no number', async () => {
+      const { service, regexMetadata } = makeService(rulesRepo(regexConfig));
+      regexMetadata.evaluate.mockImplementation((config: unknown) =>
+        Promise.resolve({
+          matched: true,
+          metadata: config === regexConfig ? { seriesName: 'Series', issue: { number: null } } : { seriesIndex: '3' },
+          diagnostics: [],
+        }),
+      );
+
+      await service.applyLibraryRulesToBook(book, [primary] as never, rules);
+
+      expect(mockMetadata.applyRegexMetadataRules.mock.calls.at(-1)!.at(-1)).toEqual({ units: false, seriesFolderNumber: '3' });
+    });
+
+    it('reports an unchanged book when the rules decide what it already has', async () => {
+      const { service, regexMetadata } = makeService(rulesRepo(regexConfig));
+      regexMetadata.evaluate.mockResolvedValue({ matched: true, metadata: { seriesName: 'Series' }, diagnostics: [] });
+
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('unchanged');
+    });
+
+    it('reports a book whose files could not be read', async () => {
+      const { service, regexMetadata } = makeService(rulesRepo(regexConfig));
+      regexMetadata.evaluate.mockResolvedValue({ matched: true, metadata: { seriesName: 'Series' }, diagnostics: [] });
+      mockMetadata.applyRegexMetadataRules.mockResolvedValueOnce('unreadable');
+
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('file_unavailable');
+    });
+
+    it('skips a book no rule matches, one without a primary file, and one being written', async () => {
+      const { service, regexMetadata, selfWriteRegistry } = makeService(rulesRepo(regexConfig));
+      regexMetadata.evaluate.mockResolvedValue({ matched: false, metadata: {}, diagnostics: [] });
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('skipped');
+      await expect(service.applyLibraryRulesToBook({ ...book, primaryFileId: null }, [primary] as never, rules)).resolves.toBe('skipped');
+      selfWriteRegistry.begin([primary.absolutePath]);
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('skipped');
+      selfWriteRegistry.end([primary.absolutePath]);
+      expect(regexMetadata.evaluate).toHaveBeenCalledTimes(1);
+      expect(mockMetadata.applyRegexMetadataRules).not.toHaveBeenCalled();
+    });
+
+    it('tells a pool failure apart from rules that cannot run', async () => {
+      const { service, regexMetadata } = makeService(rulesRepo(regexConfig));
+      regexMetadata.evaluate.mockResolvedValueOnce({ matched: false, metadata: {}, diagnostics: [{ code: 'timeout' }] });
+      regexMetadata.evaluate.mockResolvedValueOnce({ matched: false, metadata: {}, diagnostics: [{ code: 'invalid_pattern', ruleIndex: 0 }] });
+
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('rules_unavailable');
+      await expect(service.applyLibraryRulesToBook(book, [primary] as never, rules)).resolves.toBe('rules_invalid');
+    });
+  });
+});
+
+// ── Nested library folders ────────────────────────────────────────────────────
+
+describe('nested library folders', () => {
+  const outer = { id: 1, path: '/library', libraryId: 1 };
+  const inner = { id: 2, path: '/library/comics', libraryId: 2 };
+
+  it('walks the outer folder without the folder of the library nested inside it', async () => {
+    const repo = makeRepo({ findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]) });
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(mockFindCandidates).toHaveBeenCalledWith('/library', [], expect.any(Function), undefined, new Set(['/library/comics']));
+    expect(repo.findBooksToClaim).not.toHaveBeenCalled();
+  });
+
+  it('moves a book the outer library filed under the nested folder into the nested library before scanning it', async () => {
+    const candidate = makeCandidate('/library/comics/Saga', [
+      makeFileStat({ absolutePath: '/library/comics/Saga/saga.cbz', relPath: 'Saga/saga.cbz', format: 'cbz' }),
+    ]);
+    mockFindCandidates.mockResolvedValue({ candidates: [candidate], skippedDirs: new Set(), unchangedDirs: new Set(), dirMtimes: new Map() });
+    const order: string[] = [];
+    const repo = makeRepo({
+      findLibraryFolders: vi.fn().mockResolvedValue([inner]),
+      findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]),
+      findBooksToClaim: vi.fn().mockResolvedValue([{ id: 42, libraryId: 1, folderPath: '/library/comics/Saga' }]),
+      moveBookToLibrary: vi.fn().mockImplementation(() => {
+        order.push('claim');
+        return Promise.resolve({
+          id: 42,
+          libraryId: 2,
+          libraryFolderId: 2,
+          folderPath: '/library/comics/Saga',
+          status: 'present',
+          primaryFileId: 7,
+          previousLibraryId: 1,
+          libraryChanged: true,
+        });
+      }),
+      findBooksByLibraryFolder: vi.fn().mockImplementation(() => {
+        order.push('load');
+        return Promise.resolve([]);
+      }),
+    });
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(2, 'manual');
+    await done;
+
+    expect(repo.findBooksToClaim).toHaveBeenCalledWith([1], 2, ['/library/comics/Saga']);
+    expect(repo.moveBookToLibrary).toHaveBeenCalledWith(42, 2, 2, '/library/comics/Saga');
+    expect(order).toEqual(['claim', 'load']);
+    expect(mockGateway.emitBookTransferred).toHaveBeenCalledWith({ fromLibraryId: 1, toLibraryId: 2, bookIds: [42] });
+  });
+
+  it('leaves a book alone while another operation holds the outer library, and skips its folder this scan', async () => {
+    const candidate = makeCandidate('/library/comics/Saga', [
+      makeFileStat({ absolutePath: '/library/comics/Saga/saga.cbz', relPath: 'Saga/saga.cbz', format: 'cbz' }),
+    ]);
+    mockFindCandidates.mockResolvedValue({ candidates: [candidate], skippedDirs: new Set(), unchangedDirs: new Set(), dirMtimes: new Map() });
+    const repo = makeRepo({
+      findLibraryFolders: vi.fn().mockResolvedValue([inner]),
+      findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]),
+      findBooksToClaim: vi.fn().mockResolvedValue([{ id: 42, libraryId: 1, folderPath: '/library/comics/Saga' }]),
+    });
+    const done = awaitScan(repo);
+    const { service, libraryGate } = makeService(repo);
+    const release = libraryGate.tryAcquire(1, 'book_merge');
+
+    await service.startScan(2, 'manual');
+    await done;
+    release?.();
+
+    expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
+    expect(repo.createBook).not.toHaveBeenCalled();
+  });
+
+  it('ignores a targeted scan of a path that a nested library owns', async () => {
+    const repo = makeRepo({
+      findLibraryFolders: vi.fn().mockResolvedValue([outer]),
+      findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]),
+    });
+    const { service } = makeService(repo);
+
+    await (service as any).scanBookFolder('/library/comics/Saga/saga.cbz', 1);
+    await (service as any).scanBookDirectory('/library/comics/Saga', 1);
+
+    expect(mockBuildSingleCandidate).not.toHaveBeenCalled();
+    expect(mockFindCandidates).not.toHaveBeenCalled();
+    expect(repo.createBook).not.toHaveBeenCalled();
+  });
+
+  it('answers whether a library owns a path, reading the folders once for a burst of events', async () => {
+    const repo = makeRepo({ findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]) });
+    const { service } = makeService(repo);
+
+    await expect(Promise.all([service.ownsPath(1, '/library/Dune/dune.epub'), service.ownsPath(1, '/library/Emma/emma.epub')])).resolves.toEqual([
+      true,
+      true,
+    ]);
+    await expect(service.ownsPath(2, '/library/comics/Saga/saga.cbz')).resolves.toBe(true);
+    expect(repo.findAllLibraryRoots).toHaveBeenCalledTimes(1);
+
+    service.forgetLibraryRoots();
+    await service.ownsPath(1, '/library/Dune/dune.epub');
+    expect(repo.findAllLibraryRoots).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops an event under a folder another library owns only after reading the folders again', async () => {
+    const repo = makeRepo({ findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]) });
+    const { service } = makeService(repo);
+    await service.ownsPath(1, '/library/Dune/dune.epub');
+
+    await expect(service.ownsPath(1, '/library/comics/Saga/saga.cbz')).resolves.toBe(false);
+    expect(repo.findAllLibraryRoots).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an event for its library when the remembered folders are out of date', async () => {
+    const replacement = { id: 3, path: '/library/comics', libraryId: 3 };
+    const repo = makeRepo({
+      findAllLibraryRoots: vi.fn().mockResolvedValueOnce([outer, inner]).mockResolvedValue([outer, replacement]),
+    });
+    const { service } = makeService(repo);
+    await service.ownsPath(1, '/library/Dune/dune.epub');
+
+    await expect(service.ownsPath(3, '/library/comics/Saga/saga.cbz')).resolves.toBe(true);
+    await expect(service.ownsPath(2, '/library/comics/Saga/saga.cbz')).resolves.toBe(false);
+  });
+
+  it('leaves a path under no known library folder to the library that saw it', async () => {
+    const repo = makeRepo({ findAllLibraryRoots: vi.fn().mockResolvedValue([outer, inner]) });
+    const { service } = makeService(repo);
+
+    await expect(service.ownsPath(1, '/private/library/Dune/dune.epub')).resolves.toBe(true);
+    expect(repo.findAllLibraryRoots).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── Scan cost on large libraries (#2349) ──────────────────────────────────────
+
+describe('scan cost on large libraries', () => {
+  function newBookFolders(count: number, tracksPerBook = 1): BookCandidate[] {
+    return Array.from({ length: count }, (_, index) => {
+      const folderPath = `/library/Author/Book ${index + 1}`;
+      const files = Array.from({ length: tracksPerBook }, (_, track) =>
+        makeFileStat({
+          absolutePath: tracksPerBook === 1 ? `${folderPath}/book.epub` : `${folderPath}/part-${track + 1}.mp3`,
+          relPath: tracksPerBook === 1 ? `Author/Book ${index + 1}/book.epub` : `Author/Book ${index + 1}/part-${track + 1}.mp3`,
+          ino: BigInt(10_000 + index * 100 + track),
+        }),
+      );
+      return makeCandidate(folderPath, files);
+    });
+  }
+
+  function scanOf(candidates: BookCandidate[]) {
+    mockFindCandidates.mockResolvedValue({ candidates, skippedDirs: new Set(), unchangedDirs: new Set(), dirMtimes: new Map() });
+  }
+
+  function repoForNewBooks(overrides: Record<string, unknown> = {}) {
+    let nextFileId = 1000;
+    return makeRepo({
+      createBook: vi
+        .fn()
+        .mockImplementation(({ folderPath }: { folderPath: string }) =>
+          Promise.resolve({ id: Number(folderPath.split(' ').pop()), status: 'processing', libraryFolderId: 1, folderPath, libraryId: 1 }),
+        ),
+      createBookFile: vi.fn().mockImplementation((data: Record<string, unknown>) => Promise.resolve(makeBookFile({ ...data, id: nextFileId++ }))),
+      ...overrides,
+    });
+  }
+
+  /** Lets the scan's closing steps, which run after the job is marked complete, finish. */
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  it('sends the books a full scan adds to the library page in batches, not one at a time', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      scanOf(newBookFolders(45));
+      const repo = repoForNewBooks();
+      const done = awaitScan(repo);
+      const { service } = makeService(repo);
+
+      await service.startScan(1, 'manual');
+      await done;
+      await settle();
+
+      const batches = (repo.findBookCardData as ReturnType<typeof vi.fn>).mock.calls.map(([ids]) => ids as number[]);
+      expect(batches.map((ids) => ids.length)).toEqual([20, 20, 5]);
+      expect(batches.flat()).toEqual(Array.from({ length: 45 }, (_, index) => index + 1));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('builds no book cards while nobody has the library open', async () => {
+    mockGateway.hasLibraryListeners.mockImplementation(() => false);
+    try {
+      scanOf(newBookFolders(3));
+      const repo = repoForNewBooks();
+      const done = awaitScan(repo);
+      const { service } = makeService(repo);
+
+      await service.startScan(1, 'manual');
+      await done;
+      await settle();
+
+      expect(mockGateway.hasLibraryListeners).toHaveBeenCalledWith(1);
+      expect(repo.findBookCardData).not.toHaveBeenCalled();
+      expect(mockGateway.emitBooksAdded).not.toHaveBeenCalled();
+    } finally {
+      mockGateway.hasLibraryListeners.mockImplementation(() => true);
+    }
+  });
+
+  it('fingerprints each file of a new book once while registering it', async () => {
+    scanOf(newBookFolders(1, 3));
+    const repo = repoForNewBooks();
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(mockFingerprint.mock.calls.map(([path]) => path).sort()).toEqual([
+      '/library/Author/Book 1/part-1.mp3',
+      '/library/Author/Book 1/part-2.mp3',
+      '/library/Author/Book 1/part-3.mp3',
+    ]);
+  });
+
+  it('asks once whether a new book is known in any library, and skips every per-file lookup when it is not', async () => {
+    scanOf(newBookFolders(1, 3));
+    const repo = repoForNewBooks({
+      hasBookFileWithAnyIno: vi.fn().mockResolvedValue(false),
+      hasBookFileWithAnyHash: vi.fn().mockResolvedValue(false),
+    });
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.hasBookFileWithAnyIno).toHaveBeenCalledTimes(1);
+    expect(repo.hasBookFileWithAnyIno).toHaveBeenCalledWith([10_000n, 10_001n, 10_002n]);
+    expect(repo.hasBookFileWithAnyHash).toHaveBeenCalledTimes(1);
+    expect(repo.hasBookFileWithAnyHash).toHaveBeenCalledWith(['hash-abc']);
+    expect(repo.findMissingBookFileWithContextByIno).not.toHaveBeenCalled();
+    expect(repo.findBookFileWithContextByIno).not.toHaveBeenCalled();
+    expect(repo.findMissingBookFileWithContextByHash).not.toHaveBeenCalled();
+    expect(repo.findBookFileWithContextByHash).not.toHaveBeenCalled();
+    expect(repo.moveBookToLibrary).not.toHaveBeenCalled();
+    expect(repo.createBook).toHaveBeenCalledTimes(1);
+  });
+
+  it('still looks a file up when the one question finds its inode recorded elsewhere', async () => {
+    scanOf(newBookFolders(1));
+    const repo = repoForNewBooks({ hasBookFileWithAnyHash: vi.fn().mockResolvedValue(false) });
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.findMissingBookFileWithContextByIno).toHaveBeenCalledWith(10_000n);
+    expect(repo.findBookFileWithContextByIno).toHaveBeenCalledWith(10_000n);
+    expect(repo.findMissingBookFileWithContextByHash).not.toHaveBeenCalled();
+  });
+
+  it('still stops at a file that cannot be fingerprinted when nothing about the book is known', async () => {
+    const loose = makeFileStat({ absolutePath: '/library/loose.epub', relPath: 'loose.epub', ino: 7001n });
+    scanOf([makeCandidate('/library/loose.epub', [loose])]);
+    mockFingerprint.mockRejectedValue(Object.assign(new Error('I/O error'), { code: 'EIO' }));
+    const repo = repoForNewBooks({
+      hasBookFileWithAnyIno: vi.fn().mockResolvedValue(false),
+      hasBookFileWithAnyHash: vi.fn().mockResolvedValue(false),
+    });
+    const done = awaitScan(repo);
+    const { service } = makeService(repo);
+
+    await service.startScan(1, 'manual');
+    await done;
+
+    expect(repo.hasBookFileWithAnyHash).not.toHaveBeenCalled();
+    expect(repo.createBook).not.toHaveBeenCalled();
+    expect(repo.failScanJob).toHaveBeenCalledWith(expect.any(Number), 'I/O error');
   });
 });

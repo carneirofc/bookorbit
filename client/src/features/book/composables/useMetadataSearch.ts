@@ -1,5 +1,6 @@
 import { computed, onUnmounted, reactive, ref, shallowReactive } from 'vue'
 import { api } from '@/lib/api'
+import { registerProviderAppearance } from '@/lib/provider-appearance'
 import { METADATA_PROVIDER_STATUS_EVENT } from '@bookorbit/types'
 import type {
   ConcreteBookMediaKind,
@@ -33,7 +34,7 @@ export interface SearchParams {
   resultsPerProvider?: number
 }
 
-export function useMetadataSearch() {
+export function useMetadataSearch(selectedProviders = ref<MetadataProviderKey[]>([])) {
   const results = ref<MetadataCandidate[]>([])
   // Keyed by candidate rather than stored on it: the marker must never reach a form or request body.
   const candidateCache = shallowReactive(new Map<string, MetadataCandidateCacheInfo>())
@@ -43,7 +44,6 @@ export function useMetadataSearch() {
   const isStreaming = ref(false)
   const hasSearched = ref(false)
   const providers = ref<MetadataProviderInfo[]>([])
-  const selectedProviders = ref<MetadataProviderKey[]>([])
 
   // Providers asked again on their own after they stopped early, while the answer is on its way.
   const retryingProviders = ref<MetadataProviderKey[]>([])
@@ -57,6 +57,7 @@ export function useMetadataSearch() {
     const res = await api(`/api/v1/metadata-fetch/providers${query}`)
     if (res.ok) {
       providers.value = (await res.json()) as MetadataProviderInfo[]
+      registerProviderAppearance(providers.value)
       selectAllProviders()
     }
   }

@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   routerPush: vi.fn<(to: unknown) => Promise<void>>(),
   routerBack: vi.fn<() => void>(),
   fetchLibraries: vi.fn<() => Promise<void>>(),
+  refreshLibraries: vi.fn<() => Promise<void>>(),
   loadAuthor: vi.fn<() => Promise<void>>(),
   loadBooks: vi.fn<(reset?: boolean) => Promise<void>>(),
   loadMetadataPreview: vi.fn<() => Promise<void>>(),
@@ -29,7 +30,7 @@ const mocks = vi.hoisted(() => ({
   authorNotFound: null as unknown as Ref<boolean>,
   books: null as unknown as Ref<BookCard[]>,
   total: null as unknown as Ref<number>,
-  bookTotal: null as unknown as Ref<number>,
+  workTotal: null as unknown as Ref<number>,
   loadingBooks: null as unknown as Ref<boolean>,
   booksError: null as unknown as Ref<string | null>,
   hasMore: null as unknown as Ref<boolean>,
@@ -58,6 +59,15 @@ vi.mock('@/lib/api', () => ({
   api: mocks.api,
 }))
 
+// The card menus' Up Next item loads the whole audiobook player, which these views never open.
+vi.mock('@/features/audio-player/components/UpNextMenuItem.vue', () => ({
+  default: { name: 'UpNextMenuItem', render: () => null },
+}))
+
+vi.mock('@/features/book/composables/useCawpileSetting', () => ({
+  useCawpileSetting: () => ({ enabled: { value: false } }),
+}))
+
 vi.mock('@/features/book/composables/useScrollRestoreOnActivate', () => ({
   useScrollRestoreOnActivate: () => undefined,
 }))
@@ -70,7 +80,7 @@ vi.mock('@/composables/useDisplaySettings', () => ({
 }))
 
 vi.mock('@/features/library/composables/useLibraries', () => ({
-  useLibraries: () => ({ libraries: ref([]), fetchLibraries: mocks.fetchLibraries }),
+  useLibraries: () => ({ libraries: ref([]), fetchLibraries: mocks.fetchLibraries, refreshLibraries: mocks.refreshLibraries }),
 }))
 
 vi.mock('@/features/library/composables/useLibraryPermissions', () => ({
@@ -110,7 +120,7 @@ vi.mock('../composables/useAuthorBooks', () => ({
   useAuthorBooks: () => ({
     items: mocks.books,
     total: mocks.total,
-    bookTotal: mocks.bookTotal,
+    workTotal: mocks.workTotal,
     loading: mocks.loadingBooks,
     error: mocks.booksError,
     hasMore: mocks.hasMore,
@@ -174,6 +184,7 @@ function makeAuthor(overrides: Partial<AuthorDetail> = {}): AuthorDetail {
     name: 'Author',
     sortName: null,
     description: null,
+    gender: null,
     imageUrl: null,
     bookCount: 2,
     lastAddedAt: '2026-01-01T00:00:00.000Z',
@@ -202,6 +213,8 @@ async function mountView() {
   const wrapper = mount(AuthorDetailView, {
     global: {
       stubs: {
+        SingleSortControl: true,
+        LibraryMenuButton: true,
         AuthorHeader: {
           name: 'AuthorHeader',
           props: ['author'],
@@ -243,6 +256,7 @@ describe('AuthorDetailView', () => {
     mocks.route.query = {}
     mocks.routerPush.mockResolvedValue()
     mocks.fetchLibraries.mockResolvedValue()
+    mocks.refreshLibraries.mockResolvedValue()
     mocks.loadAuthor.mockResolvedValue()
     mocks.loadBooks.mockResolvedValue()
     mocks.loadMetadataPreview.mockResolvedValue()
@@ -253,7 +267,7 @@ describe('AuthorDetailView', () => {
     mocks.authorNotFound = ref(false)
     mocks.books = ref([makeBook(101), makeBook(102)])
     mocks.total = ref(2)
-    mocks.bookTotal = ref(2)
+    mocks.workTotal = ref(2)
     mocks.loadingBooks = ref(false)
     mocks.booksError = ref(null)
     mocks.hasMore = ref(false)
@@ -345,8 +359,9 @@ describe('AuthorDetailView', () => {
 
     it('counts books rather than rows in the all-loaded label', async () => {
       // 2 collapsed rows standing for 200 books: the reader should be told about the books.
+      mocks.collapsePreference = true
       mocks.total = ref(2)
-      mocks.bookTotal = ref(200)
+      mocks.workTotal = ref(200)
       mocks.hasMore = ref(false)
 
       const wrapper = await mountView()
@@ -537,7 +552,9 @@ describe('AuthorDetailView', () => {
     })
     expect(mocks.books.value.map((book) => book.id)).toEqual([102])
     expect(mocks.total.value).toBe(1)
+    expect(mocks.workTotal.value).toBe(1)
     expect(mocks.author.value?.bookCount).toBe(1)
+    expect(mocks.refreshLibraries).toHaveBeenCalledTimes(1)
 
     dialog = wrapper.getComponent(DeleteBookDialogStub)
     expect(dialog.props('open')).toBe(false)

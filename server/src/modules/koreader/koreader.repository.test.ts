@@ -6,6 +6,7 @@ import { createCapturingDb } from '../../common/test-utils/capture-sql-db';
 import { sqlChunkText } from '../../common/test-utils/sql-chunk-text';
 import { KoreaderRepository } from './koreader.repository';
 import { DB } from '../../db';
+import * as schema from '../../db/schema';
 
 async function makeRepository(db: unknown) {
   const module = await Test.createTestingModule({ providers: [KoreaderRepository, { provide: DB, useValue: db }] }).compile();
@@ -782,34 +783,6 @@ describe('KoreaderRepository', () => {
     });
   });
 
-  describe('getAccessibleLibraryIds', () => {
-    it('returns null for superusers', async () => {
-      db.query.users.findFirst.mockResolvedValue({ isSuperuser: true });
-
-      const result = await repo.getAccessibleLibraryIds(1);
-
-      expect(result).toBeNull();
-    });
-
-    it('returns an array of library IDs for regular users', async () => {
-      db.query.users.findFirst.mockResolvedValue({ isSuperuser: false });
-      db.select.mockReturnValue(makeQueryChain([{ libraryId: 3 }, { libraryId: 7 }]));
-
-      const result = await repo.getAccessibleLibraryIds(1);
-
-      expect(result).toEqual([3, 7]);
-    });
-
-    it('returns an empty array for regular users with no library access', async () => {
-      db.query.users.findFirst.mockResolvedValue({ isSuperuser: false });
-      db.select.mockReturnValue(makeQueryChain([]));
-
-      const result = await repo.getAccessibleLibraryIds(1);
-
-      expect(result).toEqual([]);
-    });
-  });
-
   describe('koreader user records', () => {
     it('finds a koreader user by app user id', async () => {
       const row = { userId: 42, username: 'reader' };
@@ -1043,9 +1016,10 @@ describe('KoreaderRepository', () => {
       await expect(repo.removeDevice(42, 'device-1')).resolves.toBe(9);
 
       expect(db.transaction).toHaveBeenCalledTimes(1);
-      // Delivery configuration and retirement markers are cleared without changing the data-row count.
-      expect(tx.delete).toHaveBeenCalledTimes(10);
-      expect(txDeleteBuilder.where).toHaveBeenCalledTimes(10);
+      // Delivery configuration, retirement markers and names are cleared without changing the data-row count.
+      expect(tx.delete).toHaveBeenCalledTimes(11);
+      expect(txDeleteBuilder.where).toHaveBeenCalledTimes(11);
+      expect(tx.delete).toHaveBeenCalledWith(schema.koreaderDeviceNames);
       expect(returning).toHaveBeenCalledTimes(8);
       expect(tx.select).toHaveBeenCalledTimes(1);
 
@@ -1076,7 +1050,7 @@ describe('KoreaderRepository', () => {
 
       await expect(repo.removeDevice(42, 'device-1')).resolves.toBe(1);
 
-      expect(tx.delete).toHaveBeenCalledTimes(9);
+      expect(tx.delete).toHaveBeenCalledTimes(10);
       expect(tx.select).not.toHaveBeenCalled();
     });
 
@@ -1131,6 +1105,63 @@ describe('KoreaderRepository', () => {
       db.execute.mockResolvedValue({ rows: [] });
 
       await expect(repo.deviceExists(42, 'device-1')).resolves.toBe(false);
+    });
+  });
+
+  describe('device names', () => {
+    it('getDeviceNames maps device ids to names, scoped to the user and the requested devices', async () => {
+      const chain = makeQueryChain([{ deviceId: 'device-1', name: 'Pixel 8' }]);
+      db.select.mockReturnValue(chain);
+
+      await expect(repo.getDeviceNames(42, ['device-1', 'device-2', 'device-1'])).resolves.toEqual(new Map([['device-1', 'Pixel 8']]));
+
+      const query = new PgDialect().sqlToQuery((chain.where as ReturnType<typeof vi.fn>).mock.calls[0]![0] as SQL);
+      expect(query.sql).toContain('"koreader_device_names"."user_id" = $1');
+      expect(query.sql).toContain('"koreader_device_names"."device_id" in ($2, $3)');
+      expect(query.params).toEqual([42, 'device-1', 'device-2']);
+    });
+
+    it('getDeviceNames answers an empty device list without a query', async () => {
+      await expect(repo.getDeviceNames(42, [])).resolves.toEqual(new Map());
+      expect(db.select).not.toHaveBeenCalled();
+    });
+
+    it('getDeviceNames without devices reads every name the user gave', async () => {
+      const chain = makeQueryChain([]);
+      db.select.mockReturnValue(chain);
+
+      await repo.getDeviceNames(42);
+
+      const query = new PgDialect().sqlToQuery((chain.where as ReturnType<typeof vi.fn>).mock.calls[0]![0] as SQL);
+      expect(query.sql).toBe('"koreader_device_names"."user_id" = $1');
+    });
+
+    it('setDeviceName replaces an existing name for the same user and device', async () => {
+      const onConflictDoUpdate = vi.fn().mockResolvedValue(undefined);
+      const values = vi.fn().mockReturnValue({ onConflictDoUpdate });
+      db.insert.mockReturnValue({ values });
+
+      await repo.setDeviceName(42, 'device-1', 'Pixel 8');
+
+      expect(db.insert).toHaveBeenCalledWith(schema.koreaderDeviceNames);
+      expect(values).toHaveBeenCalledWith({ userId: 42, deviceId: 'device-1', name: 'Pixel 8' });
+      expect(onConflictDoUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: [schema.koreaderDeviceNames.userId, schema.koreaderDeviceNames.deviceId],
+          set: expect.objectContaining({ name: 'Pixel 8' }),
+        }),
+      );
+    });
+
+    it('clearDeviceName deletes the name for the given user and device', async () => {
+      const where = vi.fn().mockResolvedValue(undefined);
+      db.delete.mockReturnValue({ where });
+
+      await repo.clearDeviceName(42, 'device-1');
+
+      expect(db.delete).toHaveBeenCalledWith(schema.koreaderDeviceNames);
+      const query = new PgDialect().sqlToQuery(where.mock.calls[0]![0] as SQL);
+      expect(query.params).toEqual([42, 'device-1']);
     });
   });
 
@@ -1203,7 +1234,8 @@ describe('KoreaderRepository', () => {
 
   describe('upsertReadingProgress', () => {
     function mockUpsertChain() {
-      const onConflictDoUpdate = vi.fn().mockResolvedValue(undefined);
+      const returning = vi.fn().mockResolvedValue([{ bookFileId: 44 }]);
+      const onConflictDoUpdate = vi.fn().mockReturnValue({ returning });
       const values = vi.fn().mockReturnValue({ onConflictDoUpdate });
       db.insert.mockReturnValue({ values });
       return { onConflictDoUpdate, values };
@@ -1436,5 +1468,60 @@ describe('KoreaderRepository', () => {
       expect(db.delete).toHaveBeenCalledTimes(1);
       expect(where).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('KoreaderRepository.findBooksByTitleKeys', () => {
+  it('short-circuits without a title or an accessible library', async () => {
+    const captured = createCapturingDb();
+    const repository = await makeRepository(captured.db);
+
+    await expect(repository.findBooksByTitleKeys([], null, null, 26)).resolves.toEqual([]);
+    await expect(repository.findBooksByTitleKeys(['lab alpha'], [], null, 26)).resolves.toEqual([]);
+    expect(captured.queries).toHaveLength(0);
+  });
+
+  it('looks titles up by the indexed lowercase title, capped per title and scoped to present books in the libraries', async () => {
+    const captured = createCapturingDb();
+    const repository = await makeRepository(captured.db);
+
+    await repository.findBooksByTitleKeys(['lab alpha', 'lab beta'], [3, 4], null, 26);
+
+    expect(captured.queries).toHaveLength(1);
+    const query = captured.queries[0]!;
+    expect(query.sql).toContain('lower("book_metadata"."title") in');
+    expect(query.sql).toContain('row_number() over (partition by lower("book_metadata"."title")');
+    expect(query.sql).toContain('"books"."status" =');
+    expect(query.sql).toContain('"books"."library_id" in');
+    expect(query.sql).toContain('"books"."primary_file_id"');
+    expect(query.sql).not.toContain('"book_tags"');
+    expect(query.params).toEqual(expect.arrayContaining(['lab alpha', 'lab beta', 'present', 3, 4, 26]));
+  });
+
+  it('applies the content filters it is given', async () => {
+    const captured = createCapturingDb();
+    const repository = await makeRepository(captured.db);
+
+    await repository.findBooksByTitleKeys(
+      ['lab alpha'],
+      null,
+      { includeTagIds: [9], includeGenreIds: [], excludeTagIds: [], excludeGenreIds: [] },
+      26,
+    );
+
+    expect(captured.queries[0]!.sql).toContain('"book_tags"');
+    expect(captured.queries[0]!.sql).not.toContain('"books"."library_id" in');
+  });
+});
+
+describe('KoreaderRepository.listBookHashLinks', () => {
+  it('reports whether each linked copy can place positions in the linked file', async () => {
+    const captured = createCapturingDb();
+    const repository = await makeRepository(captured.db);
+
+    await repository.listBookHashLinks(7, 100, [1]);
+
+    expect(captured.queries[0]!.sql).toContain('"book_files"."file_hash" = "koreader_book_hash_links"."hash"');
+    expect(captured.queries[0]!.sql).toContain("'kobo_download'");
   });
 });

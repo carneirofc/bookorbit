@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { applyDisplayPreferences, getDisplayPreferencesSnapshot, sanitizeDisplayPreferences, useDisplaySettings } from '../useDisplaySettings'
 
 const settings = useDisplaySettings()
@@ -29,7 +29,8 @@ function resetDisplaySettings() {
   settings.gridCardPrimaryLabel.value = 'hidden'
   settings.gridCardSecondaryLabel.value = 'hidden'
   settings.cardInfoMode.value = 'hover-overlay'
-  settings.thumbnailClickAction.value = 'reader'
+  settings.openHighlightsInPeek.value = false
+  settings.formatBadgeStyle.value = 'underline'
 }
 
 afterEach(() => {
@@ -51,8 +52,8 @@ describe('useDisplaySettings preferences helpers', () => {
       showJumpRails: true,
       bookSpineOverlay: 'strong',
       bookCoverDisplayMode: 'natural-bottom',
-      thumbnailClickAction: 'reader',
     })
+    expect(getDisplayPreferencesSnapshot()).not.toHaveProperty('thumbnailClickAction')
   })
 
   it('sanitizes valid incoming preferences and drops invalid fields', () => {
@@ -63,7 +64,7 @@ describe('useDisplaySettings preferences helpers', () => {
       cardOverlays: ['format', 'unknown', 'format', 'lock-status'],
       showJumpRails: false,
       bookCoverDisplayMode: 'fill-crop',
-      thumbnailClickAction: 'details',
+      thumbnailClickAction: 'reader',
       tableDensity: 'huge',
       extra: true,
     })
@@ -74,7 +75,6 @@ describe('useDisplaySettings preferences helpers', () => {
       cardOverlays: ['format', 'lock-status'],
       showJumpRails: false,
       bookCoverDisplayMode: 'fill-crop',
-      thumbnailClickAction: 'details',
     })
   })
 
@@ -88,7 +88,6 @@ describe('useDisplaySettings preferences helpers', () => {
       tableZebraStriping: true,
       bookShadowStrength: 'strong',
       bookCoverDisplayMode: 'natural-bottom',
-      thumbnailClickAction: 'details',
       tableDensity: 'invalid',
     })
 
@@ -101,7 +100,6 @@ describe('useDisplaySettings preferences helpers', () => {
     expect(settings.tableDensity.value).toBe('comfortable')
     expect(settings.bookShadowStrength.value).toBe('strong')
     expect(settings.bookCoverDisplayMode.value).toBe('natural-bottom')
-    expect(settings.thumbnailClickAction.value).toBe('details')
   })
 
   it('ignores non-object payloads', () => {
@@ -224,29 +222,64 @@ describe('useDisplaySettings preferences helpers', () => {
     expect(settings.bookDetailCoverTint.value).toBe('off')
   })
 
-  it('includes thumbnailClickAction in snapshot', () => {
-    settings.thumbnailClickAction.value = 'details'
-    const snap = getDisplayPreferencesSnapshot()
-    expect(snap.thumbnailClickAction).toBe('details')
+  it('defaults openHighlightsInPeek to off and includes it in the snapshot', () => {
+    expect(settings.openHighlightsInPeek.value).toBe(false)
+    expect(getDisplayPreferencesSnapshot().openHighlightsInPeek).toBe(false)
+
+    settings.openHighlightsInPeek.value = true
+    expect(getDisplayPreferencesSnapshot().openHighlightsInPeek).toBe(true)
   })
 
-  it('defaults thumbnailClickAction to reader', () => {
-    resetDisplaySettings()
-    expect(settings.thumbnailClickAction.value).toBe('reader')
+  it('sanitizes openHighlightsInPeek to booleans only', () => {
+    expect(sanitizeDisplayPreferences({ openHighlightsInPeek: true })).toEqual({ openHighlightsInPeek: true })
+    expect(sanitizeDisplayPreferences({ openHighlightsInPeek: false })).toEqual({ openHighlightsInPeek: false })
+    expect(sanitizeDisplayPreferences({ openHighlightsInPeek: 'yes' })).toEqual({})
   })
 
-  it('sanitizes valid thumbnailClickAction values', () => {
-    expect(sanitizeDisplayPreferences({ thumbnailClickAction: 'reader' })).toEqual({ thumbnailClickAction: 'reader' })
-    expect(sanitizeDisplayPreferences({ thumbnailClickAction: 'details' })).toEqual({ thumbnailClickAction: 'details' })
+  it('applies openHighlightsInPeek from preferences', () => {
+    applyDisplayPreferences({ openHighlightsInPeek: true })
+    expect(settings.openHighlightsInPeek.value).toBe(true)
   })
 
-  it('drops invalid thumbnailClickAction values', () => {
-    expect(sanitizeDisplayPreferences({ thumbnailClickAction: 'preview' })).toEqual({})
-    expect(sanitizeDisplayPreferences({ thumbnailClickAction: 1 })).toEqual({})
+  it('sanitizes valid formatBadgeStyle values and drops the rest', () => {
+    expect(sanitizeDisplayPreferences({ formatBadgeStyle: 'primary' })).toEqual({ formatBadgeStyle: 'primary' })
+    expect(sanitizeDisplayPreferences({ formatBadgeStyle: 'pips' })).toEqual({ formatBadgeStyle: 'pips' })
+    expect(sanitizeDisplayPreferences({ formatBadgeStyle: 'spine' })).toEqual({})
+    expect(sanitizeDisplayPreferences({ formatBadgeStyle: 3 })).toEqual({})
   })
 
-  it('applies thumbnailClickAction from preferences', () => {
-    applyDisplayPreferences({ thumbnailClickAction: 'details' })
-    expect(settings.thumbnailClickAction.value).toBe('details')
+  it('applies formatBadgeStyle from preferences and includes it in the snapshot', () => {
+    applyDisplayPreferences({ formatBadgeStyle: 'bubble' })
+    expect(settings.formatBadgeStyle.value).toBe('bubble')
+    expect(getDisplayPreferencesSnapshot().formatBadgeStyle).toBe('bubble')
+  })
+
+  it('defaults formatBadgeStyle to underline, also when a stored value is not a style any more', async () => {
+    vi.resetModules()
+    localStorage.clear()
+    const fresh = await import('../useDisplaySettings')
+    expect(fresh.useDisplaySettings().formatBadgeStyle.value).toBe('underline')
+
+    vi.resetModules()
+    localStorage.setItem('formatBadgeStyle', JSON.stringify('spine'))
+    const stale = await import('../useDisplaySettings')
+    expect(stale.useDisplaySettings().formatBadgeStyle.value).toBe('underline')
+    localStorage.clear()
+  })
+})
+
+describe('the story guide card overlay', () => {
+  it('is a known overlay a person can turn on, and survives being saved and read back', () => {
+    expect(sanitizeDisplayPreferences({ cardOverlays: ['rating', 'story-guide', 'story-guide'] })).toEqual({
+      cardOverlays: ['rating', 'story-guide'],
+    })
+  })
+
+  it('is not on by default, so no library changes until someone turns it on', async () => {
+    vi.resetModules()
+    localStorage.clear()
+    const fresh = (await import('../useDisplaySettings')).useDisplaySettings()
+    expect(fresh.cardOverlays.value).not.toContain('story-guide')
+    expect(fresh.cardOverlays.value).toContain('rating')
   })
 })

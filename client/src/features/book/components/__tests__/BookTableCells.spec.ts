@@ -10,6 +10,7 @@ import BookTableFormatCell from '../table/BookTableFormatCell.vue'
 import BookTableProgressCell from '../table/BookTableProgressCell.vue'
 import BookTableReadButtonCell from '../table/BookTableReadButtonCell.vue'
 import type { BookCard, BookFileRef, UserBookStatus } from '@bookorbit/types'
+import { activateI18nLocale } from '@/i18n'
 
 const routerPush = vi.fn<() => void>()
 
@@ -17,24 +18,6 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({
     push: routerPush,
   }),
-}))
-
-vi.mock('@/features/book/composables/useBookStatus', () => ({
-  STATUS_OPTIONS: [
-    { value: 'unread', label: 'Unread' },
-    { value: 'reading', label: 'Reading' },
-    { value: 'read', label: 'Read' },
-  ],
-  STATUS_ICONS: {
-    unread: { template: '<span />' },
-    reading: { template: '<span />' },
-    read: { template: '<span />' },
-  },
-  STATUS_COLORS: {
-    unread: 'text-muted-foreground',
-    reading: 'text-blue-500',
-    read: 'text-green-500',
-  },
 }))
 
 const tooltipStubs = {
@@ -163,7 +146,7 @@ describe('BookTableFormatCell', () => {
     const wrapper = mountFormat([{ id: 1, format: 'epub', role: 'primary', sizeBytes: null, mediaOverlay: { available: true, durationSeconds: 42 } }])
     expect(wrapper.text()).toContain('EPUB')
     expect(wrapper.text()).not.toContain('NARR')
-    expect(wrapper.text()).toContain('Read-along EPUB')
+    expect(wrapper.text()).toContain('Read-aloud EPUB')
     expect(wrapper.find('.lucide-headphones').exists()).toBe(true)
   })
 
@@ -295,6 +278,29 @@ describe('BookTableReadButtonCell', () => {
       params: { bookId: 42, fileId: 1 },
       query: { format: 'epub', mode: 'peek' },
     })
+  })
+
+  it('peeks an audiobook alone from the eye', async () => {
+    routerPush.mockReset()
+    const wrapper = mountReadButton(makeBook([{ id: 1, format: 'm4b', role: 'primary', sizeBytes: null }]))
+
+    await wrapper.get('button[aria-label="Peek M4B audiobook"]').trigger('click')
+    expect(routerPush).toHaveBeenCalledWith({ name: 'reader', params: { bookId: 42, fileId: 1 }, query: { format: 'm4b', mode: 'peek' } })
+  })
+
+  it('lists peek rows under their own heading, the audiobook included', () => {
+    const wrapper = mountReadButton(
+      makeBook([
+        { id: 10, format: 'm4b', role: 'primary', sizeBytes: null },
+        { id: 11, format: 'epub', role: 'content', sizeBytes: null },
+      ]),
+    )
+
+    const content = wrapper.get('[data-testid="dropdown-content"]').text()
+    expect(content).toContain('Play')
+    expect(content).toContain('Peek EPUB e-book')
+    expect(content).toContain('Peek M4B audiobook')
+    expect(content.indexOf('Peek EPUB e-book')).toBeGreaterThan(content.lastIndexOf('Read EPUB'))
   })
 
   it('shows play action for audio formats and allows selecting alternate format', async () => {
@@ -620,28 +626,26 @@ describe('BookTableNumberCell', () => {
 // ─── BookTableRatingCell ───────────────────────────────────────────────────────
 
 describe('BookTableRatingCell', () => {
-  it('renders 5 star buttons', () => {
+  it('renders a button for every half-star increment', () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 3 },
     })
-    expect(wrapper.findAll('button')).toHaveLength(5)
+    expect(wrapper.findAll('button')).toHaveLength(10)
   })
 
   it('emits save with clicked star value', async () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: null },
     })
-    const buttons = wrapper.findAll('button')
-    await buttons[2]!.trigger('click')
-    expect(wrapper.emitted('save')?.[0]).toEqual([3])
+    await wrapper.get('[data-rating="2.5"]').trigger('click')
+    expect(wrapper.emitted('save')?.[0]).toEqual([2.5])
   })
 
   it('emits save with null when clicking the active star (toggle off)', async () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 3 },
     })
-    const buttons = wrapper.findAll('button')
-    await buttons[2]!.trigger('click')
+    await wrapper.get('[data-rating="3"]').trigger('click')
     expect(wrapper.emitted('save')?.[0]).toEqual([null])
   })
 
@@ -649,7 +653,7 @@ describe('BookTableRatingCell', () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 3, isReadOnly: true },
     })
-    await wrapper.findAll('button')[2]!.trigger('click')
+    expect(wrapper.find('button').exists()).toBe(false)
     expect(wrapper.emitted('save')).toBeFalsy()
   })
 
@@ -658,20 +662,21 @@ describe('BookTableRatingCell', () => {
       props: { value: 3 },
     })
     expect(wrapper.find('[role="group"]').attributes('aria-label')).toBe('Rating')
-    const buttons = wrapper.findAll('button')
-    expect(buttons[2]?.attributes('aria-pressed')).toBe('true')
-    expect(buttons[2]?.attributes('aria-label')).toBe('Remove rating')
-    expect(buttons[3]?.attributes('aria-label')).toBe('Rate 4 out of 5')
+    const selected = wrapper.get('[data-rating="3"]')
+    expect(selected.attributes('aria-pressed')).toBe('true')
+    expect(selected.attributes('aria-label')).toBe('Remove rating')
+    expect(wrapper.get('[data-rating="3.5"]').attributes('aria-label')).toBe('Rate 3.5 out of 5')
   })
 
   it('supports keyboard interaction', async () => {
     const wrapper = mount(BookTableRatingCell, {
       props: { value: 2 },
     })
-    const buttons = wrapper.findAll('button')
-    await buttons[1]!.trigger('keydown', { key: 'ArrowRight' })
-    await buttons[2]!.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.emitted('save')?.[0]).toEqual([3])
+    await wrapper.get('[data-rating="2"]').trigger('keydown', { key: 'ArrowRight' })
+    const next = wrapper.get('[data-rating="2.5"]')
+    expect(next.attributes('tabindex')).toBe('0')
+    await next.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('save')?.[0]).toEqual([2.5])
   })
 })
 
@@ -845,14 +850,14 @@ describe('BookTableReadStatusCell', () => {
     expect(wrapper.emitted('cancel')).toBeTruthy()
   })
 
-  it('does not emit cancel after a status is selected', async () => {
+  it('saves the Finished status as read without emitting cancel', async () => {
+    activateI18nLocale('en')
     const wrapper = mountStatus({ value: baseStatus, isActive: true })
-    const items = wrapper.findAll('button')
-    const readBtn = items.find((b) => b.text().includes('Read'))
-    await readBtn!.trigger('click')
+    const finished = wrapper.findAll('button').find((button) => button.text() === 'Finished')
+    await finished!.trigger('click')
     await wrapper.findComponent({ name: 'DropdownMenu' }).vm.$emit('update:open', false)
-    const cancelCount = wrapper.emitted('cancel')?.length ?? 0
-    expect(cancelCount).toBe(0)
+    expect(wrapper.emitted('save')).toEqual([['read']])
+    expect(wrapper.emitted('cancel')).toBeUndefined()
   })
 
   it('emits navigate next on Tab in dropdown content', async () => {

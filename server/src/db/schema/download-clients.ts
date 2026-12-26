@@ -1,8 +1,9 @@
 import { sql } from 'drizzle-orm';
 import { bigint, boolean, check, index, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex, varchar } from 'drizzle-orm/pg-core';
 
-import type { IndexerColor, ReleaseUnitChoice } from '@bookorbit/types';
+import type { DownloadClientType, IndexerColor, ReleaseUnitChoice } from '@bookorbit/types';
 
+import { users } from './auth';
 import { bookDockFiles } from './book-dock';
 import { bookRequests } from './book-requests';
 import { requestIndexers } from './request-indexers';
@@ -20,7 +21,7 @@ export const downloadClients = pgTable(
     id: serial('id').primaryKey(),
     name: varchar('name', { length: 100 }).notNull(),
     color: varchar('color', { length: 16 }).$type<IndexerColor>(),
-    adapterType: varchar('adapter_type', { length: 30 }).notNull(),
+    adapterType: varchar('adapter_type', { length: 30 }).$type<DownloadClientType>().notNull(),
     enabled: boolean('enabled').notNull().default(true),
     priority: integer('priority').notNull().default(1),
 
@@ -31,7 +32,13 @@ export const downloadClients = pgTable(
 
     /** Tags our torrents in the client so BookOrbit only ever touches its own. */
     category: varchar('category', { length: 100 }).notNull().default('bookorbit'),
+    /** Files audiobook grabs under their own category. Null keeps them under `category`. */
+    audiobookCategory: varchar('audiobook_category', { length: 100 }),
+    /** Files releases in a comic archive format under their own category. Null keeps them under `category`. */
+    comicCategory: varchar('comic_category', { length: 100 }),
     useHardlinks: boolean('use_hardlinks').notNull().default(true),
+    /** Drop a finished Usenet job and its folder once the Book Dock holds the import. */
+    removeCompletedDownloads: boolean('remove_completed_downloads').notNull().default(false),
     /** Per-row SSRF opt-in: clients usually live on the LAN, indexers do not. */
     allowPrivateAddress: boolean('allow_private_address').notNull().default(true),
     settings: jsonb('settings').$type<Record<string, unknown>>(),
@@ -49,7 +56,10 @@ export const downloadClients = pgTable(
   (t) => [
     uniqueIndex('download_clients_name_lower_uidx').on(sql`lower(${t.name})`),
     index('download_clients_enabled_priority_idx').on(t.enabled, t.priority),
-    check('download_clients_adapter_type_chk', sql`${t.adapterType} in ('qbittorrent', 'transmission', 'deluge', 'nzbget', 'sabnzbd')`),
+    check(
+      'download_clients_adapter_type_chk',
+      sql`${t.adapterType} in ('qbittorrent', 'transmission', 'deluge', 'rtorrent', 'nzbget', 'sabnzbd', 'torbox')`,
+    ),
 
     check('download_clients_priority_range_chk', sql`${t.priority} >= 1 and ${t.priority} <= 100`),
   ],
@@ -97,6 +107,11 @@ export const bookRequestDownloads = pgTable(
     source: varchar('source', { length: 20 }).notNull(),
     /** Grabbed by the automation rather than by a person, which is what makes it retryable. */
     automated: boolean('automated').notNull().default(false),
+    /**
+     * Who sent the files of an `upload` attempt, and the only account whose upload sessions may
+     * deliver them. Null for every other source, and once that account is deleted.
+     */
+    uploadedByUserId: integer('uploaded_by_user_id').references(() => users.id, { onDelete: 'set null' }),
     releaseTitle: varchar('release_title', { length: 500 }).notNull(),
     releaseGuid: text('release_guid'),
     releaseSizeBytes: bigint('release_size_bytes', { mode: 'number' }),
@@ -143,6 +158,8 @@ export const bookRequestDownloads = pgTable(
     releaseUnits: jsonb('release_units').$type<ReleaseUnitChoice[]>(),
 
     errorMessage: text('error_message'),
+    /** A stable reason for a failed attempt where one is known, such as `removed` for one a person cancelled. */
+    failureCode: varchar('failure_code', { length: 30 }),
     grabbedAt: timestamp('grabbed_at', { withTimezone: true }),
     /** Last tick that saw bytes move. The stall watchdog reads this, not `updatedAt`. */
     lastProgressAt: timestamp('last_progress_at', { withTimezone: true }),
@@ -176,7 +193,7 @@ export const bookRequestDownloads = pgTable(
       .on(sql`coalesce(${t.downloadClientId}, 0)`, t.clientKey)
 
       .where(sql`${t.status} in ('queued', 'downloading', 'completed', 'importing', 'needs_review')`),
-    check('book_request_downloads_source_chk', sql`${t.source} in ('magnet', 'torrent_file', 'direct_url', 'nzb_file')`),
+    check('book_request_downloads_source_chk', sql`${t.source} in ('magnet', 'torrent_file', 'direct_url', 'nzb_file', 'upload')`),
     check(
       'book_request_downloads_status_chk',
       sql`${t.status} in ('queued', 'downloading', 'completed', 'importing', 'needs_review', 'imported', 'failed')`,
@@ -185,8 +202,42 @@ export const bookRequestDownloads = pgTable(
   ],
 );
 
+/**
+ * The files an `upload` attempt expects, declared before any of them is sent. The attempt is
+ * imported once every row is `received`, which is what lets each file travel as its own upload
+ * session, in any order and from any device, with no closing call to forget.
+ */
+export const bookRequestUploadFiles = pgTable(
+  'book_request_upload_files',
+  {
+    id: serial('id').primaryKey(),
+    downloadId: integer('download_id')
+      .notNull()
+      .references(() => bookRequestDownloads.id, { onDelete: 'cascade' }),
+    /** Relative to the attempt's staging directory, `/` separated, each segment already sanitized. */
+    path: varchar('path', { length: 1024 }).notNull(),
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+    receivedBytes: bigint('received_bytes', { mode: 'number' }).notNull().default(0),
+    status: varchar('status', { length: 20 }).notNull().default('pending'),
+    receivedAt: timestamp('received_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$onUpdateFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex('book_request_upload_files_download_path_uidx').on(t.downloadId, t.path),
+    check('book_request_upload_files_status_chk', sql`${t.status} in ('pending', 'received')`),
+    check('book_request_upload_files_size_positive_chk', sql`${t.sizeBytes} > 0`),
+    check('book_request_upload_files_received_range_chk', sql`${t.receivedBytes} >= 0 and ${t.receivedBytes} <= ${t.sizeBytes}`),
+  ],
+);
+
 export type DownloadClientRow = typeof downloadClients.$inferSelect;
 export type NewDownloadClientRow = typeof downloadClients.$inferInsert;
 export type DownloadClientPathMappingRow = typeof downloadClientPathMappings.$inferSelect;
 export type BookRequestDownloadRow = typeof bookRequestDownloads.$inferSelect;
 export type NewBookRequestDownloadRow = typeof bookRequestDownloads.$inferInsert;
+export type BookRequestUploadFileRow = typeof bookRequestUploadFiles.$inferSelect;
+export type NewBookRequestUploadFileRow = typeof bookRequestUploadFiles.$inferInsert;

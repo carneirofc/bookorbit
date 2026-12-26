@@ -1,11 +1,15 @@
 import { computed, ref, watch, type Ref } from 'vue'
 import type { StorygraphBookSyncEffectiveReason, StorygraphBookSyncState } from '@bookorbit/types'
+import { withClockFormat } from '@/i18n/clock-format'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { fetchStorygraphBookSyncState, startStorygraphBookSync, updateStorygraphBookSyncState } from '../api/storygraph.api'
 import { useStorygraphSettings } from './useStorygraphSettings'
 
 function formatDateTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  return new Date(iso).toLocaleString(
+    undefined,
+    withClockFormat({ year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }),
+  )
 }
 
 function resolveReasonLabel(reason: StorygraphBookSyncEffectiveReason | null | undefined): string | null {
@@ -14,6 +18,8 @@ function resolveReasonLabel(reason: StorygraphBookSyncEffectiveReason | null | u
       return 'Excluded'
     case 'not_selected':
       return 'Not selected'
+    case 'library_excluded':
+      return 'Library excluded'
     case 'unread':
       return null
     case 'unsupported_status':

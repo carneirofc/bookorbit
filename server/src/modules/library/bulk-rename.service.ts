@@ -1,8 +1,10 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { libraryFilePolicy } from '../../common/services/library-file-policy';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { dirname } from 'path';
 
 import type { BulkRenamePreviewItem, BulkRenamePreviewPage, BulkRenameProgressEvent, BulkRenameStatus } from '@bookorbit/types';
 import { NotificationType } from '@bookorbit/types';
+import { LibraryOperationGate, type LibraryOperationRelease } from '../../common/services/library-operation-gate.service';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { AppSettingsService } from '../app-settings/app-settings.service';
 import { NotificationService } from '../notification/notification.service';
@@ -43,7 +45,6 @@ interface BulkRenameSummary {
 export class BulkRenameService {
   private readonly logger = new Logger(BulkRenameService.name);
   private readonly previewCache = new Map<number, CachedPreview>();
-  private readonly runningLibraries = new Set<number>();
 
   constructor(
     private readonly bulkRenameRepo: BulkRenameRepository,
@@ -52,6 +53,7 @@ export class BulkRenameService {
     private readonly appSettings: AppSettingsService,
     private readonly notificationService: NotificationService,
     private readonly fileWatcherService: FileWatcherService,
+    private readonly libraryGate: LibraryOperationGate,
   ) {}
 
   async getPreview(
@@ -98,17 +100,16 @@ export class BulkRenameService {
     const event = 'library.bulk_rename';
     const startedAt = Date.now();
 
-    if (this.runningLibraries.has(libraryId)) {
-      throw new BadRequestException('A bulk rename is already running for this library.');
-    }
+    this.assertLibraryFree(libraryId);
 
     const settings = await this.bulkRenameRepo.findLibrarySettings(libraryId);
     if (!settings) throw new NotFoundException('Library not found');
+    libraryFilePolicy.assertWritable(libraryId, settings.readOnly);
     if (!settings.fileRenameEnabled) {
       throw new BadRequestException('File rename is not enabled for this library.');
     }
 
-    this.runningLibraries.add(libraryId);
+    const releaseGate = this.acquireLibrary(libraryId);
 
     let bookIds: number[];
     try {
@@ -127,7 +128,7 @@ export class BulkRenameService {
       options.onProgress({ started: true, total: bookIds.length });
     } catch (err) {
       // Nothing has moved yet, so the library is free again the moment preparation fails.
-      this.runningLibraries.delete(libraryId);
+      releaseGate();
       throw err;
     }
 
@@ -190,12 +191,25 @@ export class BulkRenameService {
       // completion event. Anything the watcher saw during the run is intentionally discarded:
       // every change was ours, and the database already records it.
       if (watcherWasPaused) this.fileWatcherService.resumeWatcher(libraryId);
-      this.runningLibraries.delete(libraryId);
+      releaseGate();
     }
   }
 
   isRunning(libraryId: number): boolean {
-    return this.runningLibraries.has(libraryId);
+    return this.libraryGate.current(libraryId) === 'bulk_rename';
+  }
+
+  private assertLibraryFree(libraryId: number): void {
+    const holder = this.libraryGate.current(libraryId);
+    if (holder === 'bulk_rename') throw new BadRequestException('A bulk rename is already running for this library.');
+    if (holder) throw new ConflictException('Another operation is running for this library. Try again when it finishes.');
+  }
+
+  private acquireLibrary(libraryId: number): LibraryOperationRelease {
+    const release = this.libraryGate.tryAcquire(libraryId, 'bulk_rename');
+    if (release) return release;
+    this.assertLibraryFree(libraryId);
+    throw new ConflictException('Another operation is running for this library. Try again when it finishes.');
   }
 
   invalidateCache(libraryId: number): void {
@@ -218,6 +232,7 @@ export class BulkRenameService {
   private async computeFullPreview(libraryId: number): Promise<CachedPreview> {
     const settings = await this.bulkRenameRepo.findLibrarySettings(libraryId);
     if (!settings) throw new NotFoundException('Library not found');
+    libraryFilePolicy.assertWritable(libraryId, settings.readOnly);
 
     const books = await this.bulkRenameRepo.findAllBooksForLibrary(libraryId);
 

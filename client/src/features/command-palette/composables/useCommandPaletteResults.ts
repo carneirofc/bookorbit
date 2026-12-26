@@ -2,14 +2,16 @@ import { computed, ref, watch, type Component, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { RouteLocationRaw } from 'vue-router'
 import { Moon, Settings, SlidersHorizontal, Sparkles, Sun, Upload } from '@lucide/vue'
-import type { AuthorSummary, BookCard, DashboardScrollerBatchResponse, SeriesSummary } from '@bookorbit/types'
+import type { AuthorSummary, BookCard, BookDockFile, DashboardScrollerBatchResponse, SeriesSummary } from '@bookorbit/types'
 import { api } from '@/lib/api'
+import { entityCount, type CountableEntity } from '@/lib/entity-count'
 import { formatNumber } from '@/i18n/formatters'
 import { useSidebarCustomizeMode } from '@/composables/useSidebarCustomizeMode'
 import { useSidebarNav } from '@/composables/useSidebarNav'
 import { SIDEBAR_SECTIONS, type SidebarListKind } from '@/composables/useSidebarSections'
 import { fetchAuthors } from '@/features/author/api/author'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
+import { isPublicDemo } from '@/composables/usePublicDemo'
 import { useBookRequestVisibility } from '@/features/book-requests/composables/useBookRequestVisibility'
 import { useGlobalSearch } from '@/features/book/composables/useGlobalSearch'
 import { useCollections } from '@/features/collection/composables/useCollections'
@@ -18,14 +20,16 @@ import { fetchSeries } from '@/features/series/api/series'
 import { searchSettingsNav, visibleSettingsNav } from '@/features/settings/lib/settings-nav'
 import { useSmartScopes } from '@/features/smart-scope/composables/useSmartScopes'
 import { useThemeStore } from '@/stores/theme'
+import { usePaletteDockSearch } from './usePaletteDockSearch'
 import { rankBooks } from '../lib/rank'
 
 export const PALETTE_MIN_QUERY = 2
 
-export type PaletteTab = 'all' | 'books' | 'authors' | 'series' | 'settings'
+export type PaletteTab = 'all' | 'dock' | 'books' | 'authors' | 'series' | 'settings'
 
 export type PaletteItem =
   | { kind: 'book'; key: string; book: BookCard }
+  | { kind: 'dockFile'; key: string; file: BookDockFile }
   | { kind: 'reading'; key: string; book: BookCard }
   | { kind: 'author'; key: string; author: AuthorSummary }
   | { kind: 'series'; key: string; series: SeriesSummary }
@@ -44,7 +48,7 @@ export interface PaletteSection {
 export interface PaletteTabOption {
   id: PaletteTab
   label: string
-  count: number
+  count?: number
 }
 
 const ALL_TAB_LIMITS = { books: 5, authors: 3, series: 3, places: 5, settings: 4, actions: 3 } as const
@@ -79,8 +83,8 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
   const { showBookRequests } = useBookRequestVisibility()
   const { zones } = useSidebarNav()
   const { libraries } = useLibraries()
-  const { bookScopes } = useSmartScopes()
-  const { bookCollections } = useCollections()
+  const { smartScopes } = useSmartScopes()
+  const { collections } = useCollections()
   const themeStore = useThemeStore()
   const { startCustomizing } = useSidebarCustomizeMode()
 
@@ -88,7 +92,13 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
   const needle = computed(() => trimmed.value.toLocaleLowerCase())
   const isSearching = computed(() => trimmed.value.length >= PALETTE_MIN_QUERY)
 
-  const books = useGlobalSearch(query)
+  const canSearchDock = computed(() => hasPermission('book_dock_access'))
+  const searchingDock = computed(() => canSearchDock.value && tab.value === 'dock')
+  const libraryQuery = computed(() => (searchingDock.value ? '' : trimmed.value))
+  const dock = usePaletteDockSearch(computed(() => (isOpen.value && searchingDock.value && isSearching.value ? trimmed.value : '')))
+
+  // One result per title: linked books (an ebook and its audiobook) share a row.
+  const books = useGlobalSearch(libraryQuery, { collapseLinked: true })
 
   const authors = ref<AuthorSummary[]>([])
   const authorTotal = ref(0)
@@ -111,7 +121,7 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
     entitiesLoading.value = false
   }
 
-  watch(trimmed, (q) => {
+  watch(libraryQuery, (q) => {
     if (entityTimer) clearTimeout(entityTimer)
     entityGeneration += 1
     authors.value = []
@@ -163,24 +173,25 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
         to: entry.to,
       })),
     )
-    const lists: Record<SidebarListKind, { id: number; name: string; icon?: string | null; bookCount?: number | null }[]> = {
-      library: libraries.value.filter((library) => library.type !== 'podcasts'),
-      smartScope: bookScopes.value,
-      collection: bookCollections.value,
+    const lists: Record<SidebarListKind, ({ id: number; name: string; icon?: string | null } & CountableEntity)[]> = {
+      library: libraries.value,
+      smartScope: smartScopes.value,
+      collection: collections.value,
     }
-    const entities = SIDEBAR_SECTIONS.filter((definition) => definition.medium === 'books').flatMap((definition) =>
-      lists[definition.kind].map((entity) => ({
-        kind: 'place' as const,
-        key: `${definition.kind}:${entity.id}`,
-        label: entity.name,
-        icon: entity.icon || definition.icon,
-        fallbackIcon: definition.icon,
-        meta:
-          entity.bookCount != null
-            ? `${t(ENTITY_KIND_LABEL_KEYS[definition.kind])} · ${formatNumber(entity.bookCount)}`
-            : t(ENTITY_KIND_LABEL_KEYS[definition.kind]),
-        to: { name: definition.routeName, params: { id: entity.id } },
-      })),
+    const entities = SIDEBAR_SECTIONS.flatMap((definition) =>
+      lists[definition.kind].map((entity) => {
+        const kindLabel = t(ENTITY_KIND_LABEL_KEYS[definition.kind])
+        const count = entityCount(entity)
+        return {
+          kind: 'place' as const,
+          key: `${definition.kind}:${entity.id}`,
+          label: entity.name,
+          icon: entity.icon || definition.icon,
+          fallbackIcon: definition.icon,
+          meta: count === null ? kindLabel : `${kindLabel} · ${formatNumber(count)}`,
+          to: { name: definition.routeName, params: { id: entity.id } },
+        }
+      }),
     )
     return [...entities, ...pages]
   })
@@ -198,13 +209,15 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
       icon: toLight ? Sun : Moon,
       run: themeStore.toggleTheme,
     })
-    list.push({
-      kind: 'action',
-      key: 'action:whats-new',
-      label: t('components.appHeader.whatsNew'),
-      icon: Sparkles,
-      run: () => handlers.navigate({ name: 'whats-new' }),
-    })
+    if (!isPublicDemo()) {
+      list.push({
+        kind: 'action',
+        key: 'action:whats-new',
+        label: t('components.appHeader.whatsNew'),
+        icon: Sparkles,
+        run: () => handlers.navigate({ name: 'whats-new' }),
+      })
+    }
     list.push({
       kind: 'action',
       key: 'action:customize-sidebar',
@@ -217,7 +230,7 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
       key: 'action:settings',
       label: t('components.appHeader.settings'),
       icon: Settings,
-      run: () => handlers.navigate({ name: 'settings-libraries' }),
+      run: () => handlers.navigate({ name: isPublicDemo() ? 'settings-appearance-theme' : 'settings-libraries' }),
     })
     return list
   })
@@ -229,6 +242,7 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
       permissions: userPermissions.value,
       isDemoRestricted: isDemoRestrictedAccount.value,
       showBookRequests: showBookRequests.value,
+      publicDemo: isPublicDemo(),
     })
     return searchSettingsNav(groups, trimmed.value, t).map(({ item, group }) => ({
       kind: 'setting' as const,
@@ -245,15 +259,18 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
   const actionHits = computed(() => (isSearching.value ? actions.value.filter((action) => matches(action.label, needle.value)) : []))
 
   const tabs = computed<PaletteTabOption[]>(() => {
-    if (!isSearching.value) return []
-    const options: PaletteTabOption[] = [
-      { id: 'books', label: t('commandPalette.tabs.books'), count: books.total.value },
+    const library: PaletteTabOption = { id: 'all', label: t(canSearchDock.value ? 'commandPalette.kinds.library' : 'commandPalette.tabs.all') }
+    const dockTabs: PaletteTabOption[] = canSearchDock.value ? [{ id: 'dock', label: t('components.appHeader.bookDock') }] : []
+    if (!isSearching.value) return canSearchDock.value ? [library, ...dockTabs] : []
+    if (searchingDock.value) return [library, ...dockTabs]
+    const options = [
+      { id: 'books', label: t('commandPalette.tabs.books'), count: books.bookTotal.value },
       { id: 'authors', label: t('commandPalette.tabs.authors'), count: authorTotal.value },
       { id: 'series', label: t('commandPalette.tabs.series'), count: seriesTotal.value },
       { id: 'settings', label: t('commandPalette.tabs.settings'), count: settingsHits.value.length },
-    ]
-    const all = options.reduce((sum, option) => sum + option.count, 0) + placeHits.value.length
-    return [{ id: 'all', label: t('commandPalette.tabs.all'), count: all }, ...options.filter((option) => option.count > 0)]
+    ] satisfies PaletteTabOption[]
+    library.count = options.reduce((sum, option) => sum + option.count, 0) + placeHits.value.length
+    return [library, ...options.filter((option) => option.count > 0), ...dockTabs]
   })
 
   function moreRow(label: string, target: PaletteTab): PaletteItem {
@@ -261,6 +278,18 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
   }
 
   const sections = computed<PaletteSection[]>(() => {
+    if (searchingDock.value) {
+      const data = dock.results.value
+      if (!data?.items.length) return []
+      return [
+        {
+          id: 'dock',
+          label: t('commandPalette.dockFiles'),
+          count: data.total,
+          items: data.items.map((file) => ({ kind: 'dockFile', key: `dock:${file.id}`, file })),
+        },
+      ]
+    }
     if (!isSearching.value) {
       const result: PaletteSection[] = []
       if (continueReading.value.length) {
@@ -280,7 +309,7 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
     const authorItems: PaletteItem[] = authors.value.map((author) => ({ kind: 'author', key: `author:${author.id}`, author }))
     const seriesItems: PaletteItem[] = series.value.map((entry) => ({ kind: 'series', key: `series:${entry.id}`, series: entry }))
 
-    if (tab.value === 'books') return [{ id: 'books', label: t('commandPalette.sections.books'), count: books.total.value, items: bookItems }]
+    if (tab.value === 'books') return [{ id: 'books', label: t('commandPalette.sections.books'), count: books.bookTotal.value, items: bookItems }]
     if (tab.value === 'authors') return [{ id: 'authors', label: t('commandPalette.sections.authors'), count: authorTotal.value, items: authorItems }]
     if (tab.value === 'series') return [{ id: 'series', label: t('commandPalette.sections.series'), count: seriesTotal.value, items: seriesItems }]
     if (tab.value === 'settings')
@@ -290,8 +319,8 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
     if (bookItems.length) {
       const ranked = rankBooks(books.results.value, trimmed.value).slice(0, ALL_TAB_LIMITS.books)
       const items: PaletteItem[] = ranked.map((book) => ({ kind: 'book', key: `book:${book.id}`, book }))
-      if (books.total.value > ALL_TAB_LIMITS.books) items.push(moreRow(t('commandPalette.showAllBooks', { count: books.total.value }), 'books'))
-      result.push({ id: 'books', label: t('commandPalette.sections.books'), count: books.total.value, items })
+      if (books.total.value > ALL_TAB_LIMITS.books) items.push(moreRow(t('commandPalette.showAllBooks', { count: books.bookTotal.value }), 'books'))
+      result.push({ id: 'books', label: t('commandPalette.sections.books'), count: books.bookTotal.value, items })
     }
     if (authorItems.length) {
       const items = authorItems.slice(0, ALL_TAB_LIMITS.authors)
@@ -318,8 +347,10 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
     return result
   })
 
-  const loading = computed(() => isSearching.value && (books.loading.value || entitiesLoading.value))
-  const settled = computed(() => isSearching.value && books.settled.value && !entitiesLoading.value)
+  const loading = computed(() => isSearching.value && (searchingDock.value ? dock.loading.value : books.loading.value || entitiesLoading.value))
+  const settled = computed(
+    () => isSearching.value && (searchingDock.value ? dock.results.value !== null : books.settled.value && !entitiesLoading.value),
+  )
 
   function clear() {
     books.clear()
@@ -331,6 +362,11 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
     isSearching,
     loading,
     settled,
+    canSearchDock,
+    searchingDock,
+    dockPage: dock.page,
+    dockPageCount: dock.pageCount,
+    dockFailed: dock.failed,
     hasMoreBooks: books.hasMore,
     loadingMoreBooks: books.loadingMore,
     loadMoreBooks: books.loadMore,

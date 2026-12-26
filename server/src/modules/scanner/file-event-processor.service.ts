@@ -6,17 +6,19 @@ import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { pathsReferToSameEntry } from '../../common/utils/path-identity.utils';
 import { selectPrimaryFile } from '../../common/utils/primary-file-selection.utils';
 
+import { BookConsolidationService } from '../book-consolidation/book-consolidation.service';
 import { BookCoverStore } from '../book-cover-store/book-cover-store.service';
 import { CoverSlotReconciler } from '../metadata/cover-slot-reconciler.service';
 import { classifyFile, DEFAULT_FORMAT_PRIORITY } from './lib/classify';
-import { matchesRecordedFileState } from './lib/file-identity';
+import { computeFileHash } from './lib/hash';
+import { isRecordedFile } from './lib/recorded-file';
 import { ScannerRepository } from './scanner.repository';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
 
 export type FileEventResult =
   | { type: 'book-missing'; libraryId: number; bookIds: number[] }
   | { type: 'book-restored'; libraryId: number; bookIds: number[] }
-  | { type: 'book-moved'; libraryId: number; bookIds: number[] }
+  | { type: 'book-moved'; libraryId: number; bookIds: number[]; previousRelPaths?: ReadonlyMap<number, string | null> }
   | { type: 'book-transferred'; fromLibraryId: number; toLibraryId: number; bookIds: number[] }
   | { type: 'scan-required'; scope: 'file' | 'directory' }
   | { type: 'noop' };
@@ -32,6 +34,7 @@ export class FileEventProcessorService {
   constructor(
     private readonly scannerRepo: ScannerRepository,
     private readonly coverStore: BookCoverStore,
+    private readonly consolidation: BookConsolidationService,
     @Optional() private readonly coverReconciler?: CoverSlotReconciler,
   ) {}
 
@@ -177,16 +180,22 @@ export class FileEventProcessorService {
       (await this.scannerRepo.findMissingBookByFolderPath(absolutePath, scopeLibraryId));
     if (book) {
       const libraryFolderPath = await this.scannerRepo.findLibraryFolderPath(book.libraryFolderId);
-      await this.scannerRepo.createBookFile({
-        bookId: book.id,
-        libraryFolderId: book.libraryFolderId,
-        absolutePath,
-        relPath: libraryFolderPath ? relative(libraryFolderPath, absolutePath) : undefined,
-        ...this.statToFileInfo(fileStat),
-        format,
-        role: 'content',
-        ...(await this.inspectMediaOverlayFields(absolutePath, format)),
-      });
+      try {
+        await this.scannerRepo.createBookFile({
+          bookId: book.id,
+          libraryFolderId: book.libraryFolderId,
+          absolutePath,
+          relPath: libraryFolderPath ? relative(libraryFolderPath, absolutePath) : undefined,
+          ...this.statToFileInfo(fileStat),
+          format,
+          role: 'content',
+          ...(await this.inspectMediaOverlayFields(absolutePath, format)),
+        });
+      } catch (err) {
+        // The folder's own event can move a record onto this path first; a scan then settles the book.
+        if (!(await this.scannerRepo.findBookFileByAbsolutePath(absolutePath))) throw err;
+        return { type: 'scan-required', scope: 'file' };
+      }
 
       await this.refreshPrimaryFile(book.id, book.libraryId);
       await this.scannerRepo.markBooksAsPresent([book.id]);
@@ -381,6 +390,14 @@ export class FileEventProcessorService {
         sourceFileId: sourceFile.id,
         duplicateBookId: candidate.bookId,
         duplicateFileId: candidate.file.id,
+        // A duplicate someone already read or shelved keeps that data on the moved book.
+        absorbDuplicate: (tx) =>
+          this.consolidation.absorbDuplicate(tx, {
+            targetBookId: bookId,
+            duplicateBookId: candidate.bookId,
+            incomingFiles: [{ fileId: sourceFile.id, absolutePath: candidate.file.absolutePath }],
+            mergedByUserId: null,
+          }),
       });
       if (!moved) continue;
       await this.coverStore.removeCoverDirectory(moved.duplicateBookId).catch(() => undefined);
@@ -403,7 +420,6 @@ export class FileEventProcessorService {
 
     const match = await this.scannerRepo.findBookFileWithContextByIno(ino, scopeLibraryId);
     if (!match || match.file.absolutePath === newAbsolutePath) return { type: 'noop' };
-    if (!matchesRecordedFileState(match.file, { sizeBytes: Number(fileStat.size), mtime: fileStat.mtime })) return { type: 'noop' };
 
     const { file, libraryId: rowLibraryId, folderPath: oldFolderPath, libraryFolderPath } = match;
 
@@ -442,14 +458,29 @@ export class FileEventProcessorService {
       }
     }
 
+    // Inside one book folder the inode is taken on its own, so a file edited as it was renamed keeps its record.
+    const found = { absolutePath: newAbsolutePath, sizeBytes: Number(fileStat.size), mtime: fileStat.mtime };
+    if (newFolderPath !== oldFolderPath && !(await isRecordedFile(file, found, computeFileHash))) {
+      this.logger.log(
+        `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" action=skip_reused_inode - same inode but not the same file`,
+      );
+      return { type: 'noop' };
+    }
+
     const { format } = classifyFile(newAbsolutePath);
-    await this.scannerRepo.updateBookFile(file.id, {
-      absolutePath: newAbsolutePath,
-      relPath: relative(libraryFolderPath, newAbsolutePath),
-      ...this.statToFileInfo(fileStat),
-      format,
-      ...(await this.inspectMediaOverlayFields(newAbsolutePath, format)),
-    });
+    try {
+      await this.scannerRepo.updateBookFile(file.id, {
+        absolutePath: newAbsolutePath,
+        relPath: relative(libraryFolderPath, newAbsolutePath),
+        ...this.statToFileInfo(fileStat),
+        format,
+        ...(await this.inspectMediaOverlayFields(newAbsolutePath, format)),
+      });
+    } catch (err) {
+      // The file's own event can record this path while its folder's event is still moving a record onto it.
+      if (!(await this.scannerRepo.findBookFileByAbsolutePath(newAbsolutePath))) throw err;
+      return { type: 'noop' };
+    }
 
     if (newFolderPath !== oldFolderPath) {
       await this.scannerRepo.updateBookFolderPath(file.bookId, newFolderPath);
@@ -459,7 +490,7 @@ export class FileEventProcessorService {
     this.logger.log(
       `[scanner.file_event.move] [end] libraryId=${rowLibraryId} bookId=${file.bookId} from="${sanitizeLogValue(file.absolutePath)}" to="${sanitizeLogValue(newAbsolutePath)}" - moved file detected`,
     );
-    return { type: 'book-moved', libraryId: rowLibraryId, bookIds: [file.bookId] };
+    return { type: 'book-moved', libraryId: rowLibraryId, bookIds: [file.bookId], previousRelPaths: new Map([[file.bookId, file.relPath]]) };
   }
 
   private statToFileInfo(s: FsStat): { ino: bigint; sizeBytes: number; mtime: Date } {
@@ -494,6 +525,7 @@ export class FileEventProcessorService {
     if (!entries) return { type: 'scan-required', scope: 'directory' };
 
     const movedBookIds: number[] = [];
+    const previousRelPaths = new Map<number, string | null>();
     let detectedLibraryId: number | null = null;
     let contentFound = false;
     let scanRequired = false;
@@ -523,6 +555,7 @@ export class FileEventProcessorService {
       const result = await this.detectMovedFile(fullPath, s, scopeLibraryId);
       if (result.type === 'book-moved') {
         movedBookIds.push(...result.bookIds);
+        for (const [bookId, relPath] of result.previousRelPaths ?? []) previousRelPaths.set(bookId, relPath);
         detectedLibraryId = result.libraryId;
       } else if (result.type === 'noop') {
         scanRequired = true;
@@ -535,7 +568,7 @@ export class FileEventProcessorService {
     this.logger.log(
       `[scanner.file_event.move_dir] [end] libraryId=${detectedLibraryId} dirPath="${sanitizeLogValue(dirPath)}" movedCount=${movedBookIds.length} - moved books detected in directory`,
     );
-    return { type: 'book-moved', libraryId: detectedLibraryId, bookIds: movedBookIds };
+    return { type: 'book-moved', libraryId: detectedLibraryId, bookIds: movedBookIds, previousRelPaths };
   }
 
   private pickPrimaryFile<T extends { id: number; format: string | null; sizeBytes: number | null; mediaOverlayAvailable?: boolean | null }>(

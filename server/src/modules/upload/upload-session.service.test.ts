@@ -19,6 +19,9 @@ describe('UploadSessionService', () => {
   let storage: Record<string, any>;
   let upload: Record<string, any>;
   let library: Record<string, any>;
+  let bookDockIngest: Record<string, any>;
+  let libraryDocks: Record<string, any>;
+  let receiver: Record<string, any>;
   const validator = new UploadValidatorService();
   const user = { id: 7, isSuperuser: false, permissions: [Permission.LibraryUpload, Permission.BookDockAccess] } as any;
 
@@ -54,11 +57,12 @@ describe('UploadSessionService', () => {
       findProcessing: vi.fn(() => []),
       findExpiredReceiving: vi.fn(() => []),
       deleteTerminalBefore: vi.fn(() => undefined),
-      findCapabilityLibraries: vi.fn(() => [{ id: 1, name: 'Main', allowedFormats: ['epub', 'pdf'], organizationMode: 'book_per_folder' }]),
-      findCapabilityFolders: vi.fn(() => [{ id: 2, libraryId: 1, path: '/books/Main Shelf' }]),
+      findCapabilityLibraries: vi.fn((ids: number[]) =>
+        ids.includes(1) ? [{ id: 1, name: 'Main', allowedFormats: ['epub', 'pdf'], organizationMode: 'book_per_folder' }] : [],
+      ),
+      findCapabilityFolders: vi.fn((ids: number[]) => (ids.includes(1) ? [{ id: 2, libraryId: 1, path: '/books/Main Shelf' }] : [])),
       findLibrary: vi.fn((id: number) => {
-        if (id === 1) return { id: 1, type: 'books', allowedFormats: ['epub', 'pdf'], organizationMode: 'book_per_folder' };
-        if (id === 3) return { id: 3, type: 'podcasts', allowedFormats: [], organizationMode: 'book_per_folder' };
+        if (id === 1) return { id: 1, allowedFormats: ['epub', 'pdf'], organizationMode: 'book_per_folder' };
         return null;
       }),
       folderBelongsToLibrary: vi.fn((folderId: number, libraryId: number) => folderId === 2 && libraryId === 1),
@@ -69,7 +73,6 @@ describe('UploadSessionService', () => {
           return {
             id: 9,
             libraryId: 1,
-            libraryType: 'books',
             allowedFormats: ['epub', 'pdf'],
             organizationMode: 'book_per_folder',
             folderPath: root,
@@ -79,7 +82,6 @@ describe('UploadSessionService', () => {
           return {
             id: 8,
             libraryId: 1,
-            libraryType: 'books',
             allowedFormats: ['epub', 'pdf'],
             organizationMode: 'book_per_folder',
             folderPath: join(root, 'a-book-that-is-a-file.cbz'),
@@ -101,8 +103,17 @@ describe('UploadSessionService', () => {
       addFileToBook: vi.fn(() => ({ id: 22 })),
     };
     library = {
-      findAccessibleLibraryIds: vi.fn(() => [1]),
-      verifyUserAccess: vi.fn(() => undefined),
+      findEditableLibraryIds: vi.fn(() => [1]),
+      verifyAccessLevel: vi.fn(() => undefined),
+    };
+    bookDockIngest = { ingestUpload: vi.fn(() => 31) };
+    receiver = {
+      admit: vi.fn(() => undefined),
+      progress: vi.fn(() => undefined),
+      receive: vi.fn(() => undefined),
+    };
+    libraryDocks = {
+      resolveUploadDock: vi.fn((_user: unknown, libraryId: number) => ({ dockId: 5, libraryId, folderId: 2, folderName: 'Main' })),
     };
     service = new UploadSessionService(
       { appDataPath: root } as any,
@@ -113,7 +124,11 @@ describe('UploadSessionService', () => {
       storage as any,
       upload as any,
       { processNewBookImport: vi.fn(() => undefined) } as any,
-      { get: vi.fn() } as any,
+      {
+        get: vi.fn((token: { name: string }) =>
+          token.name === 'LibraryDockService' ? libraryDocks : token.name === 'RequestUploadReceiver' ? receiver : bookDockIngest,
+        ),
+      } as any,
     );
   });
 
@@ -204,13 +219,6 @@ describe('UploadSessionService', () => {
     await service.create(dto, user);
 
     await expect(service.create({ ...dto, sizeBytes: 11 }, user)).rejects.toBeInstanceOf(ConflictException);
-  });
-
-  it('refuses a library that does not hold books', async () => {
-    await expect(service.create({ ...createDto(), target: { kind: 'library', libraryId: 3 } } as any, user)).rejects.toMatchObject({
-      response: { errorCode: UploadErrorCode.InvalidTarget },
-    });
-    expect(repo.create).not.toHaveBeenCalled();
   });
 
   it('enforces upload permission and library-folder ownership before creating files', async () => {
@@ -326,6 +334,35 @@ describe('UploadSessionService', () => {
     });
   });
 
+  it('keeps a staged library upload pending when global upload permission is revoked', async () => {
+    const content = Buffer.from('%PDF-1.7');
+    const response = await service.create({ ...createDto(), sizeBytes: content.length }, user);
+    const row = rows.get(response.id);
+    await writeFile(row.stagingPath, content);
+    rows.set(response.id, { ...row, receivedBytes: content.length });
+
+    await expect(service.complete(response.id, { ...user, permissions: [] })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(rows.get(response.id)).toMatchObject({ status: 'receiving' });
+    expect(upload.uploadForSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['library', { kind: 'library', libraryId: 1, folderId: 2 }],
+    ['existing book', { kind: 'existing_book', bookId: 9 }],
+  ])('refuses to complete a staged %s upload once Editor access is revoked', async (_name, target) => {
+    const content = Buffer.from('%PDF-1.7');
+    const response = await service.create({ ...createDto(), target, sizeBytes: content.length } as any, user);
+    const row = rows.get(response.id);
+    await writeFile(row.stagingPath, content);
+    rows.set(response.id, { ...row, receivedBytes: content.length });
+    library.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+
+    await expect(service.complete(response.id, user)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(rows.get(response.id)).toMatchObject({ status: 'receiving' });
+    expect(upload.uploadForSession).not.toHaveBeenCalled();
+    expect(upload.addFileToBook).not.toHaveBeenCalled();
+  });
+
   it('validates and adds a completed session to an existing book', async () => {
     const dto = { ...createDto(), sizeBytes: 9, target: { kind: 'existing_book', bookId: 9 } } as any;
     const response = await service.create(dto, user);
@@ -378,6 +415,161 @@ describe('UploadSessionService', () => {
     await vi.waitFor(() => expect(rows.get(response.id).status).toBe('failed'));
     expect(rows.get(response.id).errorCode).toBe(UploadErrorCode.ImportFailed);
     expect(rows.get(response.id).errorMessage).not.toContain('/books/secret');
+  });
+
+  describe('book request targets', () => {
+    const requestDto = (filename: string, sizeBytes: number, idempotencyKey = 'request-file-41') =>
+      ({ filename, sizeBytes, idempotencyKey, target: { kind: 'book_request', requestFileId: 41 } }) as any;
+    // No library or dock permission: sending a request's files is the request's question.
+    const fulfiller = { id: 7, isSuperuser: false, permissions: [] } as any;
+
+    async function received(filename: string, contents: string | Buffer) {
+      const size = Buffer.byteLength(contents);
+      const response = await service.create(requestDto(filename, size), fulfiller);
+      const row = rows.get(response.id);
+      await writeFile(row.stagingPath, contents);
+      rows.set(response.id, { ...row, receivedBytes: size });
+      return response;
+    }
+
+    it('asks the request whether it expects this file before taking a byte', async () => {
+      const response = await service.create(requestDto('Track 01.mp3', 9), fulfiller);
+
+      expect(receiver.admit).toHaveBeenCalledWith(41, 'Track 01.mp3', 9, fulfiller);
+      expect(response.target).toEqual({ kind: 'book_request', requestFileId: 41 });
+      expect(rows.get(response.id)).toMatchObject({ targetKind: 'book_request', targetRequestFileId: 41 });
+    });
+
+    it('refuses the session when the request does not expect the file', async () => {
+      receiver.admit.mockRejectedValueOnce(uploadError.invalidTarget('This upload has ended'));
+
+      await expect(service.create(requestDto('Track 01.mp3', 9), fulfiller)).rejects.toMatchObject({
+        response: { errorCode: UploadErrorCode.InvalidTarget },
+      });
+      expect(repo.create).not.toHaveBeenCalled();
+    });
+
+    it('hands a finished book file to the request and completes the session', async () => {
+      const response = await received('Track 01.mp3', 'ID3AAAAAA');
+
+      const result = await service.complete(response.id, fulfiller);
+
+      expect(receiver.receive).toHaveBeenCalledWith(41, rows.get(response.id).stagingPath, fulfiller);
+      expect(result.status).toBe('completed');
+    });
+
+    it('takes artwork and archives, which a library upload refuses', async () => {
+      const cover = await received('cover.jpg', 'not checked');
+      await expect(service.complete(cover.id, fulfiller)).resolves.toMatchObject({ status: 'completed' });
+
+      const archive = await service.create(requestDto('book.zip', 4, 'request-file-42'), fulfiller);
+      await writeFile(rows.get(archive.id).stagingPath, 'PK\x03\x04');
+      rows.set(archive.id, { ...rows.get(archive.id), receivedBytes: 4 });
+      await expect(service.complete(archive.id, fulfiller)).resolves.toMatchObject({ status: 'completed' });
+    });
+
+    it('still refuses a book file whose contents are not what its name says', async () => {
+      const response = await received('Book.epub', 'not a zip');
+
+      await expect(service.complete(response.id, fulfiller)).rejects.toMatchObject({ response: { errorCode: UploadErrorCode.InvalidContent } });
+      expect(receiver.receive).not.toHaveBeenCalled();
+    });
+
+    it('fails the session when the request turns the file away at the end', async () => {
+      receiver.receive.mockRejectedValueOnce(uploadError.invalidTarget('This upload has ended'));
+      const response = await received('Track 01.mp3', 'ID3AAAAAA');
+
+      await expect(service.complete(response.id, fulfiller)).rejects.toMatchObject({ response: { errorCode: UploadErrorCode.InvalidTarget } });
+      expect(rows.get(response.id)).toMatchObject({ status: 'failed', errorCode: UploadErrorCode.InvalidTarget });
+    });
+
+    it('cancels the sessions still sending an ended upload', async () => {
+      const response = await service.create(requestDto('Track 01.mp3', 9), fulfiller);
+      repo.findReceivingForRequestFiles = vi.fn(() => [rows.get(response.id)]);
+
+      await service.cancelForRequestFiles([41]);
+
+      expect(repo.findReceivingForRequestFiles).toHaveBeenCalledWith([41]);
+      expect(rows.get(response.id).status).toBe('cancelled');
+      expect(storage.cleanup).toHaveBeenCalledWith(rows.get(response.id).stagingPath);
+    });
+  });
+
+  describe('Book Dock targets', () => {
+    async function received(target: Record<string, unknown>, idempotencyKey = 'upload-key-dock') {
+      const response = await service.create({ ...createDto(), sizeBytes: 9, idempotencyKey, target } as any, user);
+      await writeFile(rows.get(response.id).stagingPath, '%PDF-1234');
+      rows.set(response.id, { ...rows.get(response.id), receivedBytes: 9 });
+      return response;
+    }
+
+    async function completed(id: string) {
+      await expect(service.complete(id, user)).resolves.toMatchObject({ status: 'processing' });
+      await vi.waitFor(() => expect(rows.get(id).status).toBe('completed'));
+      return service.get(id, user);
+    }
+
+    it('lands an upload without a library in Unsorted, exactly as before', async () => {
+      const response = await received({ kind: 'book_dock' });
+
+      expect(response.target).toEqual({ kind: 'book_dock' });
+      expect(rows.get(response.id).targetLibraryId).toBeNull();
+      const result = await completed(response.id);
+
+      expect(bookDockIngest.ingestUpload).toHaveBeenCalledWith('book.pdf', expect.anything(), user.id, undefined);
+      expect(libraryDocks.resolveUploadDock).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ status: 'completed', bookDockFileId: 31, target: { kind: 'book_dock' } });
+    });
+
+    it("checks a library's dock before any bytes arrive, again on completion, and lands the file there", async () => {
+      const response = await received({ kind: 'book_dock', libraryId: 1 });
+
+      expect(libraryDocks.resolveUploadDock).toHaveBeenCalledWith(user, 1, 'book.pdf');
+      expect(response.target).toEqual({ kind: 'book_dock', libraryId: 1 });
+      expect(rows.get(response.id).targetLibraryId).toBe(1);
+      const result = await completed(response.id);
+
+      expect(libraryDocks.resolveUploadDock).toHaveBeenCalledTimes(2);
+      expect(repo.findLibraryAllowedFormats).toHaveBeenCalledWith(1);
+      expect(bookDockIngest.ingestUpload).toHaveBeenCalledWith('book.pdf', expect.anything(), user.id, {
+        dockId: 5,
+        libraryId: 1,
+        folderId: 2,
+        folderName: 'Main',
+      });
+      expect(result).toMatchObject({ status: 'completed', bookDockFileId: 31, target: { kind: 'book_dock', libraryId: 1 } });
+    });
+
+    it('creates nothing when the dock refuses the upload', async () => {
+      libraryDocks.resolveUploadDock.mockImplementationOnce(() => {
+        throw uploadError.invalidTarget('This library has no Library Dock turned on');
+      });
+
+      await expect(service.create({ ...createDto(), target: { kind: 'book_dock', libraryId: 1 } } as any, user)).rejects.toMatchObject({
+        response: { errorCode: UploadErrorCode.InvalidTarget },
+      });
+      expect(rows.size).toBe(0);
+    });
+
+    it('fails the import with its code when the dock was turned off while the bytes arrived', async () => {
+      const response = await received({ kind: 'book_dock', libraryId: 1 });
+      libraryDocks.resolveUploadDock.mockImplementationOnce(() => {
+        throw uploadError.invalidTarget('This library has no Library Dock turned on');
+      });
+
+      await expect(service.complete(response.id, user)).resolves.toMatchObject({ status: 'processing' });
+      await vi.waitFor(() => expect(rows.get(response.id)).toMatchObject({ status: 'failed', errorCode: UploadErrorCode.InvalidTarget }));
+      expect(bookDockIngest.ingestUpload).not.toHaveBeenCalled();
+    });
+
+    it("reuses a key only for the same library's dock", async () => {
+      const first = await service.create({ ...createDto(), target: { kind: 'book_dock', libraryId: 1 } } as any, user);
+
+      await expect(service.create({ ...createDto(), target: { kind: 'book_dock', libraryId: 1 } } as any, user)).resolves.toMatchObject({
+        id: first.id,
+      });
+      await expect(service.create({ ...createDto(), target: { kind: 'book_dock' } } as any, user)).rejects.toBeInstanceOf(ConflictException);
+    });
   });
 
   it('hides sessions owned by another account and refuses cancellation during processing', async () => {

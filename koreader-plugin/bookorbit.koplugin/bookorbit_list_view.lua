@@ -27,7 +27,7 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
 local util = require("util")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local BoardMetrics = require("bookorbit_board_metrics")
 local BoardUI = require("bookorbit_board_ui")
@@ -49,7 +49,7 @@ local function clamp(v, lo, hi) if v < lo then return lo end if v > hi then retu
 
 -- The screen's width in dp, rounded as the design mock rounds it.
 local function screenW()
-    return math.floor(BoardMetrics.get().W * 1000 + 0.5) / 1000
+    return BoardMetrics.layoutW()
 end
 ListView.screenW = screenW
 
@@ -144,8 +144,7 @@ function ListView.frame(screen_w, screen_h, o)
     local w = screen_w - 2 * mx
     local top, bottom = px(6), px(8)
     local tb = o.toolbar and px(44) or 0
-    local band = o.offline and (px(32) + px(8)) or 0
-    local content_h = screen_h - top - bottom - px(64) - tb - band - px(8) - px(40)
+    local content_h = screen_h - top - bottom - px(64) - tb - px(8) - px(40)
     return { mx = mx, w = w, content_h = content_h, top = top, bottom = bottom }
 end
 
@@ -159,11 +158,16 @@ end
 
 -- The board's 64dp header: back, title over one sub line, device status,
 -- search and the menu. While selecting: no back, no search, ✕ ends it.
+-- o.connect: the page is shown without the server, and says so with a button
+-- that connects.
 function ListView.header(w, o)
     local box = px(44)
     local tap = math.floor((box - px(24)) / 2)
     local select = o.select
-    local status = BoardUI.statusCluster({ clock = o.clock })
+    local status = BoardUI.statusCluster({
+        clock = o.clock,
+        connect = o.connect and function(button) return region(button, { kind = "connect" }, "header", "connect") end or nil,
+    })
     local right = {}
     table.insert(right, space(px(8), 1))
     table.insert(right, status)
@@ -180,11 +184,17 @@ function ListView.header(w, o)
     local row_w = w + tap + (select and 0 or tap)
     local lead = select and 0 or (box - px(4))
     local title_w = row_w - lead - right_w
-    local title = text(o.title or "", { s = 22, b = true, w = title_w, data = o.title_data })
+    -- A long title steps down to 18 before it is cut.
+    local title_s = 22
+    while title_s > 18 and textWidth(o.title or "", { s = title_s, b = true }) > title_w do title_s = title_s - 1 end
+    local title = text(o.title or "", { s = title_s, b = true, w = title_w, data = o.title_data })
     local sub
     if o.sub then
         if type(o.sub) == "table" then sub = runs(o.sub, { s = 13, col = INK.g4, w = title_w, data = true })
-        else sub = text(o.sub, { s = 13, col = INK.g4, w = title_w, data = true }) end
+        else
+            local line = o.sub_short and textWidth(o.sub, { s = 13 }) > title_w and o.sub_short or o.sub
+            sub = text(line, { s = 13, col = INK.g4, w = title_w, data = true })
+        end
     end
     local col = vstack({ w = title_w }, { title, sub or false })
     local items = { space(lead, 1), col, flex(0) }
@@ -343,14 +353,12 @@ ListView.RAIL_W = function() return px(30) + px(12) end
 
 -- -------------------------------------------------------------- the covers
 -- A cover in a hairline frame. Covers within 30% of 2:3 are cropped to fill;
--- other shapes sit centred on a gray plate. Dimmed when offline and not on
--- this device, since it cannot open until the server is back.
+-- other shapes sit centred on a gray plate.
 local function cover(book, w, h, o)
     o = o or {}
     local path = env and env.thumb and env.thumb(book) or nil
-    local dim = env and env.offline and not (env.on_device and env.on_device(book))
     if path then
-        return BoardUI.cover(book, w, h, { path = path, border = math.max(1, px(0.75)), border_col = INK.gb, crop_tol = 0.3, plate = true, dim = dim })
+        return BoardUI.cover(book, w, h, { path = path, border = math.max(1, px(0.75)), border_col = INK.gb, crop_tol = 0.3, plate = true })
     end
     return BoardUI.box({ w = w, h = h, border = math.max(1, px(0.75)), border_col = INK.gb, bg = INK.ge }, space(1, 1))
 end
@@ -716,17 +724,38 @@ end
 -- starts. Wide screens run it in two columns, like a printed index, when
 -- each column keeps a readable title (440dp).
 function ListView.indexColumns(total_w)
-    local W = total_w / BoardMetrics.get().dp
+    local W = BoardMetrics.layoutDp(total_w)
     return ((W - 28) / 2 >= 440) and 2 or 1
+end
+
+-- Characters, not bytes, so a Cyrillic or Greek initial reads as one letter.
+local function charCount(label)
+    return select(2, label:gsub("[^\128-\191]", ""))
 end
 
 local function gutterMark(gw, label, carried)
     if gw <= 0 then return nil end
     local items = { space(nil, px(9)) }
     if label and label ~= "" then
-        table.insert(items, text(label, { s = #label > 1 and 13 or 22, b = true, serif = #label == 1, col = carried and INK.g9 or INK.black, w = gw - px(4), data = true }))
+        local letter = charCount(label) == 1
+        table.insert(items, text(label, { s = letter and 22 or 13, b = true, serif = letter, col = carried and INK.g9 or INK.black, w = gw - px(4), data = true }))
     end
     return vstack({ w = gw }, items)
+end
+
+-- Wide enough for the longest group name on the page ("Сегодня" next to
+-- "Today"), within limits, so a translation is not cut short.
+local function gutterWidth(gw, o)
+    if gw <= 0 then return gw end
+    local widest, seen = 0, {}
+    for _i, entry in ipairs(o.entries or {}) do
+        local g = o.groupOf(entry)
+        if type(g) == "string" and g ~= "" and not seen[g] and charCount(g) > 1 then
+            seen[g] = true
+            widest = math.max(widest, text(g, { s = 13, b = true }):getSize().w)
+        end
+    end
+    return math.max(gw, math.min(px(72), widest + px(6)))
 end
 
 -- o: entries (this page), rows_per_col, row_h, gutter (dp), rail, groupOf,
@@ -735,6 +764,7 @@ end
 function ListView.indexList(w, hh, o)
     local gw = px(o.gutter or 34)
     if o.gutter == 0 then gw = 0 end
+    gw = gutterWidth(gw, o)
     local rail = o.rail
     local total = w - (rail and ListView.RAIL_W() or 0)
     local ncols = o.cols or ListView.indexColumns(total)
@@ -783,7 +813,7 @@ local function CAP() return px(8) + lh1(13) + px(1) + lh1(11) end
 ListView.CAP = CAP
 
 function ListView.gridCols(gw_px)
-    local gw = gw_px / BoardMetrics.get().dp
+    local gw = BoardMetrics.layoutDp(gw_px)
     return gw >= 860 and 6 or gw >= 640 and 5 or gw >= 440 and 4 or 3
 end
 
@@ -965,7 +995,7 @@ function ListView.pill(label, o)
     if o.icon then table.insert(items, icon(o.icon, px(o.icon_size or 18), { col = fg, sw = 2.5 })) end
     table.insert(items, text(label, { s = o.s or 15, b = true, col = o.disabled and INK.gb or dark and INK.white or INK.black }))
     local content = hstack({ gap = px(8) }, items)
-    local w = wOf(content) + 2 * px(o.pad_x or 18)
+    local w = o.w or wOf(content) + 2 * px(o.pad_x or 18)
     local border = kind == "outline" and math.max(1, px(1.5)) or 0
     local body = hstack({ w = w - 2 * border, h = h - 2 * border }, { flex(0), content, flex(0) })
     return BoardUI.box({ w = w, h = h, radius = math.floor(h / 2), border = border, border_col = o.disabled and INK.gb or INK.black, bg = dark and INK.black or INK.white }, body)
@@ -973,7 +1003,8 @@ end
 
 -- --------------------------------------------------------------- states
 function ListView.empty(w, hh, o)
-    local action = o.action and region(ListView.pill(o.action.label, { kind = "outline", h = 40, s = 14 }), o.action.action, "empty", "empty-action") or nil
+    local style = o.action and o.action.solid and { h = 44, s = 15, pad_x = 22 } or { kind = "outline", h = 40, s = 14 }
+    local action = o.action and region(ListView.pill(o.action.label, style), o.action.action, "empty", "empty-action") or nil
     local items = {
         flex(0),
         BoardUI.circle(px(64), { bg = INK.ge }, icon(o.icon, px(28), { sw = 2 })),
@@ -990,21 +1021,36 @@ function ListView.empty(w, hh, o)
     return vstack({ w = w, h = hh, align = "center" }, items)
 end
 
-function ListView.offlineBand(w, note)
-    local inner = hstack({ h = px(32), gap = px(8) }, {
-        space(px(12) - px(8), 1),
-        icon("cloud-off", px(16), { sw = 2.25, col = "g3" }),
-        runs({ { t = _("Offline"), b = true, col = INK.black }, { t = " · " .. (note or _("saved list. Books on this device open.")), col = INK.g3 } }, { s = 12, w = w - px(48) }),
-    })
-    return BoardUI.box({ w = w, h = px(32), radius = px(16), bg = INK.ge }, inner)
-end
 
 -- Replaces the pager while books are chosen.
 function ListView.selectBar(w, count, actions)
-    local items = { runs({ { t = tostring(count), b = true }, { t = " " .. _("selected") } }, { s = 15 }), flex(px(8)) }
+    -- On a narrow screen the buttons lose their icons, then the count its
+    -- word, then the buttons tighten, before anything runs off the edge.
+    local steps = {
+        { icons = true, word = true, s = 14, pad = 14 },
+        { icons = false, word = true, s = 14, pad = 14 },
+        { icons = false, word = false, s = 14, pad = 12 },
+        { icons = false, word = false, s = 13, pad = 10 },
+    }
+    local function count_label(step)
+        local number = { t = tostring(count), b = true }
+        if not step.word then return runs({ number }, { s = 15 }) end
+        -- TRANSLATORS: how many items are selected; %1 is the count, shown bold.
+        return runs(BoardUI.styled(_.ngettext("%1 selected", "%1 selected", count), { number }), { s = 15 })
+    end
+    local function pill(a, step)
+        return ListView.pill(a.label, { kind = a.kind or "outline", icon = step.icons and a.icon or nil, h = 40, s = step.s, pad_x = step.pad, disabled = a.disabled })
+    end
+    local chosen = steps[#steps]
+    for _i, step in ipairs(steps) do
+        local need = wOf(count_label(step)) + px(8) + (#actions - 1) * px(8)
+        for _j, a in ipairs(actions) do need = need + wOf(pill(a, step)) end
+        if need <= w then chosen = step; break end
+    end
+    local items = { count_label(chosen), flex(px(8)) }
     for i, a in ipairs(actions) do
         if i > 1 then table.insert(items, space(px(8), 1)) end
-        local p = ListView.pill(a.label, { kind = a.kind or "outline", icon = a.icon, h = 40, s = 14, pad_x = 14, disabled = a.disabled })
+        local p = pill(a, chosen)
         table.insert(items, a.disabled and p or region(p, a.action, "select-bar", "select-" .. i))
     end
     return mark("pager", hstack({ w = w, h = px(48) }, items))
@@ -1048,7 +1094,8 @@ end
 
 -- A sheet head: title and a control on the right.
 local function sheetHead(w, title, right)
-    return hstack({ w = w, h = px(32) }, { text(title, { s = 18, b = true }), flex(px(8)), right or false })
+    local h = math.max(px(32), right and hOf(right) or 0)
+    return hstack({ w = w, h = h }, { text(title, { s = 18, b = true }), flex(px(8)), right or false })
 end
 local function sheetLabel(w, t) return text(t, { s = 13, b = true, col = INK.g4, w = w }) end
 ListView.sheetHead, ListView.sheetLabel = sheetHead, sheetLabel
@@ -1064,13 +1111,21 @@ local function groupRow(w, o)
     local icon_w = o.icon and (px(24) + px(14)) or 0
     local right_w = right and (wOf(right) + px(12)) or 0
     local items = {}
+    local s = o.s or 15
+    local label_w = w - icon_w - right_w
+    local label_s = BoardUI.fitSize(o.label, { s = s, b = o.bold }, label_w, s - 2)
+    -- A label too long even two sizes down takes a second line, and the
+    -- row grows to hold it.
+    local lines = BoardUI.fitSize(o.label, { s = s - 2, b = o.bold }, label_w, s - 3) < s - 2 and 2 or nil
+    local label = text(o.label, { s = label_s, b = o.bold, w = label_w, lines = lines })
+    local h = math.max(px(o.h or 50), label:getSize().h + px(12))
     if o.icon then
-        table.insert(items, hstack({ w = px(24), h = px(o.h or 50) }, { flex(0), icon(o.icon, px(22), { sw = 2 }), flex(0) }))
+        table.insert(items, hstack({ w = px(24), h = h }, { flex(0), icon(o.icon, px(22), { sw = 2 }), flex(0) }))
         table.insert(items, space(px(14), 1))
     end
-    table.insert(items, text(o.label, { s = o.s or 15, b = o.bold, w = w - icon_w - right_w }))
+    table.insert(items, label)
     if right then table.insert(items, flex(px(12))); table.insert(items, right) end
-    return region(hstack({ w = w, h = px(o.h or 50) }, items), o.action, o.row or ("sheet-row-" .. o.label), o.key)
+    return region(hstack({ w = w, h = h }, items), o.action, o.row or ("sheet-row-" .. o.label), o.key)
 end
 ListView.groupRow = groupRow
 
@@ -1087,10 +1142,11 @@ ListView.groupCard = groupCard
 
 -- The sheet's frame: a top sheet (from the toolbar) or a bottom sheet (from
 -- the pager); a popover on wide screens.
--- o: kind ("top"/"bottom"), pop_w (dp), top (px, popover), build(inner_w).
+-- o: kind ("top"/"bottom"), pop_w (dp), top (px, popover), build(inner_w);
+-- home, for a sheet over Home: the frame of its Add a widget sheet.
 function ListView.sheet(screen_w, screen_h, o)
     local mx = ListView.mx()
-    local pad = px(16)
+    local pad = px(o.home and 18 or 16)
     local wide = screenW() >= 760
     local pw = wide and math.min(px(o.pop_w or 460), screen_w - 2 * mx) or screen_w
     local pad_x = wide and pad or mx
@@ -1098,18 +1154,78 @@ function ListView.sheet(screen_w, screen_h, o)
     -- The tallest body that fits between the header and the bottom edge.
     local header_bottom = px(6) + px(64)
     local max_body = screen_h - header_bottom - px(8) - 2 * pad
-    local body_items = o.build(inner, max_body)
     local gap = px(14)
-    local spaced = {}
-    for _i, item in ipairs(body_items) do
-        if item then
-            if #spaced > 0 then table.insert(spaced, space(nil, gap)) end
-            table.insert(spaced, item)
+    local function stack(items, width)
+        local spaced = {}
+        for _i, item in ipairs(items) do
+            if item then
+                if #spaced > 0 then table.insert(spaced, space(nil, gap)) end
+                table.insert(spaced, item)
+            end
+        end
+        return vstack({ w = width }, spaced)
+    end
+    -- What the build registers, so a draft can be taken back.
+    local hit_mark = BoardUI.hitMark()
+    local rows_mark = {}
+    if env then for key, list in pairs(env.rows) do rows_mark[key] = #list end end
+    local row_list_mark = env and #env.row_list or 0
+    local body = stack(o.build(inner, max_body), inner)
+    local function takeBack()
+        BoardUI.hitTrim(hit_mark)
+        if env then
+            for key, list in pairs(env.rows) do
+                for i = #list, (rows_mark[key] or 0) + 1, -1 do table.remove(list, i) end
+                if #list == 0 and not rows_mark[key] then env.rows[key] = nil; env.row_seen[key] = nil end
+            end
+            for i = #env.row_list, row_list_mark + 1, -1 do table.remove(env.row_list, i) end
         end
     end
-    local body = vstack({ w = inner }, spaced)
-    local line = math.max(1, px(1.5))
-    local r = px(16)
+    local col_gap = px(24)
+    local pw2 = math.min(2 * px(o.pop_w or 460) + col_gap, screen_w - 2 * mx)
+    local col_w = math.floor((pw2 - 2 * pad - col_gap) / 2)
+    -- The two columns, split where they come out most even; nil when
+    -- something in them would be cut.
+    local function columns(checked)
+        local function draft()
+            local items = {}
+            for _i, item in ipairs(o.build(col_w, max_body)) do if item then table.insert(items, item) end end
+            local heights, total = {}, 0
+            for i, item in ipairs(items) do heights[i] = hOf(item); total = total + heights[i] end
+            local best, best_h, run = #items, math.huge, 0
+            for k = 1, #items - 1 do
+                run = run + heights[k]
+                local tallest = math.max(run + (k - 1) * gap, total - run + (#items - k - 1) * gap)
+                if tallest < best_h then best, best_h = k, tallest end
+            end
+            local left, right = {}, {}
+            for i, item in ipairs(items) do table.insert(i <= best and left or right, item) end
+            return hstack({ w = pw2 - 2 * pad, gap = col_gap, valign = "top" }, { stack(left, col_w), stack(right, col_w) })
+        end
+        if checked then
+            local clean, probe = BoardUI.fits(function() return BoardUI.collectHits(draft) end)
+            if probe and probe.free then probe:free() end
+            if not clean then return nil end
+        end
+        return draft()
+    end
+    -- A wide, short screen (landscape) sets a sheet too tall for it in two
+    -- columns. Narrower columns are tried too when one column would not fit
+    -- even raised to the header, as long as nothing in them is cut.
+    local raised_max = screen_h - px(8) - header_bottom - 2 * pad
+    if wide and hOf(body) > max_body and (col_w >= px(300) or (hOf(body) > raised_max and col_w >= px(220))) then
+        body:free()
+        takeBack()
+        local split = columns(col_w < px(300))
+        if split then
+            pw, inner = pw2, pw2 - 2 * pad
+            body = split
+        else
+            body = stack(o.build(inner, max_body), inner)
+        end
+    end
+    local line = math.max(1, px(o.home and 2 or 1.5))
+    local r = px(o.home and 18 or 16)
     local layers, x, y, ph
     if wide then
         ph = hOf(body) + 2 * pad
@@ -1118,12 +1234,15 @@ function ListView.sheet(screen_w, screen_h, o)
         x = o.kind == "top" and (screen_w - mx - pw) or math.floor((screen_w - pw) / 2)
         y = o.kind == "top" and (o.top or px(112)) or (screen_h - px(56) - ph)
         -- On a short screen a tall sheet rises toward the header rather than
-        -- run off the bottom.
-        if y + ph > screen_h - px(8) then y = math.max(header_bottom, screen_h - px(8) - ph) end
+        -- run off the bottom, and over it when it must.
+        if y + ph > screen_h - px(8) then
+            local lowest = screen_h - px(8) - ph
+            y = lowest >= header_bottom and lowest or math.max(px(8), lowest)
+        end
         layers = { { widget = panel, x = x, y = y } }
     else
         local pad_t = o.kind == "top" and px(10) or pad
-        local pad_b = o.kind == "top" and pad or px(14)
+        local pad_b = (o.kind == "top" or o.home) and pad or px(14)
         ph = pad_t + hOf(body) + pad_b
         local content = vstack({ w = pw, pad = { pad_t, pad_x, pad_b, pad_x } }, { body })
         x = 0
@@ -1156,7 +1275,7 @@ end
 function ListView.jumpKeys(w, present, current)
     local keys = { "#" }
     for c = string.byte("A"), string.byte("Z") do table.insert(keys, string.char(c)) end
-    local cols = w >= px(560) and 9 or 7
+    local cols = w >= BoardMetrics.lpx(560) and 9 or 7
     local gap = px(6)
     local kw = math.floor((w - (cols - 1) * gap) / cols)
     local kh = px(44)
@@ -1198,8 +1317,8 @@ end
 
 -- ------------------------------------------------------------- the screen
 -- Builds one page. ctx: screen_w, screen_h, run, marks, env (thumb, photo,
--- on_device, minutes_left, offline, now), header ({ title, sub, title_data,
--- select, clock }), toolbar ({ buttons, view }), body(f) -> widget, pager
+-- on_device, minutes_left, now), header ({ title, sub, title_data, select,
+-- clock, connect }), toolbar ({ buttons, view }), body(f) -> widget, pager
 -- ({ page, pages, range, jump, has_prev, has_next }) or select_bar, sheet
 -- (function(screen_w, screen_h) -> layers).
 -- Returns the screen, the focus rows (top to bottom) and regions by key.
@@ -1209,18 +1328,12 @@ function ListView.build(ctx)
     env = {
         rows = {}, row_seen = {}, row_list = {}, regions = {}, run = ctx.run, marks = ctx.marks,
         thumb = ctx.env and ctx.env.thumb, photo = ctx.env and ctx.env.photo, on_device = ctx.env and ctx.env.on_device,
-        minutes_left = ctx.env and ctx.env.minutes_left, offline = ctx.env and ctx.env.offline, now = ctx.env and ctx.env.now,
+        minutes_left = ctx.env and ctx.env.minutes_left, now = ctx.env and ctx.env.now,
     }
     local ok, result = pcall(function()
-        local f = ListView.frame(screen_w, screen_h, { toolbar = ctx.toolbar ~= nil, offline = ctx.offline ~= nil })
+        local f = ListView.frame(screen_w, screen_h, { toolbar = ctx.toolbar ~= nil })
         local items = { mark("header", ListView.header(f.w, ctx.header)) }
         if ctx.toolbar then table.insert(items, ListView.toolbar(f.w, ctx.toolbar.buttons, ctx.toolbar.view)) end
-        if ctx.offline then
-            table.insert(items, space(nil, px(4)))
-            local band = ListView.offlineBand(f.w, ctx.offline.note)
-            table.insert(items, ctx.offline.action and region(band, ctx.offline.action, "offline", "offline-band") or band)
-            table.insert(items, space(nil, px(4)))
-        end
         table.insert(items, mark("content", ctx.body(f)))
         table.insert(items, flex(px(8)))
         if ctx.select_bar then
