@@ -612,6 +612,46 @@ describe('Auth session security (e2e)', () => {
     });
   });
 
+  describe('maximum session age', () => {
+    const DAY_MS = 86_400_000;
+
+    async function signInAgo(ageMs: number) {
+      const credentials = await createLocalUser(context.db);
+      const session = await login(context.app, credentials.username, credentials.password);
+      await context.db
+        .update(schema.authSessions)
+        .set({ createdAt: new Date(Date.now() - ageMs) })
+        .where(eq(schema.authSessions.userId, credentials.userId));
+      return { credentials, session };
+    }
+
+    function refresh(session: LoginResult) {
+      return context.app.inject({ method: 'POST', url: '/api/v1/auth/refresh', headers: { cookie: cookieHeader(session.jar) } });
+    }
+
+    it('ends a session at the configured age however often it is refreshed, and never when no age is set', async () => {
+      const config = context.app.get<ReturnType<typeof authConfig>>(authConfig.KEY);
+      const unlimited = await signInAgo(400 * DAY_MS);
+      expect((await refresh(unlimited.session)).statusCode).toBe(200);
+
+      config.sessionMaxAgeMs = 30 * DAY_MS;
+      try {
+        const nearTheEnd = await signInAgo(30 * DAY_MS - 60_000);
+        const refreshed = await refresh(nearTheEnd.session);
+        expect(refreshed.statusCode).toBe(200);
+        const refreshCookie = findCookieLine(getSetCookieLines(refreshed.headers), 'refresh_token');
+        expect(Number(cookieAttribute(refreshCookie!, 'max-age'))).toBeLessThanOrEqual(60);
+
+        const tooOld = await signInAgo(30 * DAY_MS);
+        const refused = await refresh(tooOld.session);
+        expect(refused.statusCode).toBe(401);
+        expect(cookieValue(getSetCookieLines(refused.headers), 'refresh_token')).toBe('');
+      } finally {
+        config.sessionMaxAgeMs = undefined;
+      }
+    }, 15_000);
+  });
+
   describe('revoked refresh token reuse', () => {
     it('treats immediate rotated token reuse as benign and keeps the replacement session active', async () => {
       const credentials = await createLocalUser(context.db);

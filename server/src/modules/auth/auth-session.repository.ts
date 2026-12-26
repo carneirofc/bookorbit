@@ -72,8 +72,9 @@ export class AuthSessionRepository {
     tokenHashes: string[];
     expiresAt: Date;
     graceMs: number;
+    maxAgeMs?: number;
   }): Promise<ExchangeResult> {
-    const { sessionId, userId, tokenVersion, tokenHashes, expiresAt, graceMs } = params;
+    const { sessionId, userId, tokenVersion, tokenHashes, graceMs, maxAgeMs = Infinity } = params;
     return this.db.transaction(async (tx) => {
       // Account security changes lock the user first. Use the same order for issuance/rotation.
       const [user] = await tx
@@ -97,6 +98,9 @@ export class AuthSessionRepository {
         session.expiresAt <= now
       )
         return null;
+
+      const expiresAt = new Date(Math.min(params.expiresAt.getTime(), session.createdAt.getTime() + maxAgeMs));
+      if (expiresAt <= now) return null;
 
       const rows = await tx
         .select()
