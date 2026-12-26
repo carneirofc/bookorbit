@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
-import { access, chmod, readdir } from 'fs/promises';
+import { access, chmod, readdir, readFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -1952,6 +1952,39 @@ describe('Authorization matrix (e2e)', () => {
         { timeout: 10_000, interval: 100 },
       );
       expect(await readdir(dirname(bookPath))).toContain(filename);
+    });
+
+    it('requires Editor access for replacing a book file and leaves the file bytes unchanged for a viewer', async () => {
+      const { libraryId, folderPath } = await createLibraryWithFolder(ctx);
+      const bookPath = await createEpubFixture(folderPath, `replace-${randomUUID()}.epub`, { title: 'Original Replace Fixture' });
+      await triggerAndWaitForLibraryScan(ctx, libraryId);
+      const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, bookPath);
+      const originalBytes = await readFile(bookPath);
+      const replacementPath = await createEpubFixture(join(ctx.fixture.rootPath, 'replacements'), `replacement-${randomUUID()}.epub`, {
+        title: 'Replacement Fixture',
+      });
+      const replacementBytes = await readFile(replacementPath);
+      const { body, boundary } = buildMultipartBody('replacement.epub', replacementBytes, 'application/epub+zip');
+      const user = await createUserAndLogin(ctx, { permissions: [Permission.LibraryUpload] });
+      const replace = () =>
+        ctx.app.inject({
+          method: 'PUT',
+          url: `/api/v1/books/${bookId}/files/${bookFileId}`,
+          headers: {
+            ...authHeader(user.accessToken),
+            'content-type': `multipart/form-data; boundary=${boundary}`,
+            'content-length': String(body.length),
+          },
+          payload: body,
+        });
+
+      await grantLibraryAccess(ctx, user.userId, libraryId, 'viewer');
+      expectError(await replace(), 403, 'Insufficient library access level');
+      expect((await readFile(bookPath)).equals(originalBytes)).toBe(true);
+
+      await grantLibraryAccess(ctx, user.userId, libraryId, 'editor');
+      expect((await replace()).statusCode).toBe(200);
+      expect((await readFile(bookPath)).equals(replacementBytes)).toBe(true);
     });
 
     it('intersects unauthorized library filters for statistics and user-statistics', async () => {

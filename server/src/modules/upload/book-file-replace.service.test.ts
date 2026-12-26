@@ -68,7 +68,7 @@ describe('BookFileReplaceService', () => {
     transaction: vi.fn(),
   };
 
-  const libraryService = { verifyAccess: vi.fn() };
+  const libraryService = { verifyAccessLevel: vi.fn() };
   const paths = { beginFileWrites: vi.fn() };
   const validator = { sanitizeFilename: vi.fn(), validateFormat: vi.fn(), validateContent: vi.fn() };
   const storage = { streamToTemp: vi.fn(), moveToPath: vi.fn(), cleanup: vi.fn() };
@@ -106,7 +106,7 @@ describe('BookFileReplaceService', () => {
 
     db.select.mockReturnValue(targetSelectChain([targetRow()]));
     db.transaction.mockImplementation(async (callback: (trx: typeof tx) => Promise<unknown>) => callback(tx));
-    libraryService.verifyAccess.mockResolvedValue(undefined);
+    libraryService.verifyAccessLevel.mockResolvedValue(undefined);
     paths.beginFileWrites.mockImplementation(() => Promise.resolve(new DisposableStack()));
     mockRecordHashHistory.mockResolvedValue(undefined);
     validator.sanitizeFilename.mockImplementation((name: string) => name);
@@ -232,11 +232,29 @@ describe('BookFileReplaceService', () => {
       expect(storage.streamToTemp).not.toHaveBeenCalled();
     });
 
-    it('propagates ForbiddenException when the user cannot access the library', async () => {
-      libraryService.verifyAccess.mockRejectedValue(new ForbiddenException('No access'));
+    it('requires Editor access to the library and leaves the original in place when it is refused', async () => {
+      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
 
       await expect(service.replaceFile(7, 12, 'fic.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(user, 3, 'editor');
       expect(storage.streamToTemp).not.toHaveBeenCalled();
+      expect(mockRename).not.toHaveBeenCalled();
+    });
+
+    it('checks Editor access again when the book moved to another library while the upload streamed', async () => {
+      storage.streamToTemp.mockImplementation(() => {
+        db.select.mockReturnValue(targetSelectChain([targetRow({ libraryId: 4 })]));
+        return Promise.resolve({ tempPath: '/tmp/upload.bin', sizeBytes: 4096 });
+      });
+      libraryService.verifyAccessLevel.mockImplementation((_user: unknown, libraryId: number) =>
+        libraryId === 4 ? Promise.reject(new ForbiddenException('Insufficient library access level')) : Promise.resolve(),
+      );
+
+      await expect(service.replaceFile(7, 12, 'fic.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(libraryService.verifyAccessLevel).toHaveBeenLastCalledWith(user, 4, 'editor');
+      expect(mockRename).not.toHaveBeenCalled();
+      expect(db.transaction).not.toHaveBeenCalled();
+      expect(storage.cleanup).toHaveBeenCalledWith('/tmp/upload.bin');
     });
 
     it('refuses to replace a file in a read-only library', async () => {

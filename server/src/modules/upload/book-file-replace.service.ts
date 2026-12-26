@@ -68,7 +68,7 @@ export class BookFileReplaceService {
     );
 
     const target = await this.findTarget(bookId, fileId);
-    await this.libraryService.verifyAccess(user, target.libraryId);
+    await this.libraryService.verifyAccessLevel(user, target.libraryId, 'editor');
     using _write = libraryFilePolicy.beginWrite(target.libraryId, target.readOnly);
 
     if (target.role !== 'content') {
@@ -94,7 +94,7 @@ export class BookFileReplaceService {
       const fileHash = await computeFileHash(tempPath);
 
       replaced = await this.lockService.withLock(bookOperationLockKey(bookId), () =>
-        this.replaceLocked(bookId, fileId, tempPath, format, fileHash, sizeBytes),
+        this.replaceLocked(bookId, fileId, user, tempPath, format, fileHash, sizeBytes),
       );
     } catch (err) {
       const errorClass = err instanceof Error ? err.name : 'Error';
@@ -123,12 +123,14 @@ export class BookFileReplaceService {
   private async replaceLocked(
     bookId: number,
     fileId: number,
+    user: RequestUser,
     tempPath: string,
     format: string,
     fileHash: string,
     sizeBytes: number,
   ): Promise<{ absolutePath: string; isPrimary: boolean }> {
     const target = await this.findTarget(bookId, fileId);
+    await this.libraryService.verifyAccessLevel(user, target.libraryId, 'editor');
     using _paths = await this.paths.beginFileWrites([target.absolutePath], [target.libraryId]);
     await this.pathPolicy.assertWithinRoot(target.absolutePath, target.libraryFolderPath);
     const isPrimary = await this.lockService.withLock(target.absolutePath, () => this.swapAndCommit(target, tempPath, format, fileHash, sizeBytes));
