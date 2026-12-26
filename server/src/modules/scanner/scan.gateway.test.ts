@@ -206,7 +206,7 @@ describe('handleConnection', () => {
 
     expect(jwtService.verify).toHaveBeenCalledWith('valid', { algorithms: ['HS256'] });
     expect(authService.validateSessionUser).toHaveBeenCalledWith(42, 3, 'legacy', undefined);
-    expect(client.data.user).toEqual({ id: 42, username: 'reader' });
+    expect(client.data.user).toEqual(reader);
     expect(join).toHaveBeenCalledWith('user:42');
     expect(disconnect).not.toHaveBeenCalled();
   });
