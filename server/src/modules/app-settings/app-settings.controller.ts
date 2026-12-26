@@ -189,8 +189,8 @@ export class AppSettingsController {
     resource: AuditResource.AppSettings,
     description: 'Updated default library access',
   })
-  setDefaultLibraryAccess(@Body() dto: UpdateDefaultLibraryAccessDto) {
-    return this.appSettingsService.setDefaultLibraryAccess({ libraryIds: dto.libraryIds });
+  setDefaultLibraryAccess(@Body() dto: UpdateDefaultLibraryAccessDto, @CurrentUser() user: RequestUser) {
+    return this.appSettingsService.setDefaultLibraryAccess({ libraryIds: dto.libraryIds }, user);
   }
 
   // --- OIDC Provider CRUD ---

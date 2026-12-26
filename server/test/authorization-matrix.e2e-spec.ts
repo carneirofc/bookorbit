@@ -1473,9 +1473,9 @@ describe('Authorization matrix (e2e)', () => {
       const ordinary = await createUserAndLogin(ctx, { permissions: [] });
       const asManager = (method: 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) =>
         ctx.app.inject({ method, url: `/api/v1${url}`, headers: authHeader(manager.accessToken), ...(payload ? { payload } : {}) });
-      const account = (permissionNames: Permission[]) => {
+      const account = (permissionNames: Permission[], libraryIds?: number[]) => {
         const username = `managed-${randomUUID().slice(0, 12)}`;
-        return { username, name: 'Managed', email: `${username}@example.com`, permissionNames };
+        return { username, name: 'Managed', email: `${username}@example.com`, permissionNames, libraryIds };
       };
 
       expectError(
@@ -1494,6 +1494,13 @@ describe('Authorization matrix (e2e)', () => {
       expect((await asManager('PATCH', `/users/${privileged.userId}`, { email: `${randomUUID()}@example.com` })).statusCode).toBe(403);
       expect((await asManager('PATCH', `/users/${privileged.userId}`, { name: 'Renamed' })).statusCode).toBe(200);
       expect((await asManager('PATCH', `/users/${ordinary.userId}`, { email: `${randomUUID()}@example.com` })).statusCode).toBe(200);
+
+      const unseen = 'You can only give access to libraries you can see yourself';
+      expectError(await asManager('POST', '/users', account([], [libraryA.libraryId])), 403, unseen);
+      expectError(await asManager('PUT', `/users/${ordinary.userId}/libraries`, { libraryIds: [libraryA.libraryId] }), 403, unseen);
+      expectError(await asManager('PUT', '/app-settings/default-library-access', { libraryIds: [libraryA.libraryId] }), 403, unseen);
+      await grantLibraryAccess(ctx, manager.userId, libraryB.libraryId, 'viewer');
+      expect((await asManager('PUT', `/users/${ordinary.userId}/libraries`, { libraryIds: [libraryB.libraryId] })).statusCode).toBeLessThan(300);
 
       expect((await asManager('PUT', `/users/${manager.userId}/libraries`, { libraryIds: [libraryA.libraryId] })).statusCode).toBe(403);
       expect((await asManager('PUT', `/users/${manager.userId}/content-filters`, {})).statusCode).toBe(403);

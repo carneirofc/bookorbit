@@ -17,6 +17,7 @@ import {
   createUserAndLogin,
   createUsersAdminLifecycleE2EContext,
   loginForToken,
+  grantLibraryAccess,
   setUserActive,
   type CreatedLibrary,
   type OidcUserSeed,
@@ -122,6 +123,8 @@ describe('Users admin lifecycle (e2e)', { timeout: 180_000 }, () => {
     manageUsersAdmin = await createUserAndLogin(ctx, {
       permissions: [PermissionEnum.ManageUsers, PermissionEnum.ManageLibraries, PermissionEnum.LibraryDownload, PermissionEnum.KoboSync],
     });
+    await grantLibraryAccess(ctx, manageUsersAdmin.userId, libraryA.libraryId);
+    await grantLibraryAccess(ctx, manageUsersAdmin.userId, libraryB.libraryId);
     manageLibrariesAdmin = await createUserAndLogin(ctx, { permissions: [PermissionEnum.ManageLibraries] });
     regularA = await createUserAndLogin(ctx);
     regularB = await createUserAndLogin(ctx);

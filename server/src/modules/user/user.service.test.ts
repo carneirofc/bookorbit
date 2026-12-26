@@ -67,6 +67,7 @@ describe('UserService', () => {
   const userStatistics = {
     rebuildDailyStatsForUser: vi.fn(),
   };
+  const libraryScope = { filterVisible: vi.fn() };
 
   let service: UserService;
   let events: UserEventsService;
@@ -86,7 +87,9 @@ describe('UserService', () => {
       {
         assertPasswordLoginEnabled: vi.fn(),
       } as any,
+      libraryScope as any,
     );
+    libraryScope.filterVisible.mockImplementation((_user: unknown, ids: number[]) => Promise.resolve(ids));
 
     mockHash.mockResolvedValue('hashed-secret');
     mockRandomBytes.mockReturnValue(Buffer.from('abcd', 'hex'));
@@ -202,6 +205,20 @@ describe('UserService', () => {
 
     await service.createUser(account([Permission.LibraryDownload, Permission.KoboSync, Permission.DemoRestricted]), manager);
     expect(userRepo.createManagedAccount).toHaveBeenCalledOnce();
+  });
+
+  it('createUser opens only libraries the manager can see or the configured default ones', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers] });
+    const account = (libraryIds: number[]) => ({ username: 'newuser', name: 'New User', email: 'x@y.com', libraryIds }) as any;
+    userRepo.findByUsernameIgnoreCase.mockResolvedValue(null);
+    appSettingsService.getDefaultLibraryAccessLibraryIds.mockResolvedValue([2]);
+    libraryScope.filterVisible.mockImplementation((_user: unknown, ids: number[]) => Promise.resolve(ids.filter((id) => id === 3)));
+
+    await expect(service.createUser(account([2, 3, 7]), manager)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userRepo.createManagedAccount).not.toHaveBeenCalled();
+
+    await service.createUser(account([2, 3]), manager);
+    expect(userRepo.createManagedAccount).toHaveBeenCalledWith(expect.anything(), [], [2, 3], undefined, 1440);
   });
 
   it('createUser applies default library access when libraries are omitted', async () => {
@@ -769,6 +786,7 @@ describe('UserService', () => {
 
   it('setLibraries keeps a manager from choosing their own libraries but not an administrator', async () => {
     userRepo.findByIdWithPermissions.mockResolvedValue({ id: 1, isSuperuser: false });
+    userRepo.findLibraryIdsByUserId.mockResolvedValue([]);
 
     await expect(service.setLibraries(1, [3], reqUser({ id: 1, permissions: [Permission.ManageUsers] }))).rejects.toBeInstanceOf(ForbiddenException);
     expect(userRepo.replaceLibraries).not.toHaveBeenCalled();
@@ -777,8 +795,22 @@ describe('UserService', () => {
     expect(userRepo.replaceLibraries).toHaveBeenCalledWith(1, [3]);
   });
 
+  it('setLibraries opens only libraries the manager can see and keeps the ones the account already has', async () => {
+    const manager = reqUser({ permissions: [Permission.ManageUsers] });
+    userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false });
+    userRepo.findLibraryIdsByUserId.mockResolvedValue([5]);
+    libraryScope.filterVisible.mockImplementation((_user: unknown, ids: number[]) => Promise.resolve(ids.filter((id) => id === 3)));
+
+    await expect(service.setLibraries(2, [3, 5, 7], manager)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userRepo.replaceLibraries).not.toHaveBeenCalled();
+
+    await service.setLibraries(2, [3, 5], manager);
+    expect(userRepo.replaceLibraries).toHaveBeenCalledWith(2, [3, 5]);
+  });
+
   it('setLibraries deduplicates IDs before replacing access rows', async () => {
     userRepo.findByIdWithPermissions.mockResolvedValue({ id: 2, isSuperuser: false });
+    userRepo.findLibraryIdsByUserId.mockResolvedValue([]);
     userRepo.findExistingLibraryIds.mockResolvedValue([3, 7]);
 
     await service.setLibraries(2, [3, 7, 3], reqUser({ isSuperuser: true }));
@@ -1009,6 +1041,7 @@ describe('UserService.updateSeriesCollapsePreferences', () => {
       userStatistics as any,
       new UserEventsService(),
       { assertPasswordLoginEnabled: vi.fn() } as any,
+      { filterVisible: vi.fn() } as any,
     );
   });
 

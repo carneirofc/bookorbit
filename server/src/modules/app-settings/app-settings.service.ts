@@ -41,6 +41,7 @@ import {
   MAX_AUDIT_RETENTION_DAYS,
   type OidcFullConfig,
 } from '../../common/constants/app-settings.constants';
+import { LibraryScopeService, type LibraryScopeSubject } from '../../common/library-scope/library-scope.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { ensureSafeUrl } from '../../common/utils/ssrf.utils';
 import { DEFAULT_MAX_UPLOAD_SIZE_MB, HARD_MAX_UPLOAD_SIZE_MB } from '../../common/constants/upload.constants';
@@ -80,6 +81,7 @@ export class AppSettingsService {
     private readonly repo: AppSettingsRepository,
     private readonly config: ConfigService,
     @Inject(storageConfig.KEY) private readonly storage: ConfigType<typeof storageConfig>,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   listSettings() {
@@ -371,9 +373,14 @@ export class AppSettingsService {
     return (await this.getDefaultLibraryAccess()).libraryIds;
   }
 
-  async setDefaultLibraryAccess(config: DefaultLibraryAccessConfig): Promise<DefaultLibraryAccessConfig> {
+  async setDefaultLibraryAccess(config: DefaultLibraryAccessConfig, requester: LibraryScopeSubject): Promise<DefaultLibraryAccessConfig> {
     const normalized = normalizeDefaultLibraryAccess(config);
     await this.assertKnownLibraryIds(normalized.libraryIds);
+    const current = await this.getDefaultLibraryAccessLibraryIds();
+    const added = normalized.libraryIds.filter((id) => !current.includes(id));
+    if ((await this.libraryScope.filterVisible(requester, added)).length < added.length) {
+      throw new ForbiddenException('You can only give access to libraries you can see yourself');
+    }
     await this.repo.upsert(APP_SETTING_KEYS.DEFAULT_LIBRARY_ACCESS, JSON.stringify(normalized));
     return normalized;
   }

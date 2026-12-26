@@ -5,6 +5,7 @@ import { randomBytes } from 'crypto';
 import { Permission, permissionsBeyond, withRequiredPermissions } from '@bookorbit/types';
 import type { PasswordResetLink, ProvisioningMethod, UserAttentionResponse, UserLibraryGrant, UserListSummary, UserSettings } from '@bookorbit/types';
 
+import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { resolveTimeZone } from '../../common/utils/timezone.utils';
@@ -40,6 +41,7 @@ export class UserService {
     private readonly userStatistics: UserStatisticsService,
     private readonly events: UserEventsService,
     private readonly authenticationPolicy: AuthenticationPolicyService,
+    private readonly libraryScope: LibraryScopeService,
   ) {}
 
   findByUsernameExact(username: string) {
@@ -140,6 +142,9 @@ export class UserService {
   async createUser(dto: CreateUserDto, requestingUser: RequestUser) {
     this.authenticationPolicy.assertPasswordLoginEnabled();
     await this.assertCanCreateWith(requestingUser, dto.permissionNames ?? []);
+    if (dto.libraryIds) {
+      await this.assertCanOpenLibraries(requestingUser, dto.libraryIds, await this.appSettingsService.getDefaultLibraryAccessLibraryIds());
+    }
     const { resetToken, ...user } = await this.createManagedAccount(dto, false);
     return { ...user, ...this.formatResetLink(resetToken!) };
   }
@@ -427,6 +432,7 @@ export class UserService {
 
     const normalizedLibraryIds = this.uniqueIds(libraryIds);
     await this.assertKnownLibraryIds(normalizedLibraryIds);
+    await this.assertCanOpenLibraries(requestingUser, normalizedLibraryIds, await this.userRepo.findLibraryIdsByUserId(targetUserId));
     await this.userRepo.replaceLibraries(targetUserId, normalizedLibraryIds);
   }
 
@@ -576,6 +582,15 @@ export class UserService {
   private assertCanGrant(requestingUser: RequestUser, permissionNames: Permission[]): void {
     const beyond = permissionsBeyond(requestingUser, permissionNames);
     if (beyond.length > 0) throw new ForbiddenException(`You can only grant permissions you hold yourself. Missing: ${beyond.join(', ')}`);
+  }
+
+  private async assertCanOpenLibraries(requestingUser: RequestUser, libraryIds: number[], alreadyOpen: number[]): Promise<void> {
+    const added = libraryIds.filter((id) => !alreadyOpen.includes(id));
+    const visible = await this.libraryScope.filterVisible(requestingUser, added);
+    const hidden = added.filter((id) => !visible.includes(id));
+    if (hidden.length === 0) return;
+    await this.assertKnownLibraryIds(hidden);
+    throw new ForbiddenException('You can only give access to libraries you can see yourself');
   }
 
   private assertNotMorePrivileged(requestingUser: RequestUser, target: Pick<RequestUser, 'permissions'>, refusal: string): void {
