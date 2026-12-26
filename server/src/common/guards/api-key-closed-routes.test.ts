@@ -3,6 +3,9 @@ import { Reflector } from '@nestjs/core';
 
 import { AppSettingsController } from '../../modules/app-settings/app-settings.controller';
 import { EmailProviderController } from '../../modules/email/email-provider.controller';
+import { KoboUserController } from '../../modules/kobo/kobo-user.controller';
+import { KoreaderController } from '../../modules/koreader/koreader.controller';
+import { OpdsUserController } from '../../modules/opds/opds-user.controller';
 import type { ApiKeyCredential } from '../types/request-user';
 import { ApiKeyPolicyGuard } from './api-key-policy.guard';
 
@@ -47,11 +50,21 @@ const CLOSED: RouteTable = [
     AppSettingsController,
     ['listSettings', 'update', 'updateApiKeySettings', 'setInvitationLifetime', 'setStartingPermissions', 'setDefaultLibraryAccess'],
   ],
+  ['OPDS sign-ins', OpdsUserController, ['create', 'update', 'delete']],
+  [
+    'KOReader sign-ins',
+    KoreaderController,
+    ['createCredentials', 'updateCredentials', 'deleteCredentials', 'testConnection', 'downloadPluginPackage'],
+  ],
+  ['Kobo devices', KoboUserController, ['createDevice', 'renameDevice', 'revokeDevice']],
 ];
 
 const OPEN: RouteTable = [
   ['choosing a mail server to send a book with', EmailProviderController, ['findAll', 'findOne', 'setDefault']],
   ['file naming settings', AppSettingsController, ['getUploadPattern', 'setUploadPattern', 'getDownloadPattern', 'setDownloadPattern']],
+  ['listing OPDS sign-ins', OpdsUserController, ['findAll']],
+  ['KOReader sync data', KoreaderController, ['getCredentials', 'getSyncStatus', 'getDevices']],
+  ['Kobo devices and settings', KoboUserController, ['listDevices', 'getSettings', 'updateSettings']],
 ];
 
 const byRoute = (table: RouteTable) =>
