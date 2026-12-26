@@ -40,6 +40,20 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/**/*.ts'],
+    ignores: ['src/**/*.test.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "CallExpression[callee.type='MemberExpression'][callee.property.name='buffer'][arguments.length=0]",
+          message:
+            'unzipper inflates .buffer() into memory with no size limit. Read the entry through readZipEntry, readZipEntryPrefix or readZipMarkup in common/zip-entry-buffer.',
+        },
+      ],
+    },
+  },
+  {
     files: ['**/*.spec.ts', '**/*.test.ts', '**/*.e2e-spec.ts'],
     rules: {
       '@typescript-eslint/no-unsafe-assignment': 'off',
