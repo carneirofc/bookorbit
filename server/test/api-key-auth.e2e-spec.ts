@@ -273,6 +273,23 @@ describe('API key authentication (e2e)', () => {
       }
     });
 
+    it('refuses to change the email of another account, where its password reset would go', async () => {
+      const manager = await createUser({ permissions: [Permission.ApiKeys, Permission.ManageUsers] });
+      const target = await createUser();
+      const { token } = await createKey(manager, { name: 'User manager', access: 'write', permissions: [Permission.ManageUsers] });
+      const before = await ctx.db.query.users.findFirst({ where: eq(schema.users.id, target.id) });
+
+      const response = await withKey(token, {
+        method: 'PATCH',
+        url: `/api/v1/users/${target.id}`,
+        payload: { email: `${randomUUID()}@example.org` },
+      });
+
+      expect(response.statusCode).toBe(403);
+      expect(response.json()).toMatchObject({ errorCode: 'API_KEY_ROUTE_FORBIDDEN' });
+      expect(await ctx.db.query.users.findFirst({ where: eq(schema.users.id, target.id) })).toEqual(before);
+    });
+
     it('acts with only the permissions the key was granted, and never more than its owner holds', async () => {
       const owner = await createUser({ permissions: [Permission.ApiKeys, Permission.ViewAuditLog] });
       const plain = await createKey(owner, { name: 'Plain' });

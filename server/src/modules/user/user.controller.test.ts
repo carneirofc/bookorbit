@@ -219,7 +219,7 @@ describe('UserController', () => {
     });
   });
 
-  it.each(['createUser', 'setPermissions', 'setSuperuser', 'adminResetPassword'] as const)(
+  it.each(['createUser', 'createSharedUser', 'updateUser', 'setPermissions', 'setSuperuser', 'adminResetPassword'] as const)(
     'keeps %s out of reach of API keys, which may not mint or empower accounts',
     (handler) => {
       expect(Reflect.getMetadata(INTERACTIVE_ONLY_KEY, UserController.prototype[handler])).toBe(true);
