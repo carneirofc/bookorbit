@@ -19,6 +19,7 @@ import {
   EMPTY_CONTENT_FILTER_RULES,
   FOLDER_SERIES_REGEX_METADATA,
   MAGAZINES_REGEX_METADATA,
+  Permission,
 } from '@bookorbit/types';
 import { readdir, rm, stat } from 'fs/promises';
 
@@ -26,6 +27,8 @@ import { ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED } from '../achievement/achiev
 import { isPrimaryFormat } from '../scanner/lib/classify';
 import { LibraryOperationGate } from '../../common/services/library-operation-gate.service';
 import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
+import type { RequestUser } from '../../common/types/request-user';
+import type { CreateLibraryDto } from './dto/create-library.dto';
 import { LibraryService } from './library.service';
 import { LibraryLifecycleService } from './library-lifecycle.service';
 
@@ -41,6 +44,8 @@ function dirent(name: string, kind: 'file' | 'dir') {
     isFile: () => kind === 'file',
   };
 }
+
+const manager = { id: 6, isSuperuser: false, permissions: [Permission.ManageLibraries] } as RequestUser;
 
 describe('LibraryService', () => {
   const scopeRepo = {
@@ -759,9 +764,34 @@ describe('LibraryService', () => {
   it('grantAccess emits library catalog changed event for the granted user', async () => {
     libraryRepo.grantAccess.mockResolvedValue({ libraryId: 4, userId: 21, accessLevel: 'read' });
 
-    await service.grantAccess(4, { userId: 21, accessLevel: 'read' } as any);
+    await service.grantAccess(4, { userId: 21, accessLevel: 'viewer' }, manager);
 
     expect(achievementEvents.emit).toHaveBeenCalledWith(ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED, { userId: 21, libraryId: 4 });
+  });
+
+  it('gives a manager who creates a library owner access to it, and leaves an administrator without a grant', async () => {
+    const created = vi.spyOn(service, 'create').mockResolvedValue({ id: 12 } as Awaited<ReturnType<LibraryService['create']>>);
+
+    await service.createFor({ name: 'New' } as CreateLibraryDto, manager);
+    expect(libraryRepo.grantAccess).toHaveBeenCalledWith(12, manager.id, 'owner');
+
+    libraryRepo.grantAccess.mockClear();
+    await service.createFor({ name: 'New' } as CreateLibraryDto, { ...manager, isSuperuser: true });
+    expect(created).toHaveBeenCalledTimes(2);
+    expect(libraryRepo.grantAccess).not.toHaveBeenCalled();
+  });
+
+  it('keeps a manager from raising their own access', async () => {
+    scopeRepo.findGrantedLevel.mockResolvedValue(null);
+    await expect(service.grantAccess(4, { userId: manager.id, accessLevel: 'viewer' }, manager)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(libraryRepo.grantAccess).not.toHaveBeenCalled();
+
+    scopeRepo.findGrantedLevel.mockResolvedValue('editor');
+    await expect(service.updateAccess(4, manager.id, 'owner', manager)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(libraryRepo.updateAccess).not.toHaveBeenCalled();
+
+    await service.updateAccess(4, manager.id, 'viewer', manager);
+    expect(libraryRepo.updateAccess).toHaveBeenCalledWith(4, manager.id, 'viewer');
   });
 
   it('revokeAccess emits library catalog changed event for the revoked user', async () => {
@@ -784,9 +814,9 @@ describe('LibraryService', () => {
   it('updateAccess proxies to repository', async () => {
     libraryRepo.updateAccess.mockResolvedValue({ libraryId: 9, userId: 1, accessLevel: 'write' });
 
-    const result = await service.updateAccess(9, 1, 'write');
+    const result = await service.updateAccess(9, 1, 'editor', manager);
 
-    expect(libraryRepo.updateAccess).toHaveBeenCalledWith(9, 1, 'write');
+    expect(libraryRepo.updateAccess).toHaveBeenCalledWith(9, 1, 'editor');
     expect(result).toEqual({ libraryId: 9, userId: 1, accessLevel: 'write' });
   });
 

@@ -412,30 +412,65 @@ describe('Auth session security (e2e)', () => {
       expect(locked?.lockedUntil).toBeInstanceOf(Date);
     }
 
-    it('tells the owner of a correct password that the account is locked, with a retry window', async () => {
+    it('answers a locked account the same way whether or not the password is right', async () => {
+      const locked = await createLocalUser(context.db, { password: 'LockoutPass123' });
+      const unlocked = await createLocalUser(context.db, { password: 'LockoutPass123' });
+      await lockAccount(locked);
+
+      const rightPassword = await attemptLogin(locked.username, locked.password);
+      const wrongPassword = await attemptLogin(locked.username, 'StillWrong123');
+      const wrongPasswordWithoutLock = await attemptLogin(unlocked.username, 'StillWrong123');
+
+      expect(rightPassword.statusCode).toBe(401);
+      expect(rightPassword.json()).toMatchObject({ message: 'Invalid credentials' });
+      expect(getSetCookieLines(rightPassword.headers)).toHaveLength(0);
+      for (const other of [wrongPassword, wrongPasswordWithoutLock]) {
+        expect(other.statusCode).toBe(rightPassword.statusCode);
+        expect(other.json()).toEqual(rightPassword.json());
+        expect(Object.keys(other.headers).sort()).toEqual(Object.keys(rightPassword.headers).sort());
+      }
+    }, 30_000);
+
+    it('locks the account when the wrong guesses all arrive at once', async () => {
+      const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
+
+      const responses = await Promise.all(Array.from({ length: 10 }, () => attemptLogin(credentials.username, 'DefinitelyWrong123')));
+
+      expect(responses.map((response) => response.statusCode)).toEqual(Array(10).fill(401));
+      const user = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
+      expect(user?.lockedUntil?.getTime()).toBeGreaterThan(Date.now() + 14 * 60_000);
+      expect(user?.failedLoginAttempts).toBe(0);
+    }, 30_000);
+
+    it('refuses the right password at the end of a burst that has already locked the account', async () => {
+      const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
+
+      const responses = await Promise.all(
+        [...Array<string>(9).fill('DefinitelyWrong123'), credentials.password].map((password) => attemptLogin(credentials.username, password)),
+      );
+
+      expect(responses.map((response) => response.statusCode)).toEqual(Array(10).fill(401));
+      expect(responses[9].json()).toEqual(responses[0].json());
+      expect(getSetCookieLines(responses[9].headers)).toHaveLength(0);
+      expect(await activeSessionCount(context.db, credentials.userId)).toBe(0);
+      const user = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
+      expect(user?.lockedUntil).toBeInstanceOf(Date);
+    }, 30_000);
+
+    it('gives the full five attempts again once a lock has run out', async () => {
       const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
       await lockAccount(credentials);
+      await context.db
+        .update(schema.users)
+        .set({ lockedUntil: new Date(Date.now() - 1000) })
+        .where(eq(schema.users.id, credentials.userId));
 
-      const response = await attemptLogin(credentials.username, credentials.password);
+      expect((await attemptLogin(credentials.username, 'DefinitelyWrong123')).statusCode).toBe(401);
+      expect((await attemptLogin(credentials.username, credentials.password)).statusCode).toBe(200);
 
-      expect(response.statusCode).toBe(401);
-      const body = response.json() as { errorCode?: string; retryAfterSeconds?: number };
-      expect(body.errorCode).toBe('account_locked');
-      expect(body.retryAfterSeconds).toBeGreaterThan(0);
-      expect(body.retryAfterSeconds).toBeLessThanOrEqual(15 * 60);
-      expect(getSetCookieLines(response.headers)).toHaveLength(0);
-    });
-
-    it('does not reveal the lockout to someone who does not know the password', async () => {
-      const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
-      await lockAccount(credentials);
-
-      const response = await attemptLogin(credentials.username, 'StillWrong123');
-
-      expect(response.statusCode).toBe(401);
-      expect(response.json()).not.toHaveProperty('errorCode');
-      expect(response.json()).not.toHaveProperty('retryAfterSeconds');
-    });
+      const user = await context.db.query.users.findFirst({ where: eq(schema.users.id, credentials.userId) });
+      expect(user).toMatchObject({ failedLoginAttempts: 0, lockedUntil: null });
+    }, 30_000);
 
     it('lets a completed password reset unlock the account immediately', async () => {
       const credentials = await createLocalUser(context.db, { password: 'LockoutPass123' });
@@ -575,6 +610,46 @@ describe('Auth session security (e2e)', () => {
       expect(newTokenRow?.revokedAt).toBeNull();
       expect(await activeSessionCount(context.db, credentials.userId)).toBe(1);
     });
+  });
+
+  describe('maximum session age', () => {
+    const DAY_MS = 86_400_000;
+
+    async function signInAgo(ageMs: number) {
+      const credentials = await createLocalUser(context.db);
+      const session = await login(context.app, credentials.username, credentials.password);
+      await context.db
+        .update(schema.authSessions)
+        .set({ createdAt: new Date(Date.now() - ageMs) })
+        .where(eq(schema.authSessions.userId, credentials.userId));
+      return { credentials, session };
+    }
+
+    function refresh(session: LoginResult) {
+      return context.app.inject({ method: 'POST', url: '/api/v1/auth/refresh', headers: { cookie: cookieHeader(session.jar) } });
+    }
+
+    it('ends a session at the configured age however often it is refreshed, and never when no age is set', async () => {
+      const config = context.app.get<ReturnType<typeof authConfig>>(authConfig.KEY);
+      const unlimited = await signInAgo(400 * DAY_MS);
+      expect((await refresh(unlimited.session)).statusCode).toBe(200);
+
+      config.sessionMaxAgeMs = 30 * DAY_MS;
+      try {
+        const nearTheEnd = await signInAgo(30 * DAY_MS - 60_000);
+        const refreshed = await refresh(nearTheEnd.session);
+        expect(refreshed.statusCode).toBe(200);
+        const refreshCookie = findCookieLine(getSetCookieLines(refreshed.headers), 'refresh_token');
+        expect(Number(cookieAttribute(refreshCookie!, 'max-age'))).toBeLessThanOrEqual(60);
+
+        const tooOld = await signInAgo(30 * DAY_MS);
+        const refused = await refresh(tooOld.session);
+        expect(refused.statusCode).toBe(401);
+        expect(cookieValue(getSetCookieLines(refused.headers), 'refresh_token')).toBe('');
+      } finally {
+        config.sessionMaxAgeMs = undefined;
+      }
+    }, 15_000);
   });
 
   describe('revoked refresh token reuse', () => {
@@ -896,6 +971,38 @@ describe('Auth session security (e2e)', () => {
       siteverify.mockRestore();
       Object.assign(config, before);
     }
+  });
+
+  describe('suspending an account', () => {
+    it('ends its sessions for good, so none comes back when the account is active again', async () => {
+      const admin = await createLocalUser(context.db);
+      await context.db.update(schema.users).set({ isSuperuser: true }).where(eq(schema.users.id, admin.userId));
+      const adminSession = await login(context.app, admin.username, admin.password);
+      const person = await createLocalUser(context.db);
+      const session = await login(context.app, person.username, person.password);
+
+      for (const active of [false, true]) {
+        const response = await context.app.inject({
+          method: 'PATCH',
+          url: `/api/v1/users/${person.userId}`,
+          headers: { authorization: `Bearer ${adminSession.accessToken}` },
+          payload: { active },
+        });
+        expect(response.statusCode).toBe(200);
+      }
+
+      const me = await context.app.inject({ url: '/api/v1/auth/me', headers: { authorization: `Bearer ${session.accessToken}` } });
+      expect(me.statusCode).toBe(401);
+      const refreshed = await context.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: cookieHeader(session.jar) },
+      });
+      expect(refreshed.statusCode).toBe(401);
+      expect((await findRefreshTokenByRawToken(context.db, session.refreshToken))?.revokedAt).toBeInstanceOf(Date);
+
+      await login(context.app, person.username, person.password);
+    });
   });
 
   describe('session revocation endpoint', () => {

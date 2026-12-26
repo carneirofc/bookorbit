@@ -4,11 +4,14 @@ import { createReadStream } from 'fs';
 import { mkdtemp, rm, stat } from 'fs/promises';
 import { tmpdir } from 'os';
 import { extname, join } from 'path';
-import { createExtractorFromFile, UnrarError } from 'node-unrar-js';
+import { UnrarError } from 'node-unrar-js';
 import { imageContentTypeFromPath } from '../../../common/image-content-type';
 import { detectComicContainerFormat } from '../../../common/comic-format-detect';
-import { createCbzZipEntryReadStream, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
+import { createCbzZipEntryReadStream, MAX_CBZ_ENTRY_BYTES, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
 import { compareArchiveEntryNames } from '../../../common/archive-entry-sort';
+import { assertRarExpansion, oversizedRarNames, type RarEntry } from '../../../common/archive/archive-expansion';
+import { ReleaseArchiveError } from '../../../common/archive/release-archive';
+import { openRarFile } from '../../../common/archive/unrar';
 import { cb7PagePath, extractCb7ToDisk, removeCb7Extraction } from './cb7-disk-extraction';
 
 import type { RequestUser } from '../../../common/types/request-user';
@@ -46,6 +49,18 @@ function unreadableCbrArchive(err: Error): UnprocessableEntityException {
 
 function unreadableCbrPage(err: Error): UnprocessableEntityException {
   return new UnprocessableEntityException(`CBR page is unreadable: ${err.message}`);
+}
+
+function rejectOutOfBounds(error: unknown): never {
+  throw error instanceof ReleaseArchiveError ? new UnprocessableEntityException(error.message) : error;
+}
+
+function withinArchiveBounds(assertion: () => void): void {
+  try {
+    assertion();
+  } catch (error) {
+    rejectOutOfBounds(error);
+  }
 }
 
 // ── Freshness ──────────────────────────────────────────────────────────────────
@@ -89,6 +104,7 @@ export function matchesIfNoneMatch(header: string | undefined, etag: string): bo
 
 interface RarCache {
   pages: string[];
+  oversizedPages: ReadonlySet<string>;
 }
 
 interface SevenZipPages {
@@ -121,6 +137,7 @@ export class CbzService implements OnModuleDestroy {
   // CB7: byte-bounded extracted folders on temporary disk storage
   private readonly sevenZPages = new Map<number, Stamped<SevenZipPages>>();
   private sevenZCacheBytes = 0;
+  private readonly sevenZExtractions = new Map<number, Stamped<Promise<SevenZipPages>>>();
   private readonly rarTempDirs = new Set<string>();
   // Resolved actual format per fileId (magic bytes override stored extension)
   private readonly resolvedFormat = new Map<number, Stamped<ComicFormat>>();
@@ -215,10 +232,12 @@ export class CbzService implements OnModuleDestroy {
     if (cached && sameStamp(cached.stamp, stamp)) return cached.value;
 
     const pages: string[] = [];
+    const entries: RarEntry[] = [];
     try {
-      const extractor = await createExtractorFromFile({ filepath: filePath });
+      const extractor = await openRarFile({ filepath: filePath });
       const { fileHeaders } = extractor.getFileList();
       for (const h of fileHeaders) {
+        entries.push(h);
         if (!h.flags.directory && isImage(h.name) && !isHidden(h.name)) {
           pages.push(h.name);
         }
@@ -227,13 +246,13 @@ export class CbzService implements OnModuleDestroy {
       // Some RAR 1.5 archives throw ERAR_BAD_DATA at the end-of-archive
       // marker instead of returning ERAR_END_ARCHIVE. If we already have
       // pages, the archive is readable - accept the partial list.
-      if (!isUnrarError(err) || pages.length === 0) {
-        throw isUnrarError(err) ? unreadableCbrArchive(err) : err;
-      }
+      if (!isUnrarError(err)) rejectOutOfBounds(err);
+      if (pages.length === 0) throw unreadableCbrArchive(err);
     }
 
+    withinArchiveBounds(() => assertRarExpansion(entries, stamp.size));
     pages.sort(compareArchiveEntryNames);
-    const value = { pages };
+    const value = { pages, oversizedPages: oversizedRarNames(entries, MAX_CBZ_ENTRY_BYTES) };
     this.rarCache.set(fileId, { stamp, value });
     return value;
   }
@@ -244,7 +263,7 @@ export class CbzService implements OnModuleDestroy {
     const extractedName = `page${extname(pageName)}`;
     let found = false;
     try {
-      const extractor = await createExtractorFromFile({ filepath: filePath, targetPath: tempDir, filenameTransform: () => extractedName });
+      const extractor = await openRarFile({ filepath: filePath, targetPath: tempDir, filenameTransform: () => extractedName });
       // Pass an array so the extractor stops after the first match and never
       // hits the malformed end-of-archive marker present in some RAR 1.5 files.
       const { files } = extractor.extract({ files: [pageName] });
@@ -283,7 +302,18 @@ export class CbzService implements OnModuleDestroy {
       return cached.value;
     }
 
-    const extracted = await extractCb7ToDisk(filePath);
+    const running = this.sevenZExtractions.get(fileId);
+    if (running && sameStamp(running.stamp, stamp)) return running.value;
+
+    const extraction = this.extractSevenZPages(fileId, filePath, stamp).finally(() => {
+      if (this.sevenZExtractions.get(fileId)?.value === extraction) this.sevenZExtractions.delete(fileId);
+    });
+    this.sevenZExtractions.set(fileId, { stamp, value: extraction });
+    return extraction;
+  }
+
+  private async extractSevenZPages(fileId: number, filePath: string, stamp: FileStamp): Promise<SevenZipPages> {
+    const extracted = await extractCb7ToDisk(filePath, (expandedBytes) => this.evictSevenZipCache(expandedBytes)).catch(rejectOutOfBounds);
 
     const previous = this.sevenZPages.get(fileId);
     const value = { ...extracted, activeReaders: 0, evicted: false };
@@ -297,8 +327,9 @@ export class CbzService implements OnModuleDestroy {
     return value;
   }
 
-  private async evictSevenZipCache(): Promise<void> {
-    while (this.sevenZCacheBytes > SEVEN_Z_CACHE_MAX_BYTES && this.sevenZPages.size > 1) {
+  private async evictSevenZipCache(incomingBytes = 0): Promise<void> {
+    const keptEntries = incomingBytes > 0 ? 0 : 1;
+    while (this.sevenZCacheBytes + incomingBytes > SEVEN_Z_CACHE_MAX_BYTES && this.sevenZPages.size > keptEntries) {
       const oldest = this.sevenZPages.entries().next().value as [number, Stamped<SevenZipPages>] | undefined;
       if (!oldest) return;
       this.sevenZPages.delete(oldest[0]);
@@ -351,10 +382,11 @@ export class CbzService implements OnModuleDestroy {
     }
 
     if (comic.format === 'cbr') {
-      const { pages } = await this.getRarCache(fileId, comic.absolutePath, comic.stamp);
+      const { pages, oversizedPages } = await this.getRarCache(fileId, comic.absolutePath, comic.stamp);
       if (pageIndex < 0 || pageIndex >= pages.length) {
         throw new NotFoundException(`Page ${pageIndex} out of range`);
       }
+      if (oversizedPages.has(pages[pageIndex])) throw new UnprocessableEntityException('CBR page expands to more than BookOrbit will extract');
       const stream = await this.extractRarPage(comic.absolutePath, pages[pageIndex]);
       return { notModified: false, etag, stream, mimeType: mimeForExt(pages[pageIndex]) };
     }

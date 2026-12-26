@@ -3,6 +3,7 @@ vi.mock('child_process', () => ({ execFile: vi.fn() }));
 vi.mock('./kepub-href-decoding', () => ({ findDecodableHrefs: vi.fn(), writeWithDecodedHrefs: vi.fn(), restoreEncodedHrefs: vi.fn() }));
 
 import { Test } from '@nestjs/testing';
+import { localToolEnv } from '../../../common/utils/child-process-env';
 import { storageConfig } from '../../../config/config';
 import { execFile } from 'child_process';
 import { mkdir, mkdtemp, rename, rm, stat } from 'fs/promises';
@@ -74,7 +75,7 @@ describe('KepubConversionService', () => {
     expect(execMock).toHaveBeenCalledWith(
       '/tools/kepubify',
       [...(hyphenate ? ['--hyphenate'] : []), '--output', tempPath, input.sourcePath],
-      { timeout: 60_000 },
+      { env: localToolEnv(), timeout: 60_000 },
       expect.any(Function),
     );
     expect(rename).toHaveBeenCalledExactlyOnceWith(tempPath, `${cacheDir}/${key}.kepub.epub`);
@@ -155,7 +156,7 @@ describe('KepubConversionService', () => {
       expect(execMock).toHaveBeenCalledWith(
         '/tools/kepubify',
         ['--output', `${tempDir}/converted.kepub.epub`, `${tempDir}/source.epub`],
-        { timeout: 60_000 },
+        { env: localToolEnv(), timeout: 60_000 },
         expect.any(Function),
       );
       expect(restoreEncodedHrefs).toHaveBeenCalledWith(`${tempDir}/converted.kepub.epub`, tempPath, decoded);
@@ -177,7 +178,12 @@ describe('KepubConversionService', () => {
       await expect(service.getKepubPath(input)).resolves.toBe(`${cacheDir}/abc.kepub.epub`);
 
       expect(writeWithDecodedHrefs).not.toHaveBeenCalled();
-      expect(execMock).toHaveBeenCalledWith('/tools/kepubify', ['--output', tempPath, input.sourcePath], { timeout: 60_000 }, expect.any(Function));
+      expect(execMock).toHaveBeenCalledWith(
+        '/tools/kepubify',
+        ['--output', tempPath, input.sourcePath],
+        { env: localToolEnv(), timeout: 60_000 },
+        expect.any(Function),
+      );
     });
   });
 });

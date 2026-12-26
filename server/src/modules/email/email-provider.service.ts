@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Permission } from '@bookorbit/types';
 import type { EmailProvider as EmailProviderJson, EmailTestResult } from '@bookorbit/types';
 
+import { assertSecretStaysOnHost } from '../../common/secrets/stored-secret-address';
 import type { RequestUser } from '../../common/types/request-user';
 import type { Unserialized } from '../../common/types/unserialized';
 import { emailProviders } from '../../db/schema';
@@ -62,7 +63,8 @@ export class EmailProviderService {
   }
 
   async update(id: number, dto: UpdateEmailProviderDto, user: RequestUser): Promise<EmailProviderResponse> {
-    await this.getOwned(id, user);
+    const provider = await this.getOwned(id, user);
+    if (dto.host !== undefined && dto.password === undefined && provider.passwordEnc) assertSecretStaysOnHost(provider.host, dto.host);
 
     const patch: Partial<typeof emailProviders.$inferInsert> = {};
     if (dto.name !== undefined) patch.name = dto.name;

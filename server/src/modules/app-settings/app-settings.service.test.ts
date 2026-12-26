@@ -1,4 +1,6 @@
-import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
+import type { Mock } from 'vitest';
+
+import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 import {
@@ -7,6 +9,7 @@ import {
   DEFAULT_UPLOAD_PATTERN_BOOK_PER_FILE,
   DEFAULT_UPLOAD_PATTERN_BOOK_PER_FOLDER,
   type MetadataScoreWeights,
+  Permission,
 } from '@bookorbit/types';
 
 vi.mock('../../common/utils/ssrf.utils', () => ({
@@ -14,6 +17,7 @@ vi.mock('../../common/utils/ssrf.utils', () => ({
   ensureSafeRemoteHost: vi.fn().mockResolvedValue(undefined),
 }));
 
+import type { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { ensureSafeUrl } from '../../common/utils/ssrf.utils';
 import { AppSettingsRepository } from './app-settings.repository';
 import { AppSettingsService } from './app-settings.service';
@@ -44,11 +48,15 @@ describe('AppSettingsService', () => {
   let service: AppSettingsService;
   let repo: ReturnType<typeof makeRepo>;
   let config: ConfigService;
+  let libraryScope: { filterVisible: Mock<LibraryScopeService['filterVisible']> };
+  const administrator = { id: 99, isSuperuser: true };
+  const storage = { appDataPath: '/data', bookDockPath: '/data/book-dock', libraryBrowseRoot: '/' };
 
   beforeEach(() => {
     repo = makeRepo();
     config = makeConfig();
-    service = new AppSettingsService(repo, config, { appDataPath: '/data', bookDockPath: '/data/book-dock', libraryBrowseRoot: '/' });
+    libraryScope = { filterVisible: vi.fn((_user, ids) => Promise.resolve([...ids])) };
+    service = new AppSettingsService(repo, config, storage, libraryScope as unknown as LibraryScopeService);
     vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
   });
@@ -337,16 +345,54 @@ describe('AppSettingsService', () => {
     it('stores validated default library IDs', async () => {
       repo.findExistingLibraryIds.mockResolvedValue([2, 4]);
 
-      const result = await service.setDefaultLibraryAccess({ libraryIds: [2, 4] });
+      const result = await service.setDefaultLibraryAccess({ libraryIds: [2, 4] }, administrator);
 
       expect(result).toEqual({ libraryIds: [2, 4] });
       expect(repo.upsert).toHaveBeenCalledWith('default_library_access', JSON.stringify({ libraryIds: [2, 4] }));
     });
 
+    it('lets a user manager add only default libraries they can see, and keep the ones already set', async () => {
+      const manager = { id: 7, isSuperuser: false };
+      repo.findByKey.mockResolvedValue({ key: 'default_library_access', value: JSON.stringify({ libraryIds: [2] }) } as never);
+      repo.findExistingLibraryIds.mockResolvedValue([2, 3, 4]);
+      libraryScope.filterVisible.mockImplementation((_user, ids) => Promise.resolve(ids.filter((id) => id === 3)));
+
+      await expect(service.setDefaultLibraryAccess({ libraryIds: [2, 3, 4] }, manager)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repo.upsert).not.toHaveBeenCalled();
+
+      await expect(service.setDefaultLibraryAccess({ libraryIds: [2, 3] }, manager)).resolves.toEqual({ libraryIds: [2, 3] });
+    });
+
+    it('lets a user manager add only starting permissions they hold, and keep the ones already set', async () => {
+      const manager = { isSuperuser: false, permissions: [Permission.ManageUsers, Permission.LibraryDownload] };
+      repo.findByKey.mockResolvedValue({ key: 'starting_permissions', value: JSON.stringify([Permission.KoboSync]) });
+
+      await expect(service.setStartingPermissions([Permission.KoboSync, Permission.ManageAppSettings], manager)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(repo.upsert).not.toHaveBeenCalled();
+
+      await expect(service.setStartingPermissions([Permission.KoboSync, Permission.LibraryDownload], manager)).resolves.toEqual([
+        Permission.KoboSync,
+        Permission.LibraryDownload,
+      ]);
+      await expect(service.setStartingPermissions([Permission.ManageAppSettings], { isSuperuser: true, permissions: [] })).resolves.toEqual([
+        Permission.ManageAppSettings,
+      ]);
+    });
+
+    it.each(['oidc_config', 'metadata_provider_config', 'default_library_access'])(
+      'refuses to write %s, which has its own checked endpoint, through the generic one',
+      async (key) => {
+        await expect(service.update(key, '{}')).rejects.toThrow(BadRequestException);
+        expect(repo.updateByKey).not.toHaveBeenCalled();
+      },
+    );
+
     it('rejects unknown default library IDs', async () => {
       repo.findExistingLibraryIds.mockResolvedValue([2]);
 
-      await expect(service.setDefaultLibraryAccess({ libraryIds: [2, 9] })).rejects.toThrow(BadRequestException);
+      await expect(service.setDefaultLibraryAccess({ libraryIds: [2, 9] }, administrator)).rejects.toThrow(BadRequestException);
       expect(repo.upsert).not.toHaveBeenCalled();
     });
   });
@@ -426,11 +472,7 @@ describe('AppSettingsService', () => {
     });
 
     it('passes allowLocal: false when nodeEnv is production', async () => {
-      const prodService = new AppSettingsService(repo, makeConfig('production'), {
-        appDataPath: '/data',
-        bookDockPath: '/data/book-dock',
-        libraryBrowseRoot: '/',
-      });
+      const prodService = new AppSettingsService(repo, makeConfig('production'), storage, libraryScope as unknown as LibraryScopeService);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(discoveryDoc) }));
       await prodService.testOidcConnection('https://kc.example.com/realms/main');
       expect(vi.mocked(ensureSafeUrl)).toHaveBeenCalledWith('https://kc.example.com/realms/main', { allowLocal: false, allowPrivate: false });
@@ -438,11 +480,7 @@ describe('AppSettingsService', () => {
     });
 
     it('passes allowLocal: true when production override is enabled', async () => {
-      const prodService = new AppSettingsService(repo, makeConfig('production', true), {
-        appDataPath: '/data',
-        bookDockPath: '/data/book-dock',
-        libraryBrowseRoot: '/',
-      });
+      const prodService = new AppSettingsService(repo, makeConfig('production', true), storage, libraryScope as unknown as LibraryScopeService);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(discoveryDoc) }));
       await prodService.testOidcConnection('https://kc.example.com/realms/main');
       expect(vi.mocked(ensureSafeUrl)).toHaveBeenCalledWith('https://kc.example.com/realms/main', { allowLocal: true, allowPrivate: true });

@@ -3,6 +3,9 @@ import * as nodemailer from 'nodemailer';
 import type SMTPTransport from 'nodemailer/lib/smtp-transport';
 import type { Transporter } from 'nodemailer';
 
+const SMTP_CONNECT_TIMEOUT_MS = 30_000;
+const SMTP_IDLE_TIMEOUT_MS = 300_000;
+
 export interface SmtpConfig {
   host: string;
   port: number;
@@ -29,6 +32,9 @@ export class EmailTransportService {
       port: config.port,
       secure,
       requireTLS: requireTls,
+      connectionTimeout: SMTP_CONNECT_TIMEOUT_MS,
+      greetingTimeout: SMTP_CONNECT_TIMEOUT_MS,
+      socketTimeout: SMTP_IDLE_TIMEOUT_MS,
       ...(auth ? { auth } : {}),
       ...(!config.tlsRejectUnauthorized ? { tls: { rejectUnauthorized: false } } : {}),
     };

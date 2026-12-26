@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { XmlNestingError } from '../../common/utils/xml-markup.utils';
 import { chapterIndexFromSpineStep, parseCfi } from './cfi.utils';
 import { cfiRangeToXPointer, collapsedRangeToCfi, parseChapterDocument, xpointerPointToCfi, xpointerRangeToCfi } from './position-converter.core';
 import { parseXPointer } from './xpointer.utils';
@@ -366,5 +367,11 @@ describe('round trips', () => {
       expect(back.status).toBe('exact');
       expect(back).toMatchObject({ pos0: testCase.pos0, pos1: testCase.pos1 });
     }
+  });
+});
+
+describe('parseChapterDocument on deeply nested markup', () => {
+  it('refuses a chapter nested far past any real book', () => {
+    expect(() => parseChapterDocument(`<html><body>${'<b>'.repeat(2_000)}text</body></html>`)).toThrow(XmlNestingError);
   });
 });

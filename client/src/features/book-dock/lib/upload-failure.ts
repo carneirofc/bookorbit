@@ -19,6 +19,7 @@ export type UploadFailureReason = { key: string; params?: Record<string, string>
 const REASON_KEY_BY_ERROR_CODE: Partial<Record<string, string>> = {
   [UploadErrorCode.TooLarge]: 'bookDock.uploadFailures.reason.tooLargeServer',
   [UploadErrorCode.StorageFull]: 'bookDock.uploadFailures.reason.storageFull',
+  [UploadErrorCode.TooManyOpen]: 'common.uploadErrors.tooManyOpen',
   [UploadErrorCode.FormatNotAllowed]: 'bookDock.uploadFailures.reason.notAllowedServer',
   [UploadErrorCode.InvalidTarget]: 'bookDock.uploadFailures.reason.dockOff',
 }

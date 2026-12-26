@@ -1,14 +1,25 @@
 vi.mock('fs/promises', () => ({ stat: vi.fn() }));
 vi.mock('unzipper', () => ({ Open: { file: vi.fn() } }));
 vi.mock('./epub-zip-entry-stream', () => ({ openEpubZipEntryRange: vi.fn() }));
+vi.mock('./epub-package', async (importActual) => {
+  const actual = await importActual<typeof import('./epub-package')>();
+  return { ...actual, parseEpubPackage: vi.fn(actual.parseEpubPackage) };
+});
+vi.mock('./epub-media-overlay', async (importActual) => {
+  const actual = await importActual<typeof import('./epub-media-overlay')>();
+  return { ...actual, buildEpubMediaOverlayPlaylist: vi.fn(actual.buildEpubMediaOverlayPlaylist) };
+});
 
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { stat } from 'fs/promises';
-import { Readable } from 'stream';
+import { PassThrough, Readable } from 'stream';
 import * as unzipper from 'unzipper';
 
+import { MARKUP_MAX_TAGS, PACKAGE_DOCUMENT_MAX_BYTES, ZipEntryLimitError } from '../../../common/zip-entry-buffer';
 import { EpubService, chapterTitleForHref } from './epub.service';
+import { buildEpubMediaOverlayPlaylist } from './epub-media-overlay';
+import { parseEpubPackage } from './epub-package';
 import { openEpubZipEntryRange } from './epub-zip-entry-stream';
 import { BookReadService } from '../../book/book-read.service';
 import { LibraryService } from '../../library/library.service';
@@ -22,7 +33,7 @@ interface ZipEntrySpec {
   content: string | Buffer;
   uncompressedSize?: number;
   streamContent?: string | Buffer;
-  bufferError?: Error;
+  readError?: Error;
 }
 
 function zipEntry(spec: ZipEntrySpec) {
@@ -32,8 +43,7 @@ function zipEntry(spec: ZipEntrySpec) {
     path: spec.path,
     type: 'File',
     uncompressedSize: spec.uncompressedSize ?? content.length,
-    buffer: spec.bufferError ? vi.fn().mockRejectedValue(spec.bufferError) : vi.fn().mockResolvedValue(content),
-    stream: vi.fn(() => Readable.from(streamContent)),
+    stream: vi.fn(() => (spec.readError ? new PassThrough().destroy(spec.readError) : new PassThrough().end(streamContent))),
   };
 }
 
@@ -184,15 +194,15 @@ function makeNamedAudioArchive(href: string, audioEntries: ZipEntrySpec[]) {
   const archive = makeMediaOverlayArchive(SMIL_XML.replaceAll('../audio/ch1.mp3', `../${href}`), audioEntries);
   const opf = OPF_MEDIA_OVERLAY_XML.replace('href="audio/ch1.mp3"', `href="${href}"`);
   const opfEntry = archive.files.find((file) => file.path === 'OPS/content.opf')!;
-  opfEntry.buffer.mockResolvedValue(Buffer.from(opf));
+  opfEntry.stream.mockImplementation(() => new PassThrough().end(opf));
   return archive;
 }
 
-function makeEpubArchive(options?: { navBufferError?: boolean; omitChapterFile?: boolean; lowerCasePaths?: boolean; opf?: string; nav?: string }) {
+function makeEpubArchive(options?: { navReadError?: boolean; omitChapterFile?: boolean; lowerCasePaths?: boolean; opf?: string; nav?: string }) {
   const lower = options?.lowerCasePaths === true;
   const ops = lower ? 'ops' : 'OPS';
-  const navSpec: ZipEntrySpec = options?.navBufferError
-    ? { path: `${ops}/nav.xhtml`, content: NAV_XHTML, bufferError: new Error('bad nav') }
+  const navSpec: ZipEntrySpec = options?.navReadError
+    ? { path: `${ops}/nav.xhtml`, content: NAV_XHTML, readError: new Error('bad nav') }
     : { path: `${ops}/nav.xhtml`, content: options?.nav ?? NAV_XHTML };
 
   return makeArchive([
@@ -233,7 +243,9 @@ describe('EpubService', () => {
     bookReadService.findPrimaryFilesByBookIds.mockResolvedValue([{ format: 'epub', absolutePath: '/books/book.epub', sizeBytes: null }]);
     libraryService.verifyAccess.mockResolvedValue(undefined);
     mockStat.mockResolvedValue({ mtimeMs: 100 } as Awaited<ReturnType<typeof stat>>);
-    mockOpenRange.mockImplementation(async (_path, entry, start, end) => Readable.from([(await entry.buffer()).subarray(start, end + 1)]));
+    mockOpenRange.mockImplementation(async (_path, entry, start, end) =>
+      Readable.from([(await readStream(entry.stream())).subarray(start, end + 1)]),
+    );
   });
 
   it.each([
@@ -334,8 +346,22 @@ describe('EpubService', () => {
     expect(libraryService.verifyAccess).toHaveBeenCalledWith(expect.objectContaining({ id: 10, isSuperuser: false }), 3);
   });
 
+  it('falls back to the NCX when the nav holds more tags than the parser can take', async () => {
+    mockOpenFile.mockResolvedValueOnce(makeEpubArchive({ nav: NAV_XHTML + '<b/>'.repeat(MARKUP_MAX_TAGS) }) as any);
+
+    const info = await service.getBookInfo(99, undefined, user);
+
+    expect(info.toc?.children?.map((item) => item.label)).toEqual(['NCX Chapter']);
+  });
+
+  it('refuses a book whose package document is larger than its limit', async () => {
+    mockOpenFile.mockResolvedValueOnce(makeEpubArchive({ opf: OPF_XML + ' '.repeat(PACKAGE_DOCUMENT_MAX_BYTES) }) as any);
+
+    await expect(service.getBookInfo(99, undefined, user)).rejects.toBeInstanceOf(ZipEntryLimitError);
+  });
+
   it('falls back to NCX TOC when nav parsing fails', async () => {
-    mockOpenFile.mockResolvedValueOnce(makeEpubArchive({ navBufferError: true }) as any);
+    mockOpenFile.mockResolvedValueOnce(makeEpubArchive({ navReadError: true }) as any);
 
     const info = await service.getBookInfo(99, undefined, user);
 
@@ -480,7 +506,7 @@ describe('EpubService', () => {
     expect(result.contentRange).toBeNull();
     expect(result.length).toBe(10);
     expect(mockOpenRange).toHaveBeenCalledWith('/books/book.epub', expect.objectContaining({ path: 'OPS/audio/ch1.mp3' }), 0, 9);
-    expect(archive.files.find((file) => file.path === 'OPS/audio/ch1.mp3')!.buffer).not.toHaveBeenCalled();
+    expect(archive.files.find((file) => file.path === 'OPS/audio/ch1.mp3')!.stream).not.toHaveBeenCalled();
   });
 
   it('matches the requested path to the playlist exactly as the router decoded it', async () => {
@@ -525,6 +551,28 @@ describe('EpubService', () => {
 
     expect(mockOpenFile.mock.calls.length - opensForFirst).toBe(1);
     expect(await readStream(second.body as Readable)).toEqual(Buffer.from('23'));
+  });
+
+  it('lets go of the playlists used longest ago once they hold too many clips together', async () => {
+    const buildPlaylist = vi.mocked(buildEpubMediaOverlayPlaylist);
+    buildPlaylist.mockResolvedValue({ items: Array.from({ length: 250_000 }) } as Awaited<ReturnType<typeof buildEpubMediaOverlayPlaylist>>);
+    mockOpenFile.mockImplementation(() => Promise.resolve(makeMediaOverlayArchive() as any));
+    bookReadService.findPrimaryFilesByBookIds.mockImplementation(([bookId]: number[]) =>
+      Promise.resolve([{ id: bookId, format: 'epub', absolutePath: `/books/${bookId}.epub`, sizeBytes: null }]),
+    );
+    const open = async (bookId: number) => {
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.getMediaOverlayPlaylist(bookId, undefined, user);
+      return buildPlaylist.mock.calls.length;
+    };
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      expect([await open(1), await open(2), await open(1), await open(3)]).toEqual([1, 2, 2, 3]);
+      expect([await open(3), await open(1), await open(2)]).toEqual([3, 3, 4]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('answers a range past the end with 416 and ignores a header it cannot read', async () => {
@@ -711,6 +759,32 @@ describe('EpubService', () => {
     });
   });
 
+  it('lets go of the books used longest ago once their packages list too much together', async () => {
+    const { parseEpubPackage: parse } = await vi.importActual<typeof import('./epub-package')>('./epub-package');
+    const listing = { itemref: Array.from({ length: 280_000 }, () => ({ '@_idref': 'chap1' })) };
+    vi.mocked(parseEpubPackage).mockReturnValue({ ...parse(OPF_XML), spine: listing });
+    const opened: string[] = [];
+    mockOpenFile.mockImplementation((path: string) => {
+      opened.push(path);
+      return Promise.resolve(makeEpubArchive() as any);
+    });
+    bookReadService.findPrimaryFilesByBookIds.mockImplementation(([bookId]: number[]) =>
+      Promise.resolve([{ id: bookId, format: 'epub', absolutePath: `${bookId}`, sizeBytes: null }]),
+    );
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const bookId of [1, 2, 3, 4, 4, 1]) {
+        vi.setSystemTime(Date.now() + 1_000);
+        await service.getBookInfo(bookId, undefined, user);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(opened).toEqual(['1', '2', '3', '4', '1']);
+  });
+
   it('evicts oldest cache entry when capacity is reached', () => {
     const cache = (service as any).cache as Map<string, any>;
     for (let i = 0; i < 50; i += 1) {
@@ -756,6 +830,24 @@ describe('chapterTitleForHref', () => {
   it('uses the first entry of a listed file, matching a path relative to the package', () => {
     expect(chapterTitleForHref({ spine, toc }, 'part-2-text.html')).toBe('A letter');
     expect(chapterTitleForHref({ spine, toc }, 'part-2.html#top')).toBe('part 2');
+  });
+
+  it('matches a spine path relative to the contents, and prefers the first of two files with one name', () => {
+    const twins = ['one/text.html', 'two/text.html', 'three.html'].map((href) => ({ ...spine[0], href }));
+    const contents = { label: '', children: [{ label: 'Three', href: 'OEBPS/three.html' }] };
+
+    expect(chapterTitleForHref({ spine: twins, toc: contents }, 'OEBPS/three.html')).toBe('Three');
+    expect(chapterTitleForHref({ spine: twins, toc: { label: '', children: [{ label: 'Twin', href: 'text.html' }] } }, 'one/text.html')).toBe('Twin');
+  });
+
+  it('answers at once for a book with thousands of chapters', { timeout: 1_500 }, () => {
+    const chapters = Array.from({ length: 4_000 }, (_, index) => `OEBPS/Text/chapter-${index}.xhtml`);
+    const book = {
+      spine: chapters.map((href) => ({ ...spine[0], href })),
+      toc: { label: '', children: chapters.map((href, index) => ({ label: `Chapter ${index}`, href })) },
+    };
+
+    expect(chapterTitleForHref(book, chapters[3_999])).toBe('Chapter 3999');
   });
 
   it('gives nothing for a file outside the spine or a book without contents', () => {

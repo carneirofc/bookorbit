@@ -257,6 +257,7 @@ async function retrying<T>(step: () => Promise<T>): Promise<T> {
 /** Lost on the way, or answered by something in front of BookOrbit that may not answer so next time. */
 function isTransient(failure: UploadFailure): boolean {
   if (failure.kind !== 'server') return failure.kind === 'network'
+  if (failure.errorCode === UploadErrorCode.TooManyOpen) return false
   return failure.status === 408 || failure.status === 429 || (failure.status >= 500 && !failure.fromBookOrbit)
 }
 

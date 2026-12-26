@@ -17,6 +17,7 @@ import {
   createUserAndLogin,
   createUsersAdminLifecycleE2EContext,
   loginForToken,
+  grantLibraryAccess,
   setUserActive,
   type CreatedLibrary,
   type OidcUserSeed,
@@ -119,7 +120,11 @@ describe('Users admin lifecycle (e2e)', { timeout: 180_000 }, () => {
     libraryA = await createLibraryWithFolder(ctx, { name: `users-admin-library-a-${randomUUID()}` });
     libraryB = await createLibraryWithFolder(ctx, { name: `users-admin-library-b-${randomUUID()}` });
 
-    manageUsersAdmin = await createUserAndLogin(ctx, { permissions: [PermissionEnum.ManageUsers] });
+    manageUsersAdmin = await createUserAndLogin(ctx, {
+      permissions: [PermissionEnum.ManageUsers, PermissionEnum.ManageLibraries, PermissionEnum.LibraryDownload, PermissionEnum.KoboSync],
+    });
+    await grantLibraryAccess(ctx, manageUsersAdmin.userId, libraryA.libraryId);
+    await grantLibraryAccess(ctx, manageUsersAdmin.userId, libraryB.libraryId);
     manageLibrariesAdmin = await createUserAndLogin(ctx, { permissions: [PermissionEnum.ManageLibraries] });
     regularA = await createUserAndLogin(ctx);
     regularB = await createUserAndLogin(ctx);
@@ -161,7 +166,7 @@ describe('Users admin lifecycle (e2e)', { timeout: 180_000 }, () => {
   describe('admin route contracts', () => {
     it('stores only granting permissions for the admin creation form and protects the generic settings route', async () => {
       const url = '/api/v1/app-settings/starting-permissions';
-      const headers = authHeader(manageUsersAdmin.accessToken);
+      const headers = authHeader(ctx.adminToken);
       const original = await ctx.app.inject({ method: 'GET', url, headers });
       expect(original.statusCode).toBe(200);
       try {

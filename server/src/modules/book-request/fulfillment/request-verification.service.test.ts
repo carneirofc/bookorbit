@@ -1,5 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
-import { NotificationType, type BookDockMetadata } from '@bookorbit/types';
+import { NotificationType, Permission, type BookDockMetadata } from '@bookorbit/types';
 
 import type { BookRequestDownloadRow, BookRequestRow } from '../../../db/schema';
 import type { BookDockOwnedFileExitHandler } from '../../book-dock/book-dock-events.service';
@@ -364,6 +364,7 @@ describe('RequestVerificationService against the configured threshold', () => {
       companions as never,
       {} as never,
       new UploadValidatorService(),
+      {} as never,
     );
 
     service.onModuleInit();
@@ -571,7 +572,15 @@ describe('RequestVerificationService review surface', () => {
     const finalizeService = {
       finalizeManagedFile: vi.fn().mockResolvedValue(overrides.finalizeResult ?? { success: true, bookId: 55 }),
     };
-    const downloadRow = { id: 11, requestId: 7, status: 'needs_review', bookDockFileId: 100, ...overrides.downloadRow } as BookRequestDownloadRow;
+    const downloadRow = {
+      id: 11,
+      requestId: 7,
+      status: 'needs_review',
+      bookDockFileId: 100,
+      automated: true,
+      uploadedByUserId: null,
+      ...overrides.downloadRow,
+    } as BookRequestDownloadRow;
     const downloads = {
       findByBookDockFileId: vi.fn().mockResolvedValue(downloadRow),
       findLatestForRequests: vi.fn().mockResolvedValue(new Map([[7, { download: downloadRow, downloadClientName: null }]])),
@@ -601,7 +610,8 @@ describe('RequestVerificationService review surface', () => {
       defaultFolderIn: vi.fn().mockResolvedValue(overrides.defaultFolderId ?? null),
     };
     const companions = { resolveJoin: vi.fn().mockResolvedValue(null), handOn: vi.fn().mockResolvedValue(false) };
-    const libraryService = { findUserIdsWithAccess: vi.fn().mockResolvedValue(new Set()) };
+    const libraryService = { findUserIdsWithEditorAccess: vi.fn().mockResolvedValue(new Set()) };
+    const auth = { findActingUser: vi.fn().mockResolvedValue({ id: 4, isSuperuser: false, permissions: [] }) };
 
     const service = new RequestVerificationService(
       { on: vi.fn() } as never,
@@ -617,9 +627,24 @@ describe('RequestVerificationService review surface', () => {
       companions as never,
       libraryService as never,
       new UploadValidatorService(),
+      auth as never,
     );
 
-    return { service, dock, dockRepo, finalizeService, downloads, requests, notifier, gateway, fulfillment, companions, settings, libraryService };
+    return {
+      service,
+      dock,
+      dockRepo,
+      finalizeService,
+      downloads,
+      requests,
+      notifier,
+      gateway,
+      fulfillment,
+      companions,
+      settings,
+      libraryService,
+      auth,
+    };
   }
 
   it('describes a loose single file from the anchor row, which already describes it fully', async () => {
@@ -938,7 +963,7 @@ describe('RequestVerificationService review surface', () => {
 
     it.each([
       { name: 'the default also excludes MP3', defaultFormats: ['m4b'], selfServe: false },
-      { name: 'the self-fulfiller cannot reach the default', defaultFormats: ['mp3'], selfServe: true },
+      { name: 'the self-fulfiller cannot edit the default', defaultFormats: ['mp3'], selfServe: true },
     ])('keeps the original filing error when $name', async ({ defaultFormats, selfServe }) => {
       const { service, dockRepo, finalizeService, libraryService, requests } = pinnedImport({ selfServe, userId: 4, fulfillerUserId: 12 });
       dockRepo.findLibraryFormats.mockImplementation((id: number) =>
@@ -950,7 +975,56 @@ describe('RequestVerificationService review surface', () => {
 
       expect(finalizeService.finalizeManagedFile).toHaveBeenCalledWith(100, { libraryId: 2, folderId: 3 });
       expect(requests.updateIf).not.toHaveBeenCalled();
-      if (selfServe) expect(libraryService.findUserIdsWithAccess).toHaveBeenCalledWith(8, [12]);
+      if (selfServe) expect(libraryService.findUserIdsWithEditorAccess).toHaveBeenCalledWith(8, [12]);
+    });
+  });
+
+  describe('a pinned import on an approved request that is not self-served', () => {
+    const selfFulfiller = { id: 4, isSuperuser: false, permissions: [Permission.BookRequestSelfFulfill] };
+
+    function pinned(downloadRow: Record<string, unknown>, requester: Record<string, unknown> = selfFulfiller) {
+      const fixture = makeService({
+        requestRow: { mediaKind: 'audiobook', targetBookId: 42, userId: 4, fulfillerUserId: null },
+        downloadRow,
+        dockRow: { id: 100, fileName: 'dune.mp3' },
+      });
+      fixture.dockRepo.findLibraryFormats.mockImplementation((id: number) => Promise.resolve({ allowedFormats: id === 2 ? ['epub'] : ['mp3'] }));
+      fixture.settings.resolveDestinationFor.mockResolvedValue({ libraryId: 8, folderId: 9 });
+      fixture.auth.findActingUser.mockResolvedValue(requester);
+      return fixture;
+    }
+
+    const filedInto = async ({ service, finalizeService }: ReturnType<typeof makeService>) => {
+      await service.fileHeldImport(7, { id: 9 } as never);
+      return finalizeService.finalizeManagedFile.mock.calls[0]?.[1] as unknown;
+    };
+
+    it.each([
+      { name: 'they uploaded', downloadRow: { automated: false, uploadedByUserId: 4 } },
+      { name: 'they picked', downloadRow: { automated: false, uploadedByUserId: null } },
+    ])('keeps a file $name out of a default library they cannot edit', async ({ downloadRow }) => {
+      await expect(filedInto(pinned(downloadRow))).resolves.toEqual({ libraryId: 2, folderId: 3 });
+
+      const editor = pinned(downloadRow);
+      editor.libraryService.findUserIdsWithEditorAccess.mockResolvedValue(new Set([4]));
+      await expect(filedInto(editor)).resolves.toEqual({ libraryId: 8, folderId: 9 });
+    });
+
+    it.each([
+      { name: 'automation grabbed', downloadRow: { automated: true, uploadedByUserId: null }, requester: selfFulfiller },
+      { name: 'a moderator uploaded', downloadRow: { automated: false, uploadedByUserId: 9 }, requester: selfFulfiller },
+      {
+        name: 'a moderator picked for somebody who cannot fulfil',
+        downloadRow: { automated: false, uploadedByUserId: null },
+        requester: { id: 4, isSuperuser: false, permissions: [] },
+      },
+      {
+        name: 'a moderator uploaded for themselves',
+        downloadRow: { automated: false, uploadedByUserId: 4 },
+        requester: { id: 4, isSuperuser: false, permissions: [Permission.ManageBookRequests, Permission.BookRequestSelfFulfill] },
+      },
+    ])('still files what $name into the default library', async ({ downloadRow, requester }) => {
+      await expect(filedInto(pinned(downloadRow, requester))).resolves.toEqual({ libraryId: 8, folderId: 9 });
     });
   });
 
@@ -1091,6 +1165,7 @@ describe('RequestVerificationService when a held file leaves the Book Dock', () 
       companions as never,
       {} as never,
       new UploadValidatorService(),
+      {} as never,
     );
     service.onModuleInit();
     const handler = events.onOwnedFileExit.mock.calls[0]![0] as BookDockOwnedFileExitHandler;

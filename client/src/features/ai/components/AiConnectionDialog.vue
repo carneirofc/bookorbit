@@ -13,6 +13,7 @@ import {
   AI_PRESETS,
   AI_URL_MAX_LENGTH,
   aiEndpointUrl,
+  isSameUrlOrigin,
   type AiConnection,
   type AiConnectionTestResult,
   type AiPresetId,
@@ -88,7 +89,14 @@ let testRun = 0
 
 const editing = computed(() => props.connection !== null)
 const preset = computed(() => AI_PRESETS[draft.value.presetId])
-const storedKeyHint = computed(() => (props.connection?.hasKey && !draft.value.removeKey ? (props.connection.keyHint ?? '') : null))
+const movesHost = computed(() => props.connection !== null && !isSameUrlOrigin(normalisedBaseUrl(draft.value), props.connection.baseUrl))
+const storedKeyHint = computed(() =>
+  props.connection?.hasKey && !movesHost.value && !draft.value.removeKey ? (props.connection.keyHint ?? '') : null,
+)
+const keyBrief = computed(() => {
+  if (storedKeyHint.value !== null) return t('settings.admin.ai.sheet.keyStored', { hint: maskedHint(storedKeyHint.value) })
+  return props.connection?.hasKey && movesHost.value ? t('settings.admin.ai.sheet.keyDropped') : undefined
+})
 const keyRequired = computed(() => !preset.value.keyOptional && !storedKeyHint.value && !editing.value)
 const endpoint = computed(() => {
   const base = normalisedBaseUrl(draft.value)
@@ -427,7 +435,7 @@ function confirmDiscard() {
               :label="preset.keyOptional ? t('settings.admin.ai.sheet.keyOptional') : t('settings.admin.ai.sheet.key')"
               :input-id="`${formId}-key`"
               :required="keyRequired"
-              :brief="storedKeyHint !== null ? t('settings.admin.ai.sheet.keyStored', { hint: maskedHint(storedKeyHint) }) : undefined"
+              :brief="keyBrief"
               :error="errorText('key')"
             >
               <template #default="{ describedBy, invalid }">

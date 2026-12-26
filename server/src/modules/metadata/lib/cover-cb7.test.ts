@@ -4,6 +4,7 @@ vi.mock('../../../common/sevenzip', () => ({ getSevenZip: vi.fn(), createSevenZi
 import { readFile } from 'fs/promises';
 
 import { getSevenZip } from '../../../common/sevenzip';
+import { forwardSevenZipOutput } from '../../../common/sevenzip-output';
 import { extractCb7Cover } from './cover-cb7';
 
 const mockReadFile = readFile as MockedFunction<typeof readFile>;
@@ -27,9 +28,12 @@ describe('extractCb7Cover', () => {
       rmdir: vi.fn(),
     };
 
-    mockGetSevenZip.mockResolvedValue({ FS: fsApi, callMain: vi.fn() } as any);
+    const listing = ['----------', 'Path = 10.jpg', 'Size = 3', 'Path = ch1/2.jpg', 'Size = 3'];
+    const callMain = vi.fn((args: string[]) => (args[0] === 'l' ? listing.forEach(forwardSevenZipOutput) : undefined));
+    mockGetSevenZip.mockResolvedValue({ FS: fsApi, callMain } as any);
 
     await expect(extractCb7Cover('/book.cb7')).resolves.toEqual(Buffer.from([1, 2, 3]));
+    expect(fsApi.readFile).toHaveBeenCalledWith('/cover_test_out/2.jpg');
     expect(fsApi.unlink).toHaveBeenCalled();
     expect(fsApi.rmdir).toHaveBeenCalled();
   });

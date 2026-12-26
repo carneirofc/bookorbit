@@ -17,7 +17,8 @@ export class AuthSessionService {
   ) {}
 
   expiry(base = new Date()) {
-    return new Date(base.getTime() + ms(this.config.jwtRefreshExpiresIn as StringValue));
+    const refreshLifetimeMs = ms(this.config.jwtRefreshExpiresIn as StringValue);
+    return new Date(base.getTime() + Math.min(refreshLifetimeMs, this.config.sessionMaxAgeMs ?? Infinity));
   }
 
   async issue(
@@ -54,6 +55,7 @@ export class AuthSessionService {
       tokenHashes: tokens.map(hashRefreshToken),
       expiresAt: this.expiry(),
       graceMs: this.config.refreshRotationGraceMs,
+      maxAgeMs: this.config.sessionMaxAgeMs,
     });
     if (!result) throw new UnauthorizedException();
     return this.credentials(result.session, tokens[result.tokenIndex], result.refresh.expiresAt);

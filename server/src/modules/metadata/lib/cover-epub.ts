@@ -2,6 +2,14 @@ import * as unzipper from 'unzipper';
 import { XMLParser } from 'fast-xml-parser';
 
 import { EPUB_AUDIO_COVER_MAX_BYTES, EPUB_AUDIO_COVER_PROPERTY } from '../../../common/epub-audio-cover';
+import {
+  CONTAINER_XML_MAX_BYTES,
+  COVER_IMAGE_MAX_BYTES,
+  PACKAGE_DOCUMENT_MAX_BYTES,
+  readContentDocument,
+  readZipEntry,
+  readZipMarkup,
+} from '../../../common/zip-entry-buffer';
 import { attr, findInZip, resolvePath, toRecordArray } from './epub-zip-utils';
 
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', removeNSPrefix: true });
@@ -12,15 +20,15 @@ async function imageFromHtmlCoverPage(zip: unzipper.CentralDirectory, htmlItem: 
   if (!htmlHref) return null;
   const htmlFile = findInZip(zip, htmlHref, opfDir);
   if (!htmlFile) return null;
-  const html = (await htmlFile.buffer()).toString('utf-8');
-  const srcMatch = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+  const html = (await readContentDocument(htmlFile)).toString('utf-8');
+  const srcMatch = html.match(/<img[^<>]+src=["']([^"']+)["']/i);
   if (!srcMatch) return null;
   const imgSrc = srcMatch[1];
   // Resolve img src relative to the HTML file's directory
   const htmlDir = htmlHref.includes('/') ? htmlHref.substring(0, htmlHref.lastIndexOf('/') + 1) : '';
   const imgFile = findInZip(zip, imgSrc, resolvePath(opfDir, htmlDir));
   if (!imgFile) return null;
-  return imgFile.buffer();
+  return readZipEntry(imgFile, COVER_IMAGE_MAX_BYTES);
 }
 
 type EpubPackage = {
@@ -38,7 +46,7 @@ async function readEpubPackage(absolutePath: string): Promise<EpubPackage | null
   const containerFile = zip.files.find((f) => f.path === 'META-INF/container.xml');
   if (!containerFile) return null;
 
-  const containerXml = (await containerFile.buffer()).toString('utf-8');
+  const containerXml = (await readZipMarkup(containerFile, CONTAINER_XML_MAX_BYTES)).toString('utf-8');
   const container = parser.parse(containerXml) as Record<string, unknown>;
   const rootfile = (container['container'] as Record<string, unknown>)?.['rootfiles'];
   const rf = (rootfile as Record<string, unknown>)?.['rootfile'];
@@ -50,7 +58,7 @@ async function readEpubPackage(absolutePath: string): Promise<EpubPackage | null
   const opfFile = zip.files.find((f) => f.path === opfPath);
   if (!opfFile) return null;
 
-  const opfXml = (await opfFile.buffer()).toString('utf-8');
+  const opfXml = (await readZipMarkup(opfFile, PACKAGE_DOCUMENT_MAX_BYTES)).toString('utf-8');
   const opf = parser.parse(opfXml) as Record<string, unknown>;
 
   const pkg = opf['package'] as Record<string, unknown> | undefined;
@@ -145,7 +153,7 @@ export async function extractEpubCover(absolutePath: string): Promise<Buffer | n
     const imageFile = findInZip(zip, href, opfDir);
     if (!imageFile) return null;
 
-    return await imageFile.buffer();
+    return await readZipEntry(imageFile, COVER_IMAGE_MAX_BYTES);
   } catch {
     return null;
   }
@@ -183,9 +191,8 @@ export async function extractEpubAudioCover(absolutePath: string): Promise<Buffe
 
     const imageFile = findInZip(loaded.zip, href, loaded.opfDir);
     if (!imageFile) return null;
-    if (typeof imageFile.uncompressedSize === 'number' && imageFile.uncompressedSize > EPUB_AUDIO_COVER_MAX_BYTES) return null;
-    const bytes = await imageFile.buffer();
-    return bytes.length > 0 && bytes.length <= EPUB_AUDIO_COVER_MAX_BYTES ? bytes : null;
+    const bytes = await readZipEntry(imageFile, EPUB_AUDIO_COVER_MAX_BYTES);
+    return bytes.length > 0 ? bytes : null;
   } catch {
     return null;
   }

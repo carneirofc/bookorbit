@@ -1,7 +1,6 @@
 import { OidcCallbackDto } from '../dto/oidc-callback.dto';
 import { BadRequestException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
-import { compare } from 'bcryptjs';
 import type { FastifyReply } from 'fastify';
 import { AuditAction, AuditResource, AuthenticationMethod, OidcCallbackResponse, OidcErrorCode, Permission } from '@bookorbit/types';
 import type { OidcAutoProvision, OidcClaimMapping } from '@bookorbit/types';
@@ -20,6 +19,7 @@ import { OidcStateService } from './oidc-state.service';
 import { OidcTokenClientService } from './oidc-token-client.service';
 import { OidcTokenValidatorService } from './oidc-token-validator.service';
 import { AuthenticationPolicyService } from '../../../common/services/authentication-policy.service';
+import { checkPassword } from '../../../common/utils/password-check.utils';
 import { appConfig } from '../../../config/config';
 
 function isUniqueViolation(error: unknown): boolean {
@@ -119,7 +119,7 @@ export class OidcService {
       const hash = await this.userService.findPasswordHashById(userId);
       if (!hash) throw new BadRequestException('User not found');
 
-      const valid = await compare(password, hash);
+      const valid = await checkPassword(password, hash);
       if (!valid) throw new BadRequestException('Incorrect password');
     }
 
@@ -190,6 +190,15 @@ export class OidcService {
     if (disc.userinfoEndpoint) {
       userInfoClaims = await this.tokenClient.fetchUserInfo(disc.userinfoEndpoint, tokens.accessToken);
     }
+    if (userInfoClaims.sub !== undefined && userInfoClaims.sub !== idTokenClaims.sub) {
+      this.logger.warn(
+        `[auth.oidc_callback] [fail] providerId=${provider.id} errorClass=UnauthorizedException error="userinfo and ID token name different subjects" - OIDC callback failed`,
+      );
+      throw new UnauthorizedException({
+        message: 'Could not complete sign-in with your provider. Please try again or contact your administrator.',
+        errorCode: OidcErrorCode.TOKEN_EXCHANGE_FAILED,
+      });
+    }
 
     const claims = this.claimExtractor.extract(idTokenClaims as Record<string, unknown>, userInfoClaims, claimMapping);
     if (!claims.subject) {
@@ -247,8 +256,6 @@ export class OidcService {
       oidcSubject: claims.subject,
       oidcIssuer: disc.issuer,
       oidcSessionId: sid,
-      idTokenHint: tokens.idToken,
-      idpRefreshToken: tokens.refreshToken ?? null,
     });
 
     this.auditEvents.emit(AUDIT_EVENT, {
@@ -275,7 +282,7 @@ export class OidcService {
 
     if (!user && autoProvision.allowLocalLinking) {
       const byUsername = await this.userService.findByUsernameExact(claims.username);
-      if (byUsername) {
+      if (byUsername && !byUsername.isSuperuser && byUsername.provisioningMethod !== 'shared') {
         let linkConflict: unknown;
         try {
           await this.identityRepo.create({

@@ -1,94 +1,26 @@
-describe('getSevenZip', () => {
-  beforeEach(() => {
-    vi.resetModules();
-    vi.clearAllMocks();
+import { getSevenZip } from './sevenzip';
+
+describe('the 7z module the whole server shares', () => {
+  it('still works after more archives than its stack has room for', async () => {
+    const sevenZip = await getSevenZip();
+    sevenZip.FS.mkdir('/pages');
+    sevenZip.FS.close(sevenZip.FS.open('/pages/001.jpg', 'w+'));
+    sevenZip.callMain(['a', '/comic.7z', '/pages/001.jpg', '-y']);
+
+    for (let opened = 0; opened < 500; opened++) sevenZip.callMain(['l', '-slt', '-t7z', '/comic.7z']);
+    sevenZip.callMain(['x', '/comic.7z', '-o/out', '-y']);
+
+    expect(sevenZip.FS.readdir('/out')).toContain('001.jpg');
   });
 
-  it('initializes once and reuses the cached module for subsequent calls', async () => {
-    const instance = {
-      FS: {
-        open: vi.fn(),
-        write: vi.fn(),
-        close: vi.fn(),
-        mkdir: vi.fn(),
-        readdir: vi.fn(),
-        readFile: vi.fn(),
-        unlink: vi.fn(),
-        rmdir: vi.fn(),
-      },
-      callMain: vi.fn(),
-    };
-    const factory = vi.fn().mockResolvedValue(instance);
+  it('is replaced after an archive it failed on, because each failure leaves memory behind', async () => {
+    const failed = await getSevenZip();
+    failed.FS.close(failed.FS.open('/page.jpg', 'w+'));
+    failed.callMain(['a', '/locked.7z', '/page.jpg', '-y', '-psecret', '-mhe=on']);
+    expect(await getSevenZip()).toBe(failed);
 
-    vi.doMock('7z-wasm', () => ({ default: factory }));
+    expect(() => failed.callMain(['l', '-t7z', '-p', '/locked.7z'])).toThrow();
 
-    const { getSevenZip } = await import('./sevenzip');
-
-    const first = await getSevenZip();
-    const second = await getSevenZip();
-
-    expect(first).toBe(instance);
-    expect(second).toBe(instance);
-    expect(factory).toHaveBeenCalledTimes(1);
-  });
-
-  it('shares a single in-flight initialization across concurrent callers', async () => {
-    const instance = {
-      FS: {
-        open: vi.fn(),
-        write: vi.fn(),
-        close: vi.fn(),
-        mkdir: vi.fn(),
-        readdir: vi.fn(),
-        readFile: vi.fn(),
-        unlink: vi.fn(),
-        rmdir: vi.fn(),
-      },
-      callMain: vi.fn(),
-    };
-
-    let resolveFactory!: (value: typeof instance) => void;
-    const pending = new Promise<typeof instance>((resolve) => {
-      resolveFactory = resolve;
-    });
-    const factory = vi.fn().mockReturnValue(pending);
-
-    vi.doMock('7z-wasm', () => ({ default: factory }));
-
-    const { getSevenZip } = await import('./sevenzip');
-
-    const first = getSevenZip();
-    const second = getSevenZip();
-
-    resolveFactory(instance);
-
-    await expect(Promise.all([first, second])).resolves.toEqual([instance, instance]);
-    expect(factory).toHaveBeenCalledTimes(1);
-  });
-
-  it('clears failed initialization state so the next call can retry', async () => {
-    const instance = {
-      FS: {
-        open: vi.fn(),
-        write: vi.fn(),
-        close: vi.fn(),
-        mkdir: vi.fn(),
-        readdir: vi.fn(),
-        readFile: vi.fn(),
-        unlink: vi.fn(),
-        rmdir: vi.fn(),
-      },
-      callMain: vi.fn(),
-    };
-
-    const factory = vi.fn().mockRejectedValueOnce(new Error('7z init failed')).mockResolvedValueOnce(instance);
-
-    vi.doMock('7z-wasm', () => ({ default: factory }));
-
-    const { getSevenZip } = await import('./sevenzip');
-
-    await expect(getSevenZip()).rejects.toThrow('7z init failed');
-    await expect(getSevenZip()).resolves.toBe(instance);
-    expect(factory).toHaveBeenCalledTimes(2);
+    expect(await getSevenZip()).not.toBe(failed);
   });
 });

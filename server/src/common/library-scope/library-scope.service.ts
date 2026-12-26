@@ -8,7 +8,7 @@ import { LibraryScopeRepository } from './library-scope.repository';
 export type LibraryScopeSubject = Pick<RequestUser, 'id' | 'isSuperuser'> & Partial<Pick<RequestUser, 'credential'>>;
 
 const ACCESS_RANK: Record<AccessLevel, number> = { viewer: 1, editor: 2, owner: 3 };
-const EDITOR_LEVELS: readonly AccessLevel[] = ['editor', 'owner'];
+export const EDITOR_LEVELS: readonly AccessLevel[] = ['editor', 'owner'];
 
 export function meetsAccessLevel(level: AccessLevel | null, required: AccessLevel): boolean {
   return level !== null && ACCESS_RANK[level] >= ACCESS_RANK[required];

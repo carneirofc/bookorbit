@@ -5,6 +5,7 @@ import { Inject, Injectable, ServiceUnavailableException } from '@nestjs/common'
 import type { ConfigType } from '@nestjs/config';
 import { BOOK_CHAPTERS_ERROR_CODES, type ChapterPause } from '@bookorbit/types';
 
+import { localToolEnv } from '../../common/utils/child-process-env';
 import { audioToolsConfig } from '../../config/config';
 
 const execFile = promisify(execFileCallback);
@@ -57,6 +58,7 @@ export class ChapterPauseService {
     try {
       signal?.throwIfAborted();
       const { stderr } = await execFile(this.config.ffmpegPath, buildArgs(playable), {
+        env: localToolEnv(),
         signal,
         timeout: RUN_TIMEOUT_MS,
         killSignal: 'SIGKILL',
@@ -89,6 +91,7 @@ export class ChapterPauseService {
       signal?.throwIfAborted();
       const { stdout } = await execFile(this.config.ffmpegPath, buildPeakArgs(playable), {
         encoding: 'buffer',
+        env: localToolEnv(),
         signal,
         timeout: RUN_TIMEOUT_MS,
         killSignal: 'SIGKILL',

@@ -8,6 +8,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from 
 import { formatNumber } from '@/i18n/formatters'
 import { grantingPermissions, presetPermissions, toggledPermissions, type PermissionPreset } from '../lib/permission-presets'
 import { permissionLabel } from '../lib/permission-labels'
+import { useGrantLimits } from '../composables/useGrantLimits'
 import UserPermissionsSection from './UserPermissionsSection.vue'
 
 const props = defineProps<{
@@ -21,6 +22,7 @@ const { t } = useI18n()
 const open = ref(false)
 const draft = ref(new Set<string>())
 const all = grantingPermissions()
+const locked = useGrantLimits().lockedExcept(() => props.saved)
 const changed = computed(() => props.saved && (props.saved.length !== draft.value.size || props.saved.some((name) => !draft.value.has(name))))
 
 function setOpen(next: boolean) {
@@ -79,7 +81,7 @@ async function submit() {
           <SheetDescription>{{ t('adminFeature.usersPage.defaults.permissionsHint') }}</SheetDescription>
         </header>
         <div class="@container min-h-0 flex-1 overflow-y-auto p-4">
-          <UserPermissionsSection :selected="draft" :total="all.length" :granted="draft.size" @toggle="toggle" @preset="preset" />
+          <UserPermissionsSection :selected="draft" :total="all.length" :granted="draft.size" :locked="locked" @toggle="toggle" @preset="preset" />
         </div>
         <footer class="flex flex-wrap items-center justify-end gap-2 border-t border-border p-4">
           <p v-if="error === 'save'" role="alert" class="me-auto text-sm text-destructive">

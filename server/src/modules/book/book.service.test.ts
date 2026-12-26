@@ -6851,7 +6851,7 @@ describe('BookService', () => {
           durationSeconds: 1,
         });
         expect(access).toHaveBeenCalledWith(5, user);
-        expect(mockExtractAudioMetadata).toHaveBeenCalledWith(absolutePath);
+        expect(mockExtractAudioMetadata).toHaveBeenCalledWith(absolutePath, { cover: false });
       } finally {
         await rm(directory, { recursive: true, force: true });
       }

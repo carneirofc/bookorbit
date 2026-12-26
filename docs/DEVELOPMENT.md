@@ -246,11 +246,17 @@ These are the variables you are most likely to need during development. See `ser
 | `DISABLE_LOCAL_AUTH`  | Disable password authentication      | `false`                                                   |
 | `AI_ENCRYPTION_KEY`   | Encrypts AI provider keys            | unset; see [AI_PROVIDERS.md](AI_PROVIDERS.md)             |
 
+An uploaded indexer plugin runs inside the server, so whoever takes over an administrator's session can run code there. On a server that is reachable from the internet, set `DISABLE_PLUGIN_UPLOAD=true` (default `false`) once the plugins you need are installed. Installed plugins and their signed updates keep working.
+
 For a native server accessible only on this machine, set `HOST=127.0.0.1` in `server/.env`. `HOST` accepts an IPv4 or IPv6 address without a port or brackets, such as `::1` for IPv6 loopback. An unset or blank value keeps the existing `0.0.0.0` default. `PORT` continues to select the listen port.
 
 With Docker bridge networking, keep `HOST` unset and set `APP_PORT=127.0.0.1:3000` in the deployment `.env` to publish only on host loopback. `HOST` controls the container's listener, while `APP_PORT` controls host port publishing. Binding to loopback inside the container prevents normal port forwarding and access from other containers. A reverse proxy in another container can instead use the shared Docker network with the app's published port removed. With host networking, `HOST` controls the host's listener directly.
 
 `TRUST_PROXY` lists the reverse proxies whose `X-Forwarded-For` header the server believes. It takes a comma-separated list of IP addresses, CIDR ranges and the names in the default, or `true` / `false`; numeric hop counts are rejected at startup. The default covers a proxy on the same host or a Docker network. Avoid `true`, which lets any client choose its own address. The proxy must also pass on the real client address. Otherwise all visitors share the proxy's address, the sign-in limits count them together, and one person's failed attempts can lock out others.
+
+With `NODE_ENV=production` the server answers `403` to a browser request that changes something when the page that sent it is not its own, because a page on a sibling subdomain can send the session cookie along. The server's own pages are those at the address the browser is using, at `APP_URL` and at `CLIENT_URL`. Requests with an API key or a bearer token, and apps and e-readers, which do not name a sending page, are not affected. If sign-in answers `403` with "Cross-origin request refused", the proxy changes the `Host` header and `APP_URL` is not the address in the browser: correct `APP_URL`, or let the proxy pass the original host.
+
+`AUTH_SESSION_MAX_AGE` sets how long after signing in a session ends, however often it is used: a whole number followed by `s`, `m`, `h` or `d`, such as `30d`. Signing in again starts a new session. Unset or blank, a session lasts as long as it is used at least once every `JWT_REFRESH_EXPIRES_IN`. The limit applies to existing sessions too, so setting it signs out everybody whose session is already older.
 
 ---
 
@@ -512,6 +518,16 @@ All commands are run from the repository root unless noted otherwise.
 | `pnpm setup`                                    | One-command bootstrap (env, deps, DB, migrate, seed) |
 | `pnpm install`                                  | Install all workspace dependencies                   |
 | `cd server && pnpm run setup:kobo-cloudscraper` | Setup Python venv for Kobo metadata fetcher          |
+
+`server/requirements/kobo-cloudscraper.txt` lists every Python package with its checksums, and nothing else gets installed. To update it, with [uv](https://docs.astral.sh/uv/):
+
+```bash
+echo 'cloudscraper-enhanced==3.0.0' | uv pip compile --universal --python-version 3.12 --generate-hashes --no-annotate --no-header \
+  --no-emit-package js2py --no-emit-package pyjsparser --no-emit-package tzlocal --no-emit-package tzdata --no-emit-package six \
+  - -o server/requirements/kobo-cloudscraper.txt
+```
+
+The left out packages are js2py and what only js2py needs. It has a remote code execution flaw without a fix (CVE-2024-28397), and the fetcher asks for the `native` interpreter, which does not use it.
 
 ### Development
 

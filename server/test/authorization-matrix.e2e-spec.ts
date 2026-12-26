@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
-import { access, chmod, readdir } from 'fs/promises';
+import { access, chmod, readdir, readFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -286,7 +286,8 @@ describe('Authorization matrix (e2e)', () => {
       grantLibraryAccess(ctx, personas.allPermsUser.userId, libraryA.libraryId, 'owner'),
       grantLibraryAccess(ctx, personas.allPermsUser.userId, libraryB.libraryId, 'owner'),
       grantLibraryAccess(ctx, personas.metadataEditor.userId, libraryA.libraryId, 'viewer'),
-      grantLibraryAccess(ctx, personas.bookDockUser.userId, libraryA.libraryId, 'viewer'),
+      grantLibraryAccess(ctx, personas.bookDockUser.userId, libraryA.libraryId, 'editor'),
+      grantLibraryAccess(ctx, personas.bookDockUser.userId, libraryC.libraryId, 'viewer'),
       grantLibraryAccess(ctx, personas.readAloudUser.userId, libraryA.libraryId, 'viewer'),
       grantLibraryAccess(ctx, personas.downloadOnlyUser.userId, libraryA.libraryId, 'viewer'),
       grantLibraryAccess(ctx, personas.ownerUser.userId, libraryA.libraryId, 'viewer'),
@@ -1217,10 +1218,18 @@ describe('Authorization matrix (e2e)', () => {
       expectError(response, 401, 'Invalid token');
     });
 
+    const coverTokenOwner = async (userId: number) => {
+      const [owner] = await ctx.db
+        .select({ id: schema.users.id, tokenVersion: schema.users.tokenVersion })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId));
+      return owner!;
+    };
+
     it('rejects OPDS token auth on non-image routes', async () => {
       const config = ctx.app.get(ConfigService);
       const jwtSecret = config.getOrThrow<string>('auth.jwtSecret');
-      const token = createCoverToken(personas.opdsOwner.userId, jwtSecret);
+      const token = createCoverToken(await coverTokenOwner(personas.opdsOwner.userId), jwtSecret);
 
       const response = await ctx.app.inject({
         method: 'GET',
@@ -1233,7 +1242,7 @@ describe('Authorization matrix (e2e)', () => {
     it('allows OPDS token auth on image routes when token and permission are valid', async () => {
       const config = ctx.app.get(ConfigService);
       const jwtSecret = config.getOrThrow<string>('auth.jwtSecret');
-      const token = createCoverToken(personas.opdsOwner.userId, jwtSecret);
+      const token = createCoverToken(await coverTokenOwner(personas.opdsOwner.userId), jwtSecret);
 
       const response = await ctx.app.inject({
         method: 'GET',
@@ -1392,6 +1401,115 @@ describe('Authorization matrix (e2e)', () => {
         payload: { permissionNames: [Permission.ManageLibraries] },
       });
       expectError(updateOwnPermissions, 409, 'You cannot modify your own permissions');
+    });
+
+    it('keeps duplicate dismissals within the libraries the user edits', async () => {
+      const inA = `Dismissal A ${randomUUID()}`;
+      const inB = `Dismissal B ${randomUUID()}`;
+      const [authorA, authorB, unusedAuthor] = await ctx.db
+        .insert(schema.authors)
+        .values([{ name: inA }, { name: inB }, { name: `Dismissal unused ${randomUUID()}` }])
+        .returning({ id: schema.authors.id });
+      await ctx.db.insert(schema.bookAuthors).values([
+        { bookId: bookA.bookId, authorId: authorA!.id, displayOrder: 50 },
+        { bookId: bookB.bookId, authorId: authorB!.id, displayOrder: 50 },
+      ]);
+      await ctx.db.update(schema.bookMetadata).set({ publisher: inA }).where(eq(schema.bookMetadata.bookId, bookA.bookId));
+      await ctx.db.update(schema.bookMetadata).set({ publisher: inB }).where(eq(schema.bookMetadata.bookId, bookB.bookId));
+
+      const editor = await createUserAndLogin(ctx, { permissions: [Permission.LibraryEditMetadata] });
+      await grantLibraryAccess(ctx, editor.userId, libraryA.libraryId, 'editor');
+      const call = (headers: Record<string, string>, type: string, action: string, payload?: Record<string, unknown>) =>
+        ctx.app.inject({ method: payload ? 'POST' : 'GET', url: `/api/v1/entity-manager/${type}/duplicates/${action}`, headers, payload });
+      const asEditor = authHeader(editor.accessToken);
+      const asAdmin = authHeader(ctx.adminToken);
+      const hiddenPairs = [
+        ['author', { entityIdA: authorA!.id, entityIdB: authorB!.id }],
+        ['publisher', { valueA: inA, valueB: inB }],
+      ] as const;
+
+      for (const [type, pair] of hiddenPairs) {
+        expect((await call(asEditor, type, 'dismiss', pair)).statusCode).toBe(404);
+        expect((await call(asAdmin, type, 'dismiss', pair)).statusCode).toBeLessThan(300);
+        expect((await call(asEditor, type, 'undismiss', pair)).statusCode).toBe(404);
+        expect((await call(asEditor, type, 'dismissed')).body).not.toContain(inB);
+        expect((await call(asAdmin, type, 'dismissed')).body).toContain(inB);
+      }
+
+      const visiblePair = { entityIdA: authorA!.id, entityIdB: unusedAuthor!.id };
+      expect((await call(asEditor, 'author', 'dismiss', visiblePair)).statusCode).toBeLessThan(300);
+      expect((await call(asEditor, 'author', 'dismissed')).body).toContain(inA);
+
+      await grantLibraryAccess(ctx, editor.userId, libraryB.libraryId, 'viewer');
+      for (const [type, pair] of hiddenPairs) {
+        expect((await call(asEditor, type, 'dismissed')).body).toContain(inB);
+        expect((await call(asEditor, type, 'undismiss', pair)).statusCode).toBe(404);
+      }
+    });
+
+    it('keeps provider credentials out of the general settings routes', async () => {
+      const settingsAdmin = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });
+      const headers = authHeader(settingsAdmin.accessToken);
+      const storedConfig = JSON.stringify({ hardcover: { enabled: false, apiKey: 'e2e-stored-provider-key' } });
+      await ctx.db
+        .insert(schema.appSettings)
+        .values({ key: 'metadata_provider_config', value: storedConfig })
+        .onConflictDoUpdate({ target: schema.appSettings.key, set: { value: storedConfig } });
+
+      const listed = await ctx.app.inject({ method: 'GET', url: '/api/v1/app-settings', headers });
+      expect(listed.statusCode).toBe(200);
+      expect((listed.json() as Array<{ key: string }>).length).toBeGreaterThan(0);
+      expect(listed.body).not.toContain('e2e-stored-provider-key');
+
+      for (const key of ['metadata_provider_config', 'oidc_config', 'default_library_access']) {
+        const written = await ctx.app.inject({ method: 'PATCH', url: `/api/v1/app-settings/${key}`, headers, payload: { value: '{}' } });
+        expectError(written, 400, 'managed by its own endpoint');
+      }
+    });
+
+    it('keeps a user manager from gaining access through the accounts they manage', async () => {
+      const manager = await createUserAndLogin(ctx, { permissions: [Permission.ManageUsers, Permission.ManageLibraries] });
+      const privileged = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });
+      const ordinary = await createUserAndLogin(ctx, { permissions: [] });
+      const asManager = (method: 'POST' | 'PUT' | 'PATCH', url: string, payload?: object) =>
+        ctx.app.inject({ method, url: `/api/v1${url}`, headers: authHeader(manager.accessToken), ...(payload ? { payload } : {}) });
+      const account = (permissionNames: Permission[], libraryIds?: number[]) => {
+        const username = `managed-${randomUUID().slice(0, 12)}`;
+        return { username, name: 'Managed', email: `${username}@example.com`, permissionNames, libraryIds };
+      };
+
+      expectError(
+        await asManager('POST', '/users', account([Permission.ManageAppSettings])),
+        403,
+        'You can only grant permissions you hold yourself. Missing: manage_app_settings',
+      );
+      expect((await asManager('PUT', '/app-settings/starting-permissions', { permissionNames: [Permission.ManageAppSettings] })).statusCode).toBe(
+        403,
+      );
+      expect((await asManager('POST', '/users', account([Permission.ManageLibraries]))).statusCode).toBe(201);
+      expect((await asManager('PUT', `/users/${ordinary.userId}/permissions`, { permissionNames: [Permission.ManageAppSettings] })).statusCode).toBe(
+        403,
+      );
+      expect((await asManager('POST', `/users/${privileged.userId}/reset-password`)).statusCode).toBe(403);
+      expect((await asManager('PATCH', `/users/${privileged.userId}`, { email: `${randomUUID()}@example.com` })).statusCode).toBe(403);
+      expect((await asManager('PATCH', `/users/${privileged.userId}`, { name: 'Renamed' })).statusCode).toBe(200);
+      expect((await asManager('PATCH', `/users/${ordinary.userId}`, { email: `${randomUUID()}@example.com` })).statusCode).toBe(200);
+
+      const unseen = 'You can only give access to libraries you can see yourself';
+      expectError(await asManager('POST', '/users', account([], [libraryA.libraryId])), 403, unseen);
+      expectError(await asManager('PUT', `/users/${ordinary.userId}/libraries`, { libraryIds: [libraryA.libraryId] }), 403, unseen);
+      expectError(await asManager('PUT', '/app-settings/default-library-access', { libraryIds: [libraryA.libraryId] }), 403, unseen);
+      await grantLibraryAccess(ctx, manager.userId, libraryB.libraryId, 'viewer');
+      expect((await asManager('PUT', `/users/${ordinary.userId}/libraries`, { libraryIds: [libraryB.libraryId] })).statusCode).toBeLessThan(300);
+
+      expect((await asManager('PUT', `/users/${manager.userId}/libraries`, { libraryIds: [libraryA.libraryId] })).statusCode).toBe(403);
+      expect((await asManager('PUT', `/users/${manager.userId}/content-filters`, {})).statusCode).toBe(403);
+      expect((await asManager('POST', `/libraries/${libraryA.libraryId}/access`, { userId: manager.userId, accessLevel: 'owner' })).statusCode).toBe(
+        403,
+      );
+      expect(
+        (await asManager('POST', `/libraries/${libraryA.libraryId}/access`, { userId: ordinary.userId, accessLevel: 'viewer' })).statusCode,
+      ).toBe(201);
     });
 
     it('enforces author mutation visibility and superuser rules', async () => {
@@ -1811,13 +1929,21 @@ describe('Authorization matrix (e2e)', () => {
         status: 'ready',
         uploadedBy: personas.bookDockUser.userId,
       });
+      const viewOnlyRow = await createBookDockRow(ctx, {
+        fileName: `authz-finalize-view-only-${randomUUID()}.fb2`,
+        targetLibraryId: libraryC.libraryId,
+        targetFolderId: libraryC.libraryFolderId,
+        status: 'ready',
+        uploadedBy: personas.bookDockUser.userId,
+      });
+      const viewOnlyFolderBefore = await readdir(libraryC.folderPath);
 
       const response = await ctx.app.inject({
         method: 'POST',
         url: '/api/v1/book-dock/finalize',
         headers: authHeader(personas.bookDockUser.accessToken),
         payload: {
-          fileIds: [accessibleRow.id, inaccessibleRow.id],
+          fileIds: [accessibleRow.id, inaccessibleRow.id, viewOnlyRow.id],
         },
       });
 
@@ -1828,14 +1954,29 @@ describe('Authorization matrix (e2e)', () => {
         failed: number;
         results: Array<{ fileId: number; success: boolean; message?: string }>;
       };
-      expect(body.total).toBe(2);
+      expect(body.total).toBe(3);
       expect(body.succeeded).toBe(1);
-      expect(body.failed).toBe(1);
+      expect(body.failed).toBe(2);
 
       const deniedItem = body.results.find((item) => item.fileId === inaccessibleRow.id);
       expect(deniedItem).toBeTruthy();
       expect(deniedItem?.success).toBe(false);
       expect(deniedItem?.message ?? '').toContain('No access to this library');
+
+      const viewOnlyItem = body.results.find((item) => item.fileId === viewOnlyRow.id);
+      expect(viewOnlyItem?.success).toBe(false);
+      expect(viewOnlyItem?.message ?? '').toContain('Insufficient library access level');
+      expect(await readdir(libraryC.folderPath)).toEqual(viewOnlyFolderBefore);
+    });
+
+    it('requires Editor access for starting a read-aloud job', async () => {
+      const response = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/books/${bookA.bookId}/read-aloud-jobs`,
+        headers: authHeader(personas.readAloudUser.accessToken),
+        payload: {},
+      });
+      expectError(response, 403, 'Insufficient library access level');
     });
 
     it('requires both upload permission and library access for uploads', async () => {
@@ -1952,6 +2093,107 @@ describe('Authorization matrix (e2e)', () => {
         { timeout: 10_000, interval: 100 },
       );
       expect(await readdir(dirname(bookPath))).toContain(filename);
+    });
+
+    it('answers not found on editor routes for a book the content restrictions of an editor hide', async () => {
+      const { libraryId, folderPath } = await createLibraryWithFolder(ctx, { mode: 'book_per_folder' });
+      const bookPath = await createEpubFixture(join(folderPath, 'restricted-book'), 'original.epub', { title: 'Restricted Editor Fixture' });
+      await triggerAndWaitForLibraryScan(ctx, libraryId);
+      const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, bookPath);
+      const [tag] = await ctx.db
+        .insert(schema.tags)
+        .values({ name: `restricted-${randomUUID()}` })
+        .returning({ id: schema.tags.id });
+      await ctx.db.insert(schema.bookTags).values({ bookId, tagId: tag!.id });
+      const editor = await createUserAndLogin(ctx, { permissions: [Permission.LibraryUpload, Permission.LibraryEditMetadata] });
+      await grantLibraryAccess(ctx, editor.userId, libraryId, 'editor');
+
+      const content = Buffer.from(buildFb2Fixture({ title: 'Restricted Attachment' }));
+      const { body, boundary } = buildMultipartBody('attachment.fb2', content, 'application/octet-stream');
+      const headers = authHeader(editor.accessToken);
+      const multipartHeaders = { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': String(body.length) };
+      const createSession = (target: number) =>
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/uploads',
+          headers,
+          payload: {
+            target: { kind: 'existing_book', bookId: target },
+            filename: 'attachment.fb2',
+            sizeBytes: content.length,
+            idempotencyKey: randomUUID(),
+          },
+        });
+      const { id: stagedId } = (await createSession(bookId)).json<UploadSessionResponse>();
+      const chunk = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/uploads/${stagedId}/chunks`,
+        headers: { ...multipartHeaders, 'upload-offset': '0' },
+        payload: body,
+      });
+      expect(chunk.statusCode).toBe(201);
+
+      const restricted = await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/v1/users/${editor.userId}/content-filters`,
+        headers: authHeader(ctx.adminToken),
+        payload: { excludeTagIds: [tag!.id] },
+      });
+      expect(restricted.statusCode, restricted.body).toBe(204);
+
+      const unknownBookId = 2_000_000_000;
+      const attempts = (id: number) => [
+        ctx.app.inject({ method: 'POST', url: `/api/v1/books/${id}/files`, headers: multipartHeaders, payload: body }),
+        ctx.app.inject({ method: 'PUT', url: `/api/v1/books/${id}/files/${bookFileId}`, headers: multipartHeaders, payload: body }),
+        ctx.app.inject({ method: 'POST', url: `/api/v1/books/${id}/rename-files`, headers }),
+        ctx.app.inject({ method: 'POST', url: `/api/v1/books/${id}/refresh-metadata`, headers }),
+        ctx.app.inject({ method: 'DELETE', url: `/api/v1/books/${id}/cover`, headers }),
+        createSession(id),
+      ];
+      const notFound = (id: number) => ({ status: 404, message: `Book ${id} not found` });
+      for (const id of [bookId, unknownBookId]) {
+        const answers = (await Promise.all(attempts(id))).map((answer) => ({
+          status: answer.statusCode,
+          message: answer.json<{ message: string }>().message,
+        }));
+        expect(answers).toEqual(answers.map(() => notFound(id)));
+      }
+      const completed = await ctx.app.inject({ method: 'POST', url: `/api/v1/uploads/${stagedId}/complete`, headers });
+      expectError(completed, 404, `Book ${bookId} not found`);
+      expect(await readdir(dirname(bookPath))).toEqual(['original.epub']);
+    });
+
+    it('requires Editor access for replacing a book file and leaves the file bytes unchanged for a viewer', async () => {
+      const { libraryId, folderPath } = await createLibraryWithFolder(ctx);
+      const bookPath = await createEpubFixture(folderPath, `replace-${randomUUID()}.epub`, { title: 'Original Replace Fixture' });
+      await triggerAndWaitForLibraryScan(ctx, libraryId);
+      const { bookId, bookFileId } = await locateBookByAbsolutePath(ctx, bookPath);
+      const originalBytes = await readFile(bookPath);
+      const replacementPath = await createEpubFixture(join(ctx.fixture.rootPath, 'replacements'), `replacement-${randomUUID()}.epub`, {
+        title: 'Replacement Fixture',
+      });
+      const replacementBytes = await readFile(replacementPath);
+      const { body, boundary } = buildMultipartBody('replacement.epub', replacementBytes, 'application/epub+zip');
+      const user = await createUserAndLogin(ctx, { permissions: [Permission.LibraryUpload] });
+      const replace = () =>
+        ctx.app.inject({
+          method: 'PUT',
+          url: `/api/v1/books/${bookId}/files/${bookFileId}`,
+          headers: {
+            ...authHeader(user.accessToken),
+            'content-type': `multipart/form-data; boundary=${boundary}`,
+            'content-length': String(body.length),
+          },
+          payload: body,
+        });
+
+      await grantLibraryAccess(ctx, user.userId, libraryId, 'viewer');
+      expectError(await replace(), 403, 'Insufficient library access level');
+      expect((await readFile(bookPath)).equals(originalBytes)).toBe(true);
+
+      await grantLibraryAccess(ctx, user.userId, libraryId, 'editor');
+      expect((await replace()).statusCode).toBe(200);
+      expect((await readFile(bookPath)).equals(replacementBytes)).toBe(true);
     });
 
     it('intersects unauthorized library filters for statistics and user-statistics', async () => {

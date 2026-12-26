@@ -73,7 +73,7 @@ vi.mock('vue-sonner', () => ({
 }))
 
 vi.mock('@/features/auth/composables/usePermissions', () => ({
-  usePermissions: () => ({ hasPermission: state.hasPermission }),
+  usePermissions: () => ({ hasPermission: state.hasPermission, isSuperuser: { value: true } }),
 }))
 
 // Who is signed in decides where a submitted request sends you, so the panel needs a user.

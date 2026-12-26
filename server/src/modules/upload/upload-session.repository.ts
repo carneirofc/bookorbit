@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, inArray, lt } from 'drizzle-orm';
+import { and, asc, eq, inArray, lt } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { DB } from '../../db';
@@ -30,6 +30,14 @@ export class UploadSessionRepository {
           eq(uploadSessions.status, 'receiving'),
         ),
       );
+  }
+
+  findReceivingByUser(userId: number) {
+    return this.db
+      .select({ id: uploadSessions.id, sizeBytes: uploadSessions.sizeBytes, updatedAt: uploadSessions.updatedAt })
+      .from(uploadSessions)
+      .where(and(eq(uploadSessions.userId, userId), eq(uploadSessions.status, 'receiving')))
+      .orderBy(asc(uploadSessions.updatedAt));
   }
 
   async findById(id: string) {

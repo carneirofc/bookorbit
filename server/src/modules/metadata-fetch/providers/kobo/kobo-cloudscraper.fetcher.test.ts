@@ -59,6 +59,19 @@ describe('fetchKoboHtmlWithCloudscraper', () => {
     );
   });
 
+  it('starts Python without the secrets of the server', async () => {
+    for (const name of ['JWT_SECRET', 'DATABASE_URL', 'SETUP_TOKEN']) vi.stubEnv(name, 'server-only');
+    vi.stubEnv('HTTPS_PROXY', 'http://proxy.example:3128');
+    mockExecFileSuccess({ status: 200, url: '', headers: {}, html: '', attempts: 1, challenge: false });
+
+    await fetchKoboHtmlWithCloudscraper('https://www.kobo.com/us/en/search?query=Dune', { timeoutMs: 30_000 });
+
+    const { env } = execFileMock.mock.calls[0]![2] as { env?: NodeJS.ProcessEnv };
+    expect(env).toMatchObject({ PATH: process.env.PATH, HTTPS_PROXY: 'http://proxy.example:3128' });
+    expect(Object.values(env!)).not.toContain('server-only');
+    vi.unstubAllEnvs();
+  });
+
   it('falls back to the next Python candidate when the first is unavailable', async () => {
     mockExecFileError(makeExecError('spawn python3 ENOENT', { code: 'ENOENT' }));
     mockExecFileSuccess({

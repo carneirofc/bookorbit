@@ -1,7 +1,6 @@
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import { ValidationPipe } from '@nestjs/common';
-import { IoAdapter } from '@nestjs/platform-socket.io';
 import { Logger } from 'nestjs-pino';
 import type { ConfigType } from '@nestjs/config';
 import { AppModule } from './app.module';
@@ -30,8 +29,11 @@ import {
   shouldServeSpaFallback,
 } from './common/utils/bootstrap.utils';
 import { registerBrowserPolicyHeaders } from './common/utils/browser-policy.utils';
+import { NamespacedIoAdapter } from './common/utils/namespaced-io.adapter';
+import { registerSameOriginGuard } from './common/utils/same-origin.utils';
 import { applyStaticCacheHeaders } from './common/utils/static-cache.utils';
 import { demoCacheControl } from './common/utils/public-demo';
+import { wsCorsOrigin } from './common/utils/ws-cors.utils';
 
 const MAX_COVER_BYTES = 20 * 1024 * 1024;
 
@@ -80,7 +82,7 @@ async function bootstrap() {
     done();
   });
 
-  app.useWebSocketAdapter(new IoAdapter(app));
+  app.useWebSocketAdapter(new NamespacedIoAdapter(app));
 
   app.setGlobalPrefix('api/v1', {
     exclude: ['api/kobo/:deviceToken/(.*)', 'api/v3/(.*)', 'api/UserStorage/(.*)'],
@@ -119,6 +121,8 @@ async function bootstrap() {
   }
 
   if (process.env.NODE_ENV === 'production') {
+    registerSameOriginGuard(standardFastify, [new URL(appConfiguration.appUrl).origin, wsCorsOrigin()]);
+
     // NestJS calls setNotFoundHandler during init — intercept it so non-API 404s
     // fall back to index.html instead of returning a JSON 404 (SPA routing support).
     const adapterAny = adapter as any;

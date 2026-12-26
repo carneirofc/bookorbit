@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import { z } from 'zod';
 
 import { DEV_CLIENT_ORIGIN } from './dev-client-origin';
+import { isDuration } from './duration';
 
 /** The value `.env.example` ships and `authConfig` falls back to, so it is public. */
 const DEFAULT_JWT_SECRET = 'change-me-in-production';
@@ -63,6 +64,11 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
   JWT_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
+  AUTH_SESSION_MAX_AGE: z
+    .string()
+    .trim()
+    .refine((value) => value === '' || isDuration(value), 'AUTH_SESSION_MAX_AGE must be a whole number followed by s, m, h or d, such as 30d')
+    .optional(),
   SETUP_BOOTSTRAP_TOKEN: z.string().optional(),
   DISABLE_LOCAL_AUTH: booleanEnvFlag('DISABLE_LOCAL_AUTH'),
   PUBLIC_DEMO: booleanEnvFlag('PUBLIC_DEMO'),
@@ -145,6 +151,7 @@ const envSchema = z.object({
   OIDC_ALLOW_LOCAL_ISSUERS: booleanEnvFlag('OIDC_ALLOW_LOCAL_ISSUERS'),
   CSP_ALLOW_CLOUDFLARE_INSIGHTS: booleanEnvFlag('CSP_ALLOW_CLOUDFLARE_INSIGHTS'),
   SWAGGER_ENABLED: booleanEnvFlag('SWAGGER_ENABLED'),
+  DISABLE_PLUGIN_UPLOAD: booleanEnvFlag('DISABLE_PLUGIN_UPLOAD'),
   KOBO_CLOUDSCRAPER_PYTHON: z
     .string()
     .transform((val) => val.trim())

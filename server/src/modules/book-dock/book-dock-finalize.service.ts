@@ -918,7 +918,7 @@ export class BookDockFinalizeService implements OnModuleInit, OnApplicationBoots
       }
 
       const library = await this.findLibraryOrFail(libraryId);
-      await this.libraryService.verifyAccess(requester ?? { id: userId, isSuperuser }, libraryId);
+      await this.libraryService.verifyAccessLevel(requester ?? { id: userId, isSuperuser }, libraryId, 'editor');
       libraryFilePolicy.assertWritable(library.id, library.readOnly);
       if (requestedJoin && requestedJoin.libraryId !== libraryId) {
         throw joinError('BOOK_DOCK_JOIN_OTHER_LIBRARY', 'The book this file was meant to join is in a different library');
@@ -1632,7 +1632,7 @@ export class BookDockFinalizeService implements OnModuleInit, OnApplicationBoots
 
   /**
    * Who a file is filed for (D24). A file dropped on disk has no uploader and files as the system
-   * (null). An upload files only while its uploader is active, may upload books, and can see the
+   * (null). An upload files only while its uploader is active, may upload books, and can edit the
    * library; otherwise `false`, and a dock manager files it.
    */
   private async uploaderAllowedToFile(row: BookDockFileRow, libraryId: number): Promise<RequestUser | null | false> {
@@ -1641,7 +1641,7 @@ export class BookDockFinalizeService implements OnModuleInit, OnApplicationBoots
     if (!uploader?.active) return false;
     if (!uploader.isSuperuser && !uploader.permissions.includes(Permission.LibraryUpload)) return false;
     try {
-      await this.libraryService.verifyAccess(uploader, libraryId);
+      await this.libraryService.verifyAccessLevel(uploader, libraryId, 'editor');
       return uploader;
     } catch (error) {
       if (error instanceof ForbiddenException || error instanceof NotFoundException) return false;

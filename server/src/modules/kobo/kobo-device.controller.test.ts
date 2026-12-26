@@ -1,4 +1,4 @@
-import { RequestMethod } from '@nestjs/common';
+import { Logger, RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 
 import { KoboDeviceController } from './kobo-device.controller';
@@ -249,6 +249,14 @@ describe('KoboDeviceController', () => {
     analyticsService.ingest.mockRejectedValue('db down');
 
     await expect(controller.analyticsEvent({ Events: [] }, { id: 1 } as never, { deviceToken: 't' } as never)).resolves.toEqual({});
+  });
+
+  it('does not log the device token of a proxied request', async () => {
+    const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    await controller.proxy({ deviceToken: 'tok-123' } as never, { method: 'GET', url: '/api/v1/kobo/tok-123/v1/user/profile' } as never, {} as never);
+
+    expect(log).toHaveBeenCalledWith('proxy: GET /api/v1/kobo/[REDACTED]/v1/user/profile');
+    log.mockRestore();
   });
 
   it('forwards unmatched routes through proxy service', async () => {

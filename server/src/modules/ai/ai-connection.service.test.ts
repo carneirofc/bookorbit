@@ -235,6 +235,37 @@ describe('AiConnectionService', () => {
     expect(service.toResponse(removed.row)).toMatchObject({ hasKey: false, keyHint: null });
   });
 
+  it('never sends a stored secret to another host than the one it was saved for', async () => {
+    const { service, repo } = build(ENV_KEY);
+    const row = await service.create(keyed);
+    const elsewhere = 'https://elsewhere.example/v1';
+
+    await expect(service.update(row.id, { baseUrl: elsewhere, headers: [{ name: 'X-Title' }] })).rejects.toThrow("Header 'X-Title' needs a value");
+    await expect(
+      service.resolveDraft({ ...keyed, baseUrl: elsewhere, key: undefined, headers: [{ name: 'X-Title' }], connectionId: row.id }),
+    ).rejects.toThrow("Header 'X-Title' needs a value");
+    const draft = await service.resolveDraft({ ...keyed, baseUrl: elsewhere, key: undefined, headers: [], connectionId: row.id });
+    expect(draft.key).toBeNull();
+
+    const moved = await service.update(row.id, { baseUrl: elsewhere });
+    expect(moved.changes).toEqual({ fields: ['baseUrl', 'key', 'headers'], key: 'removed' });
+    expect(service.toResponse(moved.row)).toMatchObject({ hasKey: false, keyHint: null, headers: [] });
+    expect(repo.rows.get(row.id)).toMatchObject({ keyEncrypted: null, headersEncrypted: null });
+  });
+
+  it('keeps stored secrets when only the path changes, and takes new ones for a new host', async () => {
+    const { service } = build(ENV_KEY);
+    const row = await service.create(keyed);
+    const samePlace = new URL('/other/v1', row.baseUrl).toString();
+
+    await service.update(row.id, { baseUrl: samePlace });
+    await expect(service.resolve(row.id)).resolves.toMatchObject({ key: PROVIDER_KEY, headers: [{ name: 'X-Title', value: HEADER_VALUE }] });
+
+    const moved = await service.update(row.id, { baseUrl: 'https://elsewhere.example/v1', key: 'sk-typed-again', headers: [] });
+    expect(moved.changes.key).toBe('replaced');
+    await expect(service.resolve(row.id)).resolves.toMatchObject({ key: 'sk-typed-again', headers: [] });
+  });
+
   it('refuses headers that would override what the API type sends', async () => {
     const { service } = build(ENV_KEY);
     for (const name of ['Authorization', 'x-api-key', 'Content-Type', 'anthropic-version']) {

@@ -200,11 +200,12 @@ export class UserController {
     getResourceId: (_, res: unknown) => (res as { id?: number })?.id,
     description: (_, res: unknown) => `Created user '${(res as { username?: string })?.username ?? 'unknown'}'`,
   })
-  createUser(@Body() dto: CreateUserDto) {
-    return this.userService.createUser(dto);
+  createUser(@Body() dto: CreateUserDto, @CurrentUser() requestingUser: RequestUser) {
+    return this.userService.createUser(dto, requestingUser);
   }
 
   @Post('shared')
+  @InteractiveOnly()
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
     action: AuditAction.UserCreate,
@@ -226,6 +227,7 @@ export class UserController {
   }
 
   @Patch(':id')
+  @InteractiveOnly()
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
     action: AuditAction.UserUpdate,
@@ -295,6 +297,7 @@ export class UserController {
   }
 
   @Put(':id/libraries')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
@@ -321,6 +324,7 @@ export class UserController {
   }
 
   @Post(':id/unlock')
+  @InteractiveOnly()
   @RequirePermission(Permission.ManageUsers)
   @Auditable({
     action: AuditAction.UserUnlock,
@@ -344,6 +348,7 @@ export class UserController {
   }
 
   @Put(':id/content-filters')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermission(Permission.ManageUsers)
   @Auditable({

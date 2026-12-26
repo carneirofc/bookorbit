@@ -24,6 +24,7 @@ import EntityNotFound from '@/components/EntityNotFound.vue'
 import { useAuth } from '@/features/auth/composables/useAuth'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { useLibraries } from '@/features/library/composables/useLibraries'
+import { useLibraryPermissions } from '@/features/library/composables/useLibraryPermissions'
 import { formatDate, formatList } from '@/i18n/formatters'
 import { formatBytes } from '@/lib/formatting'
 import RequestCover from './RequestCover.vue'
@@ -60,6 +61,7 @@ const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const { hasPermission } = usePermissions()
+const { hasLibraryPermission } = useLibraryPermissions()
 const { user } = useAuth()
 const drawer = inject(REQUEST_DRAWER, null)
 
@@ -152,7 +154,10 @@ const transferActive = computed(() => {
 
 const isPending = computed(() => request.value?.status === 'pending')
 const canDecide = computed(() => canManage.value && isPending.value)
-const canGrab = computed(() => canFulfilThis.value && request.value != null && isGrabbableBookRequestStatus(request.value.status))
+const canFileThis = computed(
+  () => canManage.value || (canFulfilThis.value && hasLibraryPermission(Permission.BookRequestSelfFulfill, request.value?.targetLibraryId, 'editor')),
+)
+const canGrab = computed(() => canFileThis.value && request.value != null && isGrabbableBookRequestStatus(request.value.status))
 /** Files can close the request wherever a release could, once it knows which library they go to. */
 const targetReadOnly = computed(() => allLibraries.value.some((library) => library.id === request.value?.targetLibraryId && library.readOnly))
 const canUpload = computed(() => canGrab.value && request.value?.targetLibraryId != null && !targetReadOnly.value)
@@ -1147,7 +1152,7 @@ async function handleFileAnyway() {
           />
 
           <!-- First, because it is the decision the hold is waiting on. -->
-          <ReleaseUnitChooser v-if="canFulfilThis && releaseUnits.length" :units="releaseUnits" :busy="busy" @choose="handleChooseReleaseUnit" />
+          <ReleaseUnitChooser v-if="canFileThis && releaseUnits.length" :units="releaseUnits" :busy="busy" @choose="handleChooseReleaseUnit" />
 
           <!-- The decision inputs live here; the buttons that consume them sit in the footer. -->
           <RequestDrawerSection v-if="canDecide" :title="t('bookRequests.detail.decideTitle')">
@@ -1384,7 +1389,7 @@ async function handleFileAnyway() {
       </template>
 
       <template v-else-if="footerStage === 'review' && review">
-        <Button :disabled="!review.canFile || busy" @click="handleFileAnyway">
+        <Button :disabled="!review.canFile || !canFileThis || busy" @click="handleFileAnyway">
           <Loader2 v-if="busy" class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           {{ fileIsOverride ? t('bookRequests.review.fileAnyway') : t('bookRequests.review.fileIt') }}
         </Button>

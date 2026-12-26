@@ -3711,6 +3711,7 @@ export class BookService {
       if (!found) throw new NotFoundException(`Book ${id} not found`);
 
       const { book, authorRows, genreRows, communityRatingRows, fileRows, narratorRows } = found;
+      if (!(await this.canSeeBook(id, book.books.libraryId, user))) throw new NotFoundException(`Book ${id} not found`);
       await this.libraryService.verifyAccessLevel(user, book.books.libraryId, 'editor');
       const meta = book.book_metadata;
 
@@ -3857,10 +3858,8 @@ export class BookService {
    * over instead of failing the whole selection.
    */
   async bulkItemAccess(bookId: number, user: RequestUser): Promise<'ok' | BulkBookSkipCode> {
-    const libraryId = await this.bookRepo.findLibraryIdByBookId(bookId);
-    if (libraryId === null) return 'not-found';
     try {
-      await this.libraryService.verifyAccessLevel(user, libraryId, 'editor');
+      await this.verifyBookAccess(bookId, user, 'editor');
       return 'ok';
     } catch (error) {
       if (error instanceof ForbiddenException) return 'no-access';
@@ -4751,7 +4750,7 @@ export class BookService {
       }
       default: {
         if (isAudioFormat(format)) {
-          const parsed = await extractAudioMetadata(absolutePath);
+          const parsed = await extractAudioMetadata(absolutePath, { cover: false });
           if (!parsed) return {};
           const result: Record<string, unknown> = {};
           if (parsed.title !== null) result.title = parsed.title;

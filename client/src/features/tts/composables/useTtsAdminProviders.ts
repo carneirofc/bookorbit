@@ -25,7 +25,7 @@ export interface TtsAdminProvider {
   id: number
   name: string
   baseUrl: string | null
-  apiKey: string | null
+  hasApiKey: boolean
   defaultModel: string | null
   enabled: boolean
   supportsVoiceDiscovery: boolean
@@ -69,7 +69,7 @@ export function useTtsAdminProviders() {
           id: provider.id,
           name: provider.name,
           baseUrl: provider.baseUrl,
-          apiKey: provider.apiKey,
+          hasApiKey: provider.hasApiKey,
           defaultModel: provider.defaultModel,
           enabled: provider.enabled,
           supportsVoiceDiscovery: provider.supportsVoiceDiscovery,

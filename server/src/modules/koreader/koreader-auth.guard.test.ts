@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { EMPTY_CONTENT_FILTER_RULES, Permission } from '@bookorbit/types';
 import type { RequestUser } from '../../common/types/request-user';
+import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from '../../common/utils/password-check.utils';
 import {
   KOREADER_AUTH_FAILURE_WINDOW_MS,
   KOREADER_AUTH_MAX_IP_FAILURES,
@@ -340,6 +341,109 @@ describe('KoreaderAuthGuard', () => {
 
     await expectGuardToReject(UnauthorizedException, 401, 'Invalid credentials');
     expect(mockCompare).toHaveBeenCalledWith('wrong-secret', 'bcrypt-hash');
+  });
+
+  it('runs one bcrypt check at a time when guesses from many addresses arrive together and no md5 is stored', async () => {
+    mockRequest.headers['x-auth-user'] = 'alice';
+    mockRequest.headers['x-auth-key'] = 'wrong-secret';
+    mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUser({ passwordMd5: null }));
+    const compareAsync: (incoming: string, hashed: string) => Promise<boolean> = compare;
+    let running = 0;
+    let mostAtOnce = 0;
+    vi.mocked(compareAsync).mockImplementation(async () => {
+      running += 1;
+      mostAtOnce = Math.max(mostAtOnce, running);
+      await new Promise((resolve) => setImmediate(resolve));
+      running -= 1;
+      return false;
+    });
+
+    await Promise.allSettled(
+      Array.from({ length: 10 }, (_, index) => {
+        mockRequest.ip = `198.51.100.${index}`;
+        return guard.canActivate(mockContext as ExecutionContext);
+      }),
+    );
+
+    expect(mockCompare).toHaveBeenCalledTimes(10);
+    expect(mostAtOnce).toBe(1);
+  });
+
+  describe.each([
+    ['a stored MD5', DEFAULT_PASSWORD_MD5],
+    ['only a bcrypt hash', null],
+  ])('with requests that arrive together, for credentials with %s', (_form, passwordMd5) => {
+    beforeEach(() => {
+      mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUser({ passwordMd5 }));
+      const compareAsync: (incoming: string, hashed: string) => Promise<boolean> = compare;
+      vi.mocked(compareAsync).mockImplementation((incoming) => Promise.resolve(incoming === DEFAULT_PASSWORD));
+    });
+
+    const signInTogether = (keys: string[]) =>
+      Promise.allSettled(
+        keys.map((key) => {
+          mockRequest.headers = { 'x-auth-user': 'alice', 'x-auth-key': key };
+          return guard.canActivate(mockContext as ExecutionContext);
+        }),
+      );
+
+    const wrongKeys = (count: number) =>
+      Array.from({ length: count }, (_, index) => (index % 2 ? `guess-${index}` : createHash('md5').update(`guess-${index}`).digest('hex')));
+
+    it('stops looking at guesses once the limit is reached', async () => {
+      const results = await signInTogether(wrongKeys(KOREADER_AUTH_MAX_PAIR_FAILURES * 4));
+
+      expect(mockRepo.findKoreaderUserByUsername).toHaveBeenCalledTimes(KOREADER_AUTH_MAX_PAIR_FAILURES);
+      expect(results.slice(0, KOREADER_AUTH_MAX_PAIR_FAILURES).every((result) => result.status === 'rejected')).toBe(true);
+      for (const result of results.slice(KOREADER_AUTH_MAX_PAIR_FAILURES)) {
+        expect(result).toMatchObject({ status: 'rejected', reason: { status: HttpStatus.TOO_MANY_REQUESTS } });
+      }
+    });
+
+    it('does not reveal a right password sent behind the wrong ones that reach the limit', async () => {
+      const results = await signInTogether([...wrongKeys(KOREADER_AUTH_MAX_PAIR_FAILURES), DEFAULT_PASSWORD]);
+
+      expect(results.at(-1)).toMatchObject({ status: 'rejected', reason: { status: HttpStatus.TOO_MANY_REQUESTS } });
+    });
+
+    it('serves a device that sends many requests at once with the right password, also after a lookup that threw', async () => {
+      mockRepo.findKoreaderUserByUsername.mockRejectedValueOnce(new Error('database unavailable'));
+
+      const results = await signInTogether(Array.from({ length: 30 }, () => DEFAULT_PASSWORD));
+
+      expect(results.map((result) => result.status)).toEqual(['rejected', ...Array.from({ length: 29 }, () => 'fulfilled')]);
+    });
+  });
+
+  it('keeps serving a device that signed in before others at the same address used up its limit', async () => {
+    const signIn = (username: string, key: string) => {
+      mockRequest.headers = { 'x-auth-user': username, 'x-auth-key': key };
+      return guard.canActivate(mockContext as ExecutionContext);
+    };
+    await expect(signIn('alice', DEFAULT_PASSWORD)).resolves.toBe(true);
+
+    for (let i = 0; i < KOREADER_AUTH_MAX_IP_FAILURES; i++) await expect(signIn(`guess-${i}`, 'wrong-secret')).rejects.toThrow('Invalid credentials');
+    await expect(signIn('bob', DEFAULT_PASSWORD)).rejects.toMatchObject({ status: HttpStatus.TOO_MANY_REQUESTS });
+
+    await expect(signIn('alice', DEFAULT_PASSWORD)).resolves.toBe(true);
+  });
+
+  it('does not count a sign-in that was refused because too many password checks wait', async () => {
+    let finishFirst!: (valid: boolean) => void;
+    const compareAsync: (incoming: string, hashed: string) => Promise<boolean> = compare;
+    vi.mocked(compareAsync).mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+    const accepted = Array.from({ length: 1 + MAX_WAITING_PASSWORD_CHECKS }, () => checkPassword('guess', 'other-hash'));
+    mockRequest.headers = { 'x-auth-user': 'alice', 'x-auth-key': DEFAULT_PASSWORD };
+    mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUser({ passwordMd5: null }));
+
+    for (let i = 0; i <= KOREADER_AUTH_MAX_PAIR_FAILURES; i++) {
+      await expect(guard.canActivate(mockContext as ExecutionContext)).rejects.toMatchObject({ status: HttpStatus.SERVICE_UNAVAILABLE });
+    }
+
+    finishFirst(false);
+    await Promise.all(accepted);
+    vi.mocked(compareAsync).mockResolvedValue(true);
+    await expect(guard.canActivate(mockContext as ExecutionContext)).resolves.toBe(true);
   });
 
   it('returns 429 with Retry-After after 5 failed attempts for a (clientIp, username) pair and skips DB work', async () => {

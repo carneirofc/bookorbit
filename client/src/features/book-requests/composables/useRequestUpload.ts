@@ -20,7 +20,8 @@ const CONCURRENT_FILES = 3
 export type RequestUploadFileState = 'waiting' | 'sending' | 'done' | 'failed'
 
 /** Why a file did not arrive, as a key the drawer translates. */
-export type RequestUploadFileError = 'connection' | 'unreadable' | 'notABook' | 'tooLarge' | 'storageFull' | 'notExpected' | 'expired' | 'other'
+export type RequestUploadFileError =
+  'connection' | 'unreadable' | 'notABook' | 'tooLarge' | 'storageFull' | 'tooManyOpen' | 'notExpected' | 'expired' | 'other'
 
 export interface RequestUploadFile {
   /** The manifest entry, which is also the upload session's target. */
@@ -146,6 +147,8 @@ function errorOf(failure: UploadFailure): RequestUploadFileError {
       return 'tooLarge'
     case UploadErrorCode.StorageFull:
       return 'storageFull'
+    case UploadErrorCode.TooManyOpen:
+      return 'tooManyOpen'
     case UploadErrorCode.InvalidTarget:
       return 'notExpected'
     case UploadErrorCode.SessionExpired:

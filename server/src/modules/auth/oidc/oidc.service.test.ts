@@ -1,4 +1,5 @@
 import { BadRequestException, UnauthorizedException } from '@nestjs/common';
+import { OidcErrorCode } from '@bookorbit/types';
 
 import { OidcService } from './oidc.service';
 
@@ -113,6 +114,7 @@ function makeService() {
     stateService,
     auditEvents,
     discovery,
+    tokenClient,
     tokenValidator,
     identityRepo,
     groupMapping,
@@ -204,6 +206,22 @@ describe('OidcService', () => {
       expect(result).toMatchObject({ mode: 'login', accessToken: 'at' });
     });
 
+    it('does not keep the tokens of the identity provider with the session', async () => {
+      const { service, identityRepo, tokenClient, userService, authService } = makeService();
+      tokenClient.exchangeCode.mockResolvedValue({ idToken: 'id-token', accessToken: 'access-token', refreshToken: 'idp-refresh-token' });
+      identityRepo.findByProviderAndSubject.mockResolvedValue({ userId: 5 });
+      userService.findById.mockResolvedValue({ id: 5, username: 'u1', active: true, permissions: [] });
+
+      await service.handleCallback(BASE_CALLBACK, {} as never);
+
+      expect(authService.issueTokensForUser.mock.calls[0]?.[4]).toEqual({
+        providerId: 1,
+        oidcSubject: 'sub-1',
+        oidcIssuer: 'https://issuer.example',
+        oidcSessionId: undefined,
+      });
+    });
+
     it('rejects a private-use scheme that is not the configured native redirect URI', async () => {
       const { service } = makeService();
       await expect(service.handleCallback({ ...BASE_CALLBACK, redirectUri: 'evil://oauth2-callback' }, {} as never)).rejects.toThrow(
@@ -253,6 +271,67 @@ describe('OidcService', () => {
       identityRepo.findByProviderAndSubject.mockResolvedValue({ userId: 5 });
       userService.findById.mockResolvedValue({ id: 5, username: 'u1', active: false, permissions: [] });
       await expect(service.handleCallback(BASE_CALLBACK, {} as never)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('refuses userinfo that describes somebody other than the ID token does', async () => {
+      const { service, discovery, tokenClient, identityRepo, authService } = makeService();
+      discovery.getDiscoveryDoc.mockResolvedValue({ issuer: 'https://issuer.example', userinfoEndpoint: 'https://issuer.example/userinfo' });
+      tokenClient.fetchUserInfo.mockResolvedValue({ sub: 'sub-of-somebody-else' });
+
+      await expect(service.handleCallback(BASE_CALLBACK, {} as never)).rejects.toMatchObject({
+        response: { errorCode: OidcErrorCode.TOKEN_EXCHANGE_FAILED },
+      });
+      expect(identityRepo.findByProviderAndSubject).not.toHaveBeenCalled();
+      expect(authService.issueTokensForUser).not.toHaveBeenCalled();
+    });
+
+    it.each([{ sub: 'sub-1' }, {}])('accepts userinfo that names the same subject or none: %j', async (userInfo) => {
+      const { service, discovery, tokenClient, identityRepo, userService } = makeService();
+      discovery.getDiscoveryDoc.mockResolvedValue({ issuer: 'https://issuer.example', userinfoEndpoint: 'https://issuer.example/userinfo' });
+      tokenClient.fetchUserInfo.mockResolvedValue(userInfo);
+      identityRepo.findByProviderAndSubject.mockResolvedValue({ userId: 5 });
+      userService.findById.mockResolvedValue({ id: 5, username: 'u1', active: true, permissions: [] });
+
+      await expect(service.handleCallback(BASE_CALLBACK, {} as never)).resolves.toMatchObject({ mode: 'login' });
+    });
+  });
+
+  describe('linking a local account by username', () => {
+    function makeLinkingService(account: object) {
+      const context = makeService();
+      const linkingProvider = { ...PROVIDER, autoProvision: { ...PROVIDER.autoProvision, allowLocalLinking: true } };
+      context.providerService.findByIdOrFail.mockResolvedValue(linkingProvider);
+      context.userService.findByUsernameExact.mockResolvedValue(account);
+      context.userService.findById.mockResolvedValue(account);
+      context.identityRepo.findByProviderAndSubject.mockResolvedValueOnce(null).mockResolvedValue({ userId: 5 });
+      return context;
+    }
+
+    it('links an ordinary account whose username matches', async () => {
+      const { service, identityRepo } = makeLinkingService({
+        id: 5,
+        username: 'u1',
+        active: true,
+        isSuperuser: false,
+        provisioningMethod: 'local',
+      });
+
+      await expect(service.handleCallback(BASE_CALLBACK, {} as never)).resolves.toMatchObject({ mode: 'login' });
+      expect(identityRepo.create).toHaveBeenCalledWith(expect.objectContaining({ userId: 5, oidcSubject: 'sub-1' }));
+    });
+
+    it.each([
+      ['an administrator', { isSuperuser: true, provisioningMethod: 'local' }],
+      ['a shared account', { isSuperuser: false, provisioningMethod: 'shared' }],
+    ])('never links %s on a matching username alone', async (_kind, account) => {
+      const { service, identityRepo, userService, authService } = makeLinkingService({ id: 5, username: 'u1', active: true, ...account });
+
+      await expect(service.handleCallback(BASE_CALLBACK, {} as never)).rejects.toMatchObject({
+        response: { errorCode: OidcErrorCode.USER_NOT_PROVISIONED },
+      });
+      expect(identityRepo.create).not.toHaveBeenCalled();
+      expect(userService.linkOidcIdentity).not.toHaveBeenCalled();
+      expect(authService.issueTokensForUser).not.toHaveBeenCalled();
     });
   });
 

@@ -25,6 +25,7 @@ import { books, bookFiles, libraries, libraryFolders } from '../../db/schema';
 import { FileLockService, bookOperationLockKey } from '../../common/services/file-lock.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { AppSettingsService } from '../app-settings/app-settings.service';
+import { BookService } from '../book/book.service';
 import { LibraryService } from '../library/library.service';
 import { UploadValidatorService } from './upload-validator.service';
 import { UploadStorageService } from './upload-storage.service';
@@ -67,6 +68,7 @@ export class UploadService {
     private readonly fileLocks: FileLockService,
     private readonly regexMetadata: RegexMetadataService,
     private readonly bookChanges: BookChangesService,
+    private readonly bookService: BookService,
   ) {}
 
   private resolveFileRenameService(): FileRenameService | null {
@@ -235,7 +237,7 @@ export class UploadService {
 
     if (!bookRow) throw new NotFoundException(`Book ${bookId} not found`);
 
-    await this.libraryService.verifyAccessLevel(user, bookRow.libraryId, 'editor');
+    await this.bookService.verifyBookAccess(bookId, user, 'editor');
     using _write = libraryFilePolicy.beginWrite(bookRow.libraryId, bookRow.readOnly);
 
     if (bookRow.organizationMode === 'book_per_file') {
@@ -454,11 +456,7 @@ export class UploadService {
     const startedAt = Date.now();
     this.logger.log(`[${event}] [start] bookId=${bookId} userId=${user.id} - rename book files started`);
 
-    const [bookRow] = await this.db.select({ id: books.id, libraryId: books.libraryId }).from(books).where(eq(books.id, bookId)).limit(1);
-
-    if (!bookRow) throw new NotFoundException(`Book ${bookId} not found`);
-
-    await this.libraryService.verifyAccessLevel(user, bookRow.libraryId, 'editor');
+    await this.bookService.verifyBookAccess(bookId, user, 'editor');
 
     const fileRenameService = this.resolveFileRenameService();
     if (!fileRenameService) {
@@ -587,7 +585,7 @@ export class UploadService {
           parsed = { title: pdf.title, publisher: pdf.publisher, authors: pdf.authors, seriesName: null, seriesIndex: null };
         }
       } else if (isAudioFormat(format)) {
-        parsed = await extractAudioMetadata(tempPath);
+        parsed = await extractAudioMetadata(tempPath, { cover: false });
       }
 
       if (!parsed) return fallback;

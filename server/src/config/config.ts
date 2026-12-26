@@ -3,6 +3,7 @@ import { join, resolve } from 'path';
 
 import { parseTrustProxy } from '../common/utils/bootstrap.utils';
 import { DEV_CLIENT_ORIGIN } from './dev-client-origin';
+import { parseOptionalDurationMs } from './duration';
 export const appConfig = registerAs('app', () => ({
   nodeEnv: process.env.NODE_ENV ?? 'development',
   host: process.env.HOST?.trim() || '0.0.0.0',
@@ -17,6 +18,7 @@ export const appConfig = registerAs('app', () => ({
   metadataProviderDirectoryUrl: parseDirectoryUrl(process.env.METADATA_PROVIDER_DIRECTORY_URL),
   oidcAllowLocalIssuers: parseBooleanFlag(process.env.OIDC_ALLOW_LOCAL_ISSUERS, false),
   swaggerEnabled: parseBooleanFlag(process.env.SWAGGER_ENABLED, false),
+  pluginUploadEnabled: !parseBooleanFlag(process.env.DISABLE_PLUGIN_UPLOAD, false),
   koboCloudscraperPython: process.env.KOBO_CLOUDSCRAPER_PYTHON?.trim() || undefined,
   koreaderPluginSourcePath: process.env.KOREADER_PLUGIN_PATH?.trim() || undefined,
 }));
@@ -31,6 +33,7 @@ export const authConfig = registerAs('auth', () => ({
   jwtRefreshExpiresIn: process.env.JWT_REFRESH_EXPIRES_IN ?? '7d',
   setupBootstrapToken: process.env.SETUP_BOOTSTRAP_TOKEN ?? '',
   refreshRotationGraceMs: parsePositiveInteger(process.env.AUTH_REFRESH_ROTATION_GRACE_MS, 30_000),
+  sessionMaxAgeMs: parseOptionalDurationMs(process.env.AUTH_SESSION_MAX_AGE),
   passwordLoginEnabled: !parseBooleanFlag(process.env.DISABLE_LOCAL_AUTH, false),
   publicDemo: parseBooleanFlag(process.env.PUBLIC_DEMO, false),
   /** Read again in main.ts for HTTP, before the config exists. */

@@ -59,7 +59,11 @@ function makeService(
   };
   const books = { getDetail: vi.fn().mockResolvedValue(options.book ?? bookDetail()), verifyBookAccess: vi.fn().mockResolvedValue(undefined) };
   const users = { findByIdWithPermissions: vi.fn().mockResolvedValue(OWNER) };
-  const libraries = { findOne: vi.fn().mockResolvedValue({ organizationMode: options.organizationMode ?? 'book_per_folder' }) };
+  const libraries = {
+    findOne: vi.fn().mockResolvedValue({ organizationMode: options.organizationMode ?? 'book_per_folder' }),
+    findEditableLibraryIds: vi.fn().mockResolvedValue([bookDetail().libraryId]),
+    verifyAccessLevel: vi.fn().mockResolvedValue(undefined),
+  };
   const activity = { record: vi.fn().mockResolvedValue(undefined), list: vi.fn().mockResolvedValue([]) };
   const notifier = { pushUpdate: vi.fn().mockResolvedValue(undefined), notify: vi.fn().mockResolvedValue(undefined), jobsChanged: vi.fn() };
   const publisher = {
@@ -87,7 +91,7 @@ function makeService(
     publisher as never,
     workspace as never,
   );
-  return { service, jobs, worker, books, activity, notifier, publisher, workspace };
+  return { service, jobs, worker, books, libraries, activity, notifier, publisher, workspace };
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -166,6 +170,12 @@ describe('ReadAloudService.capability', () => {
     const capability = await service.capability(12, OWNER);
     expect(capability.reason).toBe(reason);
     expect(capability.eligible).toBe(false);
+  });
+
+  it('offers nothing in a library the user may only read', async () => {
+    const { service, libraries } = makeService();
+    libraries.findEditableLibraryIds.mockResolvedValue([]);
+    await expect(service.capability(12, OWNER)).resolves.toMatchObject({ eligible: false, reason: 'library_not_editable' });
   });
 
   it('offers the MMS languages only when the worker runs MMS', async () => {
@@ -252,6 +262,14 @@ describe('ReadAloudService.create', () => {
     await expect(service.create(12, Object.assign(new CreateReadAloudJobDto(), { epubFileId: 101, language: 'en' }), OWNER)).rejects.toThrow(
       BadRequestException,
     );
+    expect(jobs.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses to start a job in a library the user may only read', async () => {
+    const { service, jobs, libraries } = makeService();
+    libraries.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+    await expect(service.create(12, new CreateReadAloudJobDto(), OWNER)).rejects.toThrow(ForbiddenException);
+    expect(libraries.verifyAccessLevel).toHaveBeenCalledWith(OWNER, bookDetail().libraryId, 'editor');
     expect(jobs.create).not.toHaveBeenCalled();
   });
 
@@ -596,6 +614,16 @@ describe('ReadAloudService.resolveProcessingContext', () => {
       expect(jobs.findSourceFiles).not.toHaveBeenCalled();
     },
   );
+
+  it('stops a job whose requester may by now only read the library', async () => {
+    const { service, books, jobs } = makeService();
+    books.verifyBookAccess.mockImplementation((_bookId: number, _user: unknown, level = 'viewer') =>
+      level === 'viewer' ? Promise.resolve() : Promise.reject(new ForbiddenException('Insufficient library access level')),
+    );
+
+    await expect(service.resolveProcessingContext(jobRow())).rejects.toMatchObject({ code: 'source_missing' });
+    expect(jobs.findSourceFiles).not.toHaveBeenCalled();
+  });
 
   it('lets an unexpected access-check failure through unchanged', async () => {
     const { service, books } = makeService();

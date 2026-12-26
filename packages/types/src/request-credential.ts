@@ -4,5 +4,9 @@
  * rather than inside either area's list because one service raises them for both, and a settings
  * form that only knew the download-client spelling would show an indexer save failing in English.
  */
-export const REQUEST_CREDENTIAL_ERROR_CODES = ["REQUEST_ENCRYPTION_KEY_MISSING", "REQUEST_ENCRYPTION_KEY_CHANGED"] as const;
+export const REQUEST_CREDENTIAL_ERROR_CODES = [
+  "REQUEST_ENCRYPTION_KEY_MISSING",
+  "REQUEST_ENCRYPTION_KEY_CHANGED",
+  "REQUEST_CREDENTIAL_ADDRESS_CHANGED",
+] as const;
 export type RequestCredentialErrorCode = (typeof REQUEST_CREDENTIAL_ERROR_CODES)[number];

@@ -170,7 +170,7 @@ describe('UserController', () => {
     const setLibrariesDto = { libraryIds: [1, 2] };
 
     await controller.findById(8);
-    await controller.createUser({ username: 'new' } as any);
+    await controller.createUser({ username: 'new' } as any, requester);
     await controller.updateUser(8, { name: 'updated' } as any, requester);
     await controller.deleteUser(8, requester);
     await controller.setPermissions(8, dto as any, requester);
@@ -182,7 +182,7 @@ describe('UserController', () => {
     await controller.unlockUser(8, requester);
 
     expect(userService.findById).toHaveBeenCalledWith(8);
-    expect(userService.createUser).toHaveBeenCalledWith({ username: 'new' });
+    expect(userService.createUser).toHaveBeenCalledWith({ username: 'new' }, requester);
     expect(userService.updateUser).toHaveBeenCalledWith(8, { name: 'updated' }, requester);
     expect(userService.deleteUser).toHaveBeenCalledWith(8, requester);
     expect(userService.setPermissions).toHaveBeenCalledWith(8, dto, requester);
@@ -219,7 +219,7 @@ describe('UserController', () => {
     });
   });
 
-  it.each(['createUser', 'setPermissions', 'setSuperuser', 'adminResetPassword'] as const)(
+  it.each(['createUser', 'createSharedUser', 'updateUser', 'setPermissions', 'setSuperuser', 'adminResetPassword'] as const)(
     'keeps %s out of reach of API keys, which may not mint or empower accounts',
     (handler) => {
       expect(Reflect.getMetadata(INTERACTIVE_ONLY_KEY, UserController.prototype[handler])).toBe(true);

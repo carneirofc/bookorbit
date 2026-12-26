@@ -42,7 +42,8 @@
     "undo": "Undo",
     "uploadErrors": {
       "unreadable": "The browser could not read this file. Check that it opens on this device, then drag it here.",
-      "incompleteEpub": "This folder or .zip is not a complete EPUB. If there is a book inside it, upload that book instead."
+      "incompleteEpub": "This folder or .zip is not a complete EPUB. If there is a book inside it, upload that book instead.",
+      "tooManyOpen": "You have too many unfinished uploads. Finish or cancel one, or try again in an hour."
     },
     "appStores": {
       "appStore": "Download on the App Store",
@@ -1897,6 +1898,7 @@
         "formApiKeyOptional": "Optional",
         "formApiKeyPlaceholder": "sk-...",
         "formApiKeyKeep": "Leave blank to keep the current key",
+        "formApiKeyDropped": "The stored key is removed when you save, because the address points to another server. Enter it again to keep using it.",
         "formModel": "Default model",
         "formModelPlaceholder": "tts-1",
         "formDiscovery": "This provider can list its own voices",
@@ -2417,6 +2419,7 @@
           "keyOptional": "API key (optional)",
           "keyStored": "Saved key {hint}. Type a new key to replace it.",
           "keyRemoved": "The saved key will be removed when you save.",
+          "keyDropped": "The saved key stays with the saved address. Enter the key for this server.",
           "keepKey": "Keep key",
           "removeKey": "Remove key",
           "showKey": "Show key",
@@ -4910,6 +4913,7 @@
           "urlPrivate": "That address is on a private or local network. Turn on \"Allow private addresses\" if the client runs there.",
           "encryptionKeyMissing": "Set BOOK_REQUEST_ENCRYPTION_KEY before saving a client credential. Generate one with: openssl rand -hex 32",
           "encryptionKeyChanged": "The stored client credential could not be read. BOOK_REQUEST_ENCRYPTION_KEY may have changed since it was saved.",
+          "credentialAddressChanged": "The saved credential is only sent to the server it was entered for. Enter it again to use it with this address, or remove it.",
           "pathNotAbsolute": "Path mappings must use absolute paths on both sides",
           "nameRequired": "Give this client a name.",
           "urlRequired": "Enter the address BookOrbit should reach this client at.",
@@ -6043,10 +6047,13 @@
       "lockedHint": "Too many failed sign-in attempts. Unlock from the users list.",
       "usernameFixedHint": "Usernames cannot be changed.",
       "emailHint": "Used for password resets and notifications.",
+      "emailLockedHint": "This account holds permissions you do not. Only an administrator can change its email.",
+      "ownAccessLockedHint": "Only an administrator can change your own library access and content restrictions.",
       "libraryAccessHint": "Books outside these libraries are invisible to this user.",
       "selectAll": "Select all",
       "clearAll": "Clear",
       "permissionsHint": "What this account is allowed to do. {granted} of {total} granted.",
+      "permissionsBeyondHint": "You can only grant permissions you hold yourself.",
       "groupLegend": "{group}: {granted} of {total} granted",
       "permissionNotes": {
         "editMetadataNowhere": "No effect yet: it also needs the Editor or Owner role on a library, set in Settings > Libraries > Access.",
@@ -7710,6 +7717,7 @@
         "choose-language": "Choose a language from the book’s menu.",
         "unsupported_language": "The speech model doesn’t support this language.",
         "library_read_only": "The library is read-only.",
+        "library_not_editable": "You need Editor access to this library.",
         "already-guide": "Already has a story guide.",
         "no-story-text": "No supported ebook file.",
         "same-story-text": "Another selected book has the same text.",
@@ -13336,6 +13344,7 @@
         "notABook": "The file is not what its name says",
         "tooLarge": "Larger than this server accepts",
         "storageFull": "The server is out of space",
+        "tooManyOpen": "You have too many unfinished uploads. Finish or cancel one, or try again in an hour.",
         "notExpected": "The request no longer expects this file",
         "expired": "The upload took too long and expired",
         "other": "Could not send this file"

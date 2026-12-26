@@ -8,7 +8,7 @@ import { hashRefreshToken, nextRefreshToken } from './refresh-token.utils';
 
 const secret = 'unit-test-session-secret';
 const user = { id: 9, userId: 1, tokenVersion: 2, authenticationMethod: 'password' };
-async function fixture() {
+async function fixture(config: { sessionMaxAgeMs?: number } = {}) {
   const repository = { create: vi.fn().mockImplementation((data: object) => Promise.resolve({ ...user, ...data })), exchange: vi.fn() };
   const jwt = new JwtService({ secret, signOptions: { expiresIn: '15m', algorithm: 'HS256' } });
   const module = await Test.createTestingModule({
@@ -16,7 +16,7 @@ async function fixture() {
       AuthSessionService,
       { provide: AuthSessionRepository, useValue: repository },
       { provide: JwtService, useValue: jwt },
-      { provide: authConfig.KEY, useValue: { jwtSecret: secret, jwtRefreshExpiresIn: '7d', refreshRotationGraceMs: 30_000 } },
+      { provide: authConfig.KEY, useValue: { jwtSecret: secret, jwtRefreshExpiresIn: '7d', refreshRotationGraceMs: 30_000, ...config } },
     ],
   }).compile();
   return { service: module.get(AuthSessionService), repository, jwt };
@@ -65,6 +65,23 @@ describe('AuthSessionService', () => {
         tokenHashes: expect.arrayContaining([hashRefreshToken(raw), hashRefreshToken(a.refreshToken)]),
       }),
     );
+  });
+
+  it.each([
+    { sessionMaxAgeMs: undefined, lifetimeMs: 7 * 86_400_000 },
+    { sessionMaxAgeMs: 30 * 86_400_000, lifetimeMs: 7 * 86_400_000 },
+    { sessionMaxAgeMs: 3_600_000, lifetimeMs: 3_600_000 },
+  ])('starts a session of $lifetimeMs ms with a maximum age of $sessionMaxAgeMs and passes the limit on', async ({ sessionMaxAgeMs, lifetimeMs }) => {
+    const { service, repository } = await fixture({ sessionMaxAgeMs });
+    const before = Date.now();
+    const issued = await service.issue(1, 2, 'password');
+    const lifetime = Date.parse(issued.refreshTokenExpiresAt) - before;
+    expect(lifetime).toBeGreaterThanOrEqual(lifetimeMs);
+    expect(lifetime).toBeLessThan(lifetimeMs + 10_000);
+
+    repository.exchange.mockResolvedValue({ session: user, refresh: { expiresAt: new Date() }, tokenIndex: 1 });
+    await service.refresh('a'.repeat(64), 1, 2, 9);
+    expect(repository.exchange).toHaveBeenCalledWith(expect.objectContaining({ maxAgeMs: sessionMaxAgeMs }));
   });
 
   it('fails closed when rotation or recovery is rejected', async () => {

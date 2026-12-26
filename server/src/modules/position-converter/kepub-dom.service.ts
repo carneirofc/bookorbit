@@ -4,11 +4,11 @@ import { Injectable, Logger } from '@nestjs/common';
 import * as unzipper from 'unzipper';
 
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { ChapterDocumentCache } from './chapter-document-cache';
 import { EpubSpine, loadChapterFromZip, readEpubSpine } from './epub-dom.service';
 import { ChapterDocument } from './position-converter.core';
 
 const EVENT = 'position_converter.kepub_dom';
-const CHAPTER_CACHE_MAX = 12;
 const SPINE_CACHE_MAX = 24;
 
 interface SpineCacheEntry {
@@ -35,7 +35,7 @@ function normalizeChapterPath(path: string): string {
 export class KepubDomService {
   private readonly logger = new Logger(KepubDomService.name);
   private readonly spineCache = new Map<string, SpineCacheEntry>();
-  private readonly chapterCache = new Map<string, ChapterDocument>();
+  private readonly chapterCache = new ChapterDocumentCache();
 
   async getSpine(kepubPath: string): Promise<EpubSpine | null> {
     return (await this.getSpineEntry(kepubPath))?.spine ?? null;
@@ -71,21 +71,14 @@ export class KepubDomService {
   private async loadChapter(kepubPath: string, entry: SpineCacheEntry, chapterIndex: number, href: string): Promise<ChapterDocument | null> {
     const cacheKey = `${kepubPath}:${entry.mtimeMs}:${chapterIndex}`;
     const cached = this.chapterCache.get(cacheKey);
-    if (cached) {
-      this.chapterCache.delete(cacheKey);
-      this.chapterCache.set(cacheKey, cached);
-      return cached;
-    }
+    if (cached) return cached;
 
     try {
+      this.chapterCache.makeRoom();
       const zip = await unzipper.Open.file(kepubPath);
       const doc = await loadChapterFromZip(zip, href);
       if (!doc) return null;
       this.chapterCache.set(cacheKey, doc);
-      while (this.chapterCache.size > CHAPTER_CACHE_MAX) {
-        const oldest = this.chapterCache.keys().next().value as string;
-        this.chapterCache.delete(oldest);
-      }
       return doc;
     } catch (error) {
       this.logFail(kepubPath, error);

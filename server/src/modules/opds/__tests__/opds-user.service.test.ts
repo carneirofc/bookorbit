@@ -6,6 +6,9 @@ vi.mock('bcryptjs', () => ({
   compare: vi.fn((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`)),
 }));
 
+import { compare } from 'bcryptjs';
+
+import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from '../../../common/utils/password-check.utils';
 import { DB } from '../../../db';
 import { OpdsUserService } from '../opds-user.service';
 
@@ -205,6 +208,47 @@ describe('OpdsUserService', () => {
       expect(result).not.toBeNull();
       expect(result!.opdsUser).toEqual(opdsUser);
       expect(result!.parentUser).toEqual(parentUser);
+    });
+
+    it('refuses known and unknown names alike while too many password checks wait', async () => {
+      const compareAsync: (plain: string, hashed: string) => Promise<boolean> = compare;
+      let finishFirst!: (valid: boolean) => void;
+      vi.mocked(compareAsync).mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+      const accepted = Array.from({ length: 1 + MAX_WAITING_PASSWORD_CHECKS }, () => checkPassword('guess', 'mock-hash:other'));
+
+      for (const opdsUser of [undefined, { id: 1, userId: 5, passwordHash: 'mock-hash:pass' }]) {
+        db.query.opdsUsers.findFirst.mockResolvedValueOnce(opdsUser);
+        await expect(service.validateCredentials('reader', 'pass')).rejects.toMatchObject({
+          status: 503,
+          response: { errorCode: 'PASSWORD_CHECKS_BUSY' },
+        });
+      }
+
+      finishFirst(false);
+      await Promise.all(accepted);
+    });
+
+    it('checks one password at a time across known and unknown names', async () => {
+      const compareAsync: (plain: string, hashed: string) => Promise<boolean> = compare;
+      let running = 0;
+      let mostAtOnce = 0;
+      const checkSlowly = async () => {
+        running += 1;
+        mostAtOnce = Math.max(mostAtOnce, running);
+        await new Promise((resolve) => setImmediate(resolve));
+        running -= 1;
+        return false;
+      };
+      const attempts = 10;
+      for (let index = 0; index < attempts; index++) {
+        vi.mocked(compareAsync).mockImplementationOnce(checkSlowly);
+        db.query.opdsUsers.findFirst.mockResolvedValueOnce(index % 2 === 0 ? undefined : { id: 1, userId: 5, passwordHash: 'mock-hash:other' });
+      }
+
+      const results = await Promise.all(Array.from({ length: attempts }, () => service.validateCredentials('reader', 'guess')));
+
+      expect(results).toEqual(Array(attempts).fill(null));
+      expect(mostAtOnce).toBe(1);
     });
   });
 });

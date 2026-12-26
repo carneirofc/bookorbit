@@ -37,6 +37,8 @@ const DB_PROVIDER = {
   updatedAt: new Date(),
 };
 
+vi.mock('../../common/utils/safe-fetch', () => ({ safeFetch: (url: string, init: RequestInit) => fetch(url, init) }));
+
 describe('TtsAdminService', () => {
   let service: TtsAdminService;
   let repo: ReturnType<typeof makeRepo>;
@@ -60,7 +62,7 @@ describe('TtsAdminService', () => {
     it('should create and return provider', async () => {
       repo.insertProvider.mockResolvedValue(DB_PROVIDER);
       const result = await service.addProvider({ name: 'Kokoro', baseUrl: 'http://localhost:8880/v1' });
-      expect(result).toEqual(DB_PROVIDER);
+      expect(result).toEqual({ ...DB_PROVIDER, hasApiKey: false });
       expect(repo.insertProvider).toHaveBeenCalled();
     });
 
@@ -140,8 +142,39 @@ describe('TtsAdminService', () => {
       const updated = { ...DB_PROVIDER, name: 'Updated' };
       repo.updateProvider.mockResolvedValue(updated);
       const result = await service.updateProvider(1, { name: 'Updated' });
-      expect(result).toEqual(updated);
+      expect(result).toEqual({ ...updated, hasApiKey: false });
       expect(factory.invalidateCache).toHaveBeenCalledWith(1);
+    });
+
+    it('drops the stored key when the provider moves to another host without a new one', async () => {
+      repo.findProviderById.mockResolvedValue({ ...DB_PROVIDER, apiKey: 'stored-key' });
+      repo.updateProvider.mockResolvedValue(DB_PROVIDER);
+
+      await service.updateProvider(1, { baseUrl: 'http://elsewhere.example:8880/v1' });
+      await service.updateProvider(1, { baseUrl: 'http://localhost:8880/v2', name: 'Same host' });
+      await service.updateProvider(1, { baseUrl: 'http://elsewhere.example:8880/v1', apiKey: 'typed-key' });
+
+      expect(repo.updateProvider.mock.calls.map(([, values]) => values)).toEqual([
+        { baseUrl: 'http://elsewhere.example:8880/v1', apiKey: null },
+        { baseUrl: 'http://localhost:8880/v2', name: 'Same host' },
+        { baseUrl: 'http://elsewhere.example:8880/v1', apiKey: 'typed-key' },
+      ]);
+    });
+
+    it('never returns the stored key, only that there is one', async () => {
+      const stored = { ...DB_PROVIDER, apiKey: 'stored-key' };
+      repo.findProviderById.mockResolvedValue(stored);
+      repo.updateProvider.mockResolvedValue(stored);
+      repo.insertProvider.mockResolvedValue(stored);
+      repo.findAllProviders.mockResolvedValue([stored]);
+
+      const responses = [
+        await service.updateProvider(1, { name: 'Kokoro' }),
+        await service.addProvider({ name: 'Kokoro', baseUrl: 'http://localhost:8880/v1', apiKey: 'stored-key' }),
+        ...(await service.getAllProviders()),
+      ];
+
+      for (const response of responses) expect(response).toMatchObject({ apiKey: null, hasApiKey: true });
     });
 
     it('should invalidate the provider cache only after the write commits', async () => {
@@ -259,11 +292,7 @@ describe('TtsAdminService', () => {
 
     it('should return voices and supported=true when provider exposes /audio/voices', async () => {
       repo.findProviderById.mockResolvedValue(DB_PROVIDER);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve([{ id: 'alloy', name: 'Alloy' }]),
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(Response.json([{ id: 'alloy', name: 'Alloy' }]));
 
       const result = await service.discoverProviderVoices(1);
       expect(result.supported).toBe(true);
@@ -273,10 +302,7 @@ describe('TtsAdminService', () => {
 
     it('should return empty voices and supported=false when provider returns 404', async () => {
       repo.findProviderById.mockResolvedValue(DB_PROVIDER);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 404,
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
 
       const result = await service.discoverProviderVoices(1);
       expect(result.supported).toBe(false);
@@ -293,11 +319,7 @@ describe('TtsAdminService', () => {
 
     it('should throw BadGatewayException on non-404 upstream error', async () => {
       repo.findProviderById.mockResolvedValue(DB_PROVIDER);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 503,
-        text: () => Promise.resolve('Service Unavailable'),
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(new Response('Service Unavailable', { status: 503 }));
 
       const { BadGatewayException } = await import('@nestjs/common');
       await expect(service.discoverProviderVoices(1)).rejects.toThrow(BadGatewayException);
@@ -309,10 +331,7 @@ describe('TtsAdminService', () => {
         staticVoices: [{ id: 'af_heart', name: 'Heart', shortName: 'af_heart', language: 'English', locale: 'en-US', gender: 'Female' }],
       };
       repo.findProviderById.mockResolvedValue(providerWithStatic);
-      vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 404,
-      } as unknown as Response);
+      vi.spyOn(global, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
 
       const result = await service.discoverProviderVoices(1);
       expect(result.supported).toBe(false);

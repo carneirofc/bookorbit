@@ -1,7 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 
 import type { TtsVoice, TtsWordTiming } from '@bookorbit/types';
+import { boundedResponse } from '../../../common/utils/bounded-response';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
+import { safeFetch, type SafeFetchOptions } from '../../../common/utils/safe-fetch';
 import type { ITtsProvider, ProviderCaptionedSpeech } from './tts-provider.interface';
 
 interface OpenAiSpeechRequest {
@@ -31,6 +33,9 @@ const SPEECH_REQUEST_TIMEOUT_MS = 120_000;
 /** Listing voices and testing a connection should answer in seconds. */
 const DISCOVERY_REQUEST_TIMEOUT_MS = 30_000;
 const CAPTIONED_MAX_RESPONSE_BYTES = 24 * 1024 * 1024;
+const SPEECH_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const DISCOVERY_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const TTS_ADDRESS_POLICY: SafeFetchOptions = { allowPrivate: true, blockLinkLocal: true, pinResolvedAddress: true };
 
 export interface StaticVoiceConfig {
   id: string;
@@ -109,12 +114,11 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
         response_format: format === 'mp3' ? 'mp3' : format,
       };
       const timeout = AbortSignal.timeout(SPEECH_REQUEST_TIMEOUT_MS);
-      const response = await fetch(`${this.baseUrl}/audio/speech`, {
-        method: 'POST',
-        headers: this.buildHeaders(),
-        body: JSON.stringify(body),
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      });
+      const response = await this.request(
+        `${this.baseUrl}/audio/speech`,
+        { method: 'POST', body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout },
+        SPEECH_MAX_RESPONSE_BYTES,
+      );
       if (!response.ok) {
         const errText = await response.text().catch(() => '');
         throw new Error(`TTS API error ${response.status}: ${errText.slice(0, 200)}`);
@@ -156,12 +160,11 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
         stream: false,
         return_timestamps: true,
       };
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: this.buildHeaders(),
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(CAPTIONED_REQUEST_TIMEOUT_MS),
-      });
+      const response = await this.request(
+        url,
+        { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(CAPTIONED_REQUEST_TIMEOUT_MS) },
+        CAPTIONED_MAX_RESPONSE_BYTES,
+      );
       // A provider without the endpoint answers 404, and one that exposes the path for another verb
       // answers 405. Either way this provider has no word timings and never will, so it stops asking.
       if (response.status === 404 || response.status === 405) {
@@ -208,9 +211,6 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
 
   private async readCaptionedResponse(response: Response): Promise<ProviderCaptionedSpeech | null> {
     const raw = await response.arrayBuffer();
-    if (raw.byteLength > CAPTIONED_MAX_RESPONSE_BYTES) {
-      throw new Error(`Captioned speech response exceeded ${CAPTIONED_MAX_RESPONSE_BYTES} bytes`);
-    }
     let payload: unknown;
     try {
       payload = JSON.parse(Buffer.from(raw).toString('utf8'));
@@ -253,10 +253,7 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
     }
     this.logger.log(`[${event}] [start] providerId=${this.providerId} - listing voices`);
     try {
-      const response = await fetch(`${this.baseUrl}/audio/voices`, {
-        headers: this.buildHeaders(),
-        signal: AbortSignal.timeout(DISCOVERY_REQUEST_TIMEOUT_MS),
-      });
+      const response = await this.discover('/audio/voices');
       if (!response.ok) {
         if (response.status === 404) {
           if (this.staticVoices && this.staticVoices.length > 0) {
@@ -297,10 +294,8 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
 
   async testConnection(): Promise<{ connected: boolean; error?: string }> {
     try {
-      const response = await fetch(`${this.baseUrl}/models`, {
-        headers: this.buildHeaders(),
-        signal: AbortSignal.timeout(DISCOVERY_REQUEST_TIMEOUT_MS),
-      });
+      const response = await this.discover('/models');
+      void response.body?.cancel().catch(() => undefined);
       if (!response.ok) {
         // The voice listing is the fallback reachability probe, so it has to hit the network here
         // even for a provider whose curated catalogue would otherwise answer without a request.
@@ -314,10 +309,7 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
   }
 
   async discoverVoicesLive(): Promise<TtsVoice[] | null> {
-    const response = await fetch(`${this.baseUrl}/audio/voices`, {
-      headers: this.buildHeaders(),
-      signal: AbortSignal.timeout(DISCOVERY_REQUEST_TIMEOUT_MS),
-    });
+    const response = await this.discover('/audio/voices');
     if (response.status === 404) return null;
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
@@ -325,6 +317,19 @@ export class OpenAiCompatibleProvider implements ITtsProvider {
     }
     const rawVoices = this.extractVoiceEntries(await response.json());
     return this.mapApiVoices(rawVoices);
+  }
+
+  private discover(path: string): Promise<Response> {
+    return this.request(`${this.baseUrl}${path}`, { signal: AbortSignal.timeout(DISCOVERY_REQUEST_TIMEOUT_MS) }, DISCOVERY_MAX_RESPONSE_BYTES);
+  }
+
+  private async request(url: string, init: RequestInit, maxResponseBytes: number): Promise<Response> {
+    const response = await safeFetch(url, { ...init, headers: this.buildHeaders() }, TTS_ADDRESS_POLICY);
+    if (response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new Error('The TTS provider answered with a redirect, which is not followed. Use the address it redirects to.');
+    }
+    return boundedResponse(response, maxResponseBytes);
   }
 
   private extractVoiceEntries(data: unknown): unknown[] {

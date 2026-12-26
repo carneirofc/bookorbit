@@ -446,13 +446,35 @@ describe('MissingResourcesService', () => {
       expect(result).toMatchObject({ category: 'broken_covers', requested: 2, cleaned: 1, skipped: 1 });
     });
 
+    it('leaves covers in view-only libraries alone and keeps them on the list', async () => {
+      const libraryOfBook = new Map([
+        [1, 1],
+        [2, 2],
+      ]);
+      const { service, repo, coverStore } = setup({
+        filterBookIdsWithCoverSource: vi.fn((bookIds: number[], libraryIds: number[]) =>
+          Promise.resolve(bookIds.filter((bookId) => libraryIds.includes(libraryOfBook.get(bookId)!))),
+        ),
+      });
+      await runSweep(service);
+      store.get(user.id)!.brokenCoverBookIds = [1, 2];
+
+      const result = await service.cleanBrokenCovers(user, { all: true });
+
+      expect(coverStore.removeBrokenSlots).toHaveBeenCalledTimes(1);
+      expect(coverStore.removeBrokenSlots).toHaveBeenCalledWith(1);
+      expect(repo.clearCoverSource).toHaveBeenCalledWith([1]);
+      expect(result).toMatchObject({ requested: 2, cleaned: 1, skipped: 1, remaining: 1 });
+      expect(store.get(user.id)!.brokenCoverBookIds).toEqual([2]);
+    });
+
     it('ignores ids the sweep never reported', async () => {
       const { service, repo } = setup();
       await runSweep(service);
 
       const result = await service.cleanBrokenCovers(user, { bookIds: [99] });
 
-      expect(repo.filterBookIdsWithCoverSource).toHaveBeenCalledWith([], [1, 2]);
+      expect(repo.filterBookIdsWithCoverSource).toHaveBeenCalledWith([], [1]);
       expect(result).toMatchObject({ cleaned: 0, skipped: 1 });
     });
   });

@@ -102,8 +102,8 @@ async function openBook(blob: Blob, foliateDir: string, limits: BookTextLimits):
       };
     const loader = {
       entries,
-      loadText: load((entry) => entry.getData(new zip.TextWriter())),
-      loadBlob: load((entry, type: string) => entry.getData(new zip.BlobWriter(type))),
+      loadText: load(async (entry) => (await unpackEntry(entry, limits)).text()),
+      loadBlob: load((entry, type: string) => unpackEntry(entry, limits, type)),
       getSize: (name: string) => map.get(name)?.uncompressedSize ?? 0,
     };
     const { EPUB } = await importFoliate<{ EPUB: new (loader: unknown) => { init(): Promise<FoliateBook> } }>(foliateDir, 'epub.js');
@@ -120,6 +120,25 @@ async function openBook(blob: Blob, foliateDir: string, limits: BookTextLimits):
   throw new Error('not an EPUB or MOBI file');
 }
 
+async function unpackEntry(entry: ZipEntry, { maxDocumentBytes }: BookTextLimits, type?: string): Promise<Blob> {
+  const tooLarge = new BookTextError('too-large', `a file in the zip unpacks to more than ${maxDocumentBytes} bytes`);
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let unpackedBytes = 0;
+  const writer = new WritableStream<Uint8Array<ArrayBuffer>>({
+    write(chunk) {
+      unpackedBytes += chunk.length;
+      if (unpackedBytes > maxDocumentBytes) throw tooLarge;
+      chunks.push(chunk);
+    },
+  });
+  try {
+    await entry.getData(writer);
+  } catch (error) {
+    throw unpackedBytes > maxDocumentBytes ? tooLarge : error;
+  }
+  return new Blob(chunks, { type });
+}
+
 /** Checks the spine's declared sizes before any section is parsed. */
 function refuseSpinePastLimits(book: FoliateBook, limits: BookTextLimits): void {
   let total = 0;
@@ -134,15 +153,13 @@ function refuseSpinePastLimits(book: FoliateBook, limits: BookTextLimits): void 
 interface ZipEntry {
   filename: string;
   uncompressedSize: number;
-  getData(writer: unknown): Promise<unknown>;
+  getData(writer: WritableStream<Uint8Array<ArrayBuffer>>): Promise<unknown>;
 }
 
 interface ZipModule {
   configure(options: { useWebWorkers: boolean }): void;
   ZipReader: new (reader: unknown) => { getEntries(): Promise<ZipEntry[]> };
   BlobReader: new (blob: Blob) => unknown;
-  TextWriter: new () => unknown;
-  BlobWriter: new (type: string) => unknown;
 }
 
 interface MobiModule {

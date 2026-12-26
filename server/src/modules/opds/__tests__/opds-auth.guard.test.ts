@@ -1,4 +1,4 @@
-import { ExecutionContext, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { ExecutionContext, ForbiddenException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { Permission } from '@bookorbit/types';
 
@@ -129,7 +129,7 @@ describe('OpdsAuthGuard', () => {
 
   it('rejects token auth on non-image routes with Basic challenge', async () => {
     const guard = makeGuard();
-    const token = createCoverToken(1, TEST_SECRET);
+    const token = createCoverToken(FULL_USER, TEST_SECRET);
     const { context, reply } = mockContext(undefined, token, '/api/v1/opds/libraries');
     await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
     expect(reply.header).toHaveBeenCalledWith('WWW-Authenticate', 'Basic realm="bookorbit OPDS"');
@@ -137,7 +137,7 @@ describe('OpdsAuthGuard', () => {
 
   it('accepts token auth on image routes', async () => {
     const guard = makeGuard();
-    const token = createCoverToken(1, TEST_SECRET);
+    const token = createCoverToken(FULL_USER, TEST_SECRET);
     const { context, request } = mockContext(undefined, token, '/api/v1/opds/42/cover');
     const result = await guard.canActivate(context);
     expect(result).toBe(true);
@@ -146,14 +146,37 @@ describe('OpdsAuthGuard', () => {
 
   it('rejects a valid cover token for an account that cannot act, such as a shared account with no live magic link', async () => {
     const guard = makeGuard({ fullUser: null });
-    const token = createCoverToken(1, TEST_SECRET);
+    const token = createCoverToken(FULL_USER, TEST_SECRET);
     const { context } = mockContext(undefined, token, '/api/v1/opds/42/cover');
     await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
   });
 
+  it('rejects a cover token made before the account signed out everywhere, or for another account', async () => {
+    const guard = makeGuard({ fullUser: { ...FULL_USER, tokenVersion: 2 } });
+    const opens = (token: string) => guard.canActivate(mockContext(undefined, token, '/api/v1/opds/42/cover').context);
+
+    await expect(opens(createCoverToken(FULL_USER, TEST_SECRET))).rejects.toThrow('Invalid token');
+    const [, foreignSignature] = createCoverToken({ id: 2, tokenVersion: 2 }, TEST_SECRET).split('.');
+    await expect(opens(`1.${foreignSignature}`)).rejects.toThrow('Invalid token');
+    await expect(opens(createCoverToken({ id: 1, tokenVersion: 2 }, TEST_SECRET))).resolves.toBe(true);
+  });
+
+  it.each([
+    '1',
+    '1.',
+    'x.0123456789abcdef0123456789abcdef',
+    '1.0123456789ABCDEF0123456789ABCDEF',
+    '1.short',
+    '9999999999.0123456789abcdef0123456789abcdef',
+  ])('refuses the malformed cover token %s without looking anybody up', async (token) => {
+    const guard = makeGuard();
+    await expect(guard.canActivate(mockContext(undefined, token, '/api/v1/opds/42/cover').context)).rejects.toThrow('Invalid token');
+    expect(guard['authService'].findActingUser).not.toHaveBeenCalled();
+  });
+
   it('rejects a same-length tampered cover token', async () => {
     const guard = makeGuard();
-    const token = createCoverToken(1, TEST_SECRET);
+    const token = createCoverToken(FULL_USER, TEST_SECRET);
     const tamperedToken = `${token.slice(0, -1)}${token.endsWith('0') ? '1' : '0'}`;
     const { context } = mockContext(undefined, tamperedToken, '/api/v1/opds/42/cover');
     await expect(guard.canActivate(context)).rejects.toThrow(UnauthorizedException);
@@ -237,6 +260,17 @@ describe('OpdsAuthGuard', () => {
     svc.validateCredentials.mockRejectedValueOnce(new Error('database unavailable'));
     const results = await Promise.allSettled(Array.from({ length: 30 }, () => guard.canActivate(mockContext(basicHeader('reader', 'pass')).context)));
     expect(results.map((result) => result.status)).toEqual(['rejected', ...Array.from({ length: 29 }, () => 'fulfilled')]);
+  });
+
+  it('does not count a sign-in that was refused because too many password checks wait', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    const signIn = () => guard.canActivate(mockContext(basicHeader('reader', 'pass')).context);
+    svc.validateCredentials.mockRejectedValue(new ServiceUnavailableException());
+    for (let i = 0; i <= OPDS_AUTH_MAX_PAIR_FAILURES; i++) await expect(signIn()).rejects.toMatchObject({ status: 503 });
+
+    svc.validateCredentials.mockResolvedValue({ opdsUser: OPDS_USER, parentUser: PARENT_USER });
+    await expect(signIn()).resolves.toBe(true);
   });
 
   it('never blocks a reader that keeps sending valid credentials', async () => {

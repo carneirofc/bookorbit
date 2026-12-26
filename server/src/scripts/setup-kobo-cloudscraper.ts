@@ -14,6 +14,7 @@ const REQUIREMENTS_PATH = join(SERVER_ROOT, 'requirements', 'kobo-cloudscraper.t
 async function runCommand(command: string, args: string[]): Promise<void> {
   await execFile(command, args, {
     cwd: SERVER_ROOT,
+    env: process.env,
     maxBuffer: 1024 * 1024,
   });
 }
@@ -46,7 +47,17 @@ async function run(): Promise<void> {
   }
 
   await createVenv();
-  await runCommand(PYTHON_BIN, ['-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', '-r', REQUIREMENTS_PATH]);
+  await runCommand(PYTHON_BIN, [
+    '-m',
+    'pip',
+    'install',
+    '--disable-pip-version-check',
+    '--quiet',
+    '--no-deps',
+    '--require-hashes',
+    '-r',
+    REQUIREMENTS_PATH,
+  ]);
 
   if (!(await hasCloudscraper())) {
     throw new Error('Kobo cloudscraper setup completed, but cloudscraper 3.0.0 could not be imported');

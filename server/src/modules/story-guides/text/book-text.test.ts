@@ -5,6 +5,7 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { gunzipSync } from 'zlib';
 
+import { understateZipEntrySize, writeZipFixture } from '../../../common/test-utils/zip-fixture';
 import { sketchShare } from '../print/hashes';
 import { SKETCH_SIZE } from '../print/print-rules';
 import { BOOK_TEXT_LIMITS } from './book-text-limits';
@@ -163,6 +164,49 @@ describe('book text', () => {
       ['zip entries', { maxEntries: 2 }],
     ])('refuses a zip book past the limit on %s', async (_, overrides) => {
       await expect(extractBookText(epub, FOLIATE_DIR, limits(overrides))).rejects.toMatchObject({ reason: 'too-large' });
+    });
+
+    describe('on the documents that describe a zip book', () => {
+      const documents = {
+        'META-INF/container.xml':
+          '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        'book.opf':
+          '<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Small</dc:title></metadata><manifest><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/></spine></package>',
+        'one.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Once upon a time</p></body></html>',
+      };
+      let workspace: string;
+      let path: string;
+
+      beforeEach(() => {
+        workspace = mkdtempSync(join(tmpdir(), 'story-text-'));
+        path = join(workspace, 'book.epub');
+      });
+
+      afterEach(() => rmSync(workspace, { recursive: true, force: true }));
+
+      it('reads a book whose documents stay within them', async () => {
+        await writeZipFixture(path, documents);
+
+        await expect(extractBookText(path)).resolves.toMatchObject({ sections: [{ text: 'Once upon a time', error: null }] });
+      });
+
+      it.each(['META-INF/container.xml', 'book.opf'] as const)('refuses a %s that unpacks past them, whatever size it declares', async (name) => {
+        const inflated = documents[name] + ' '.repeat(BOOK_TEXT_LIMITS.maxDocumentBytes);
+        await writeZipFixture(path, { ...documents, [name]: inflated });
+        await expect(extractBookText(path)).rejects.toMatchObject({ reason: 'too-large' });
+
+        await understateZipEntrySize(path, name, documents[name].length);
+        await expect(extractBookText(path)).rejects.toMatchObject({ reason: 'too-large' });
+      });
+
+      it('reads no text from a section that unpacks past them while declaring less', async () => {
+        await writeZipFixture(path, { ...documents, 'one.xhtml': documents['one.xhtml'] + ' '.repeat(BOOK_TEXT_LIMITS.maxDocumentBytes) });
+        await understateZipEntrySize(path, 'one.xhtml', 100);
+
+        await expect(extractBookText(path)).resolves.toMatchObject({
+          sections: [{ text: '', error: expect.stringContaining('unpacks to more than') }],
+        });
+      });
     });
 
     it('refuses a MOBI past the file size limit', async () => {

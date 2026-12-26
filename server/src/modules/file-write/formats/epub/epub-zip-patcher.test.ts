@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { ERR_AMBIGUOUS_ARCHIVE } from '@zip.js/zip.js';
 import * as unzipper from 'unzipper';
 import { replaceFileAtomically } from '../shared/atomic-file-replace';
+import { fakeZipEntry } from '../../../../common/test-utils/zip-fixture';
 import { writeZipArchive, type ZipRewriteEntry } from '../shared/zip-rewrite';
 import { rewriteEpubZip } from './epub-zip-rewrite';
 import { listEntryPaths, patch, readEntry } from './epub-zip-patcher';
@@ -34,7 +35,7 @@ describe('epub-zip-patcher', () => {
 
   it('readEntry returns UTF-8 text for an existing entry', async () => {
     mockOpenFile.mockResolvedValue({
-      files: [{ path: 'OPS/content.opf', buffer: vi.fn().mockResolvedValue(Buffer.from('<package/>')) }],
+      files: [fakeZipEntry('OPS/content.opf', '<package/>')],
     } as never);
     await expect(readEntry('/path/to/book.epub', 'OPS/content.opf')).resolves.toBe('<package/>');
   });

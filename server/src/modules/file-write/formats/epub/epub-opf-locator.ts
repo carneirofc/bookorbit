@@ -1,6 +1,8 @@
 import * as unzipper from 'unzipper';
 import { XMLParser } from 'fast-xml-parser';
 
+import { CONTAINER_XML_MAX_BYTES, readZipMarkup } from '../../../../common/zip-entry-buffer';
+
 const containerParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -17,7 +19,7 @@ export async function locateOpf(filePath: string): Promise<OpfLocation> {
   const containerFile = zip.files.find((f) => f.path === 'META-INF/container.xml');
   if (!containerFile) throw new Error('Missing META-INF/container.xml');
 
-  const xml = (await containerFile.buffer()).toString('utf-8');
+  const xml = (await readZipMarkup(containerFile, CONTAINER_XML_MAX_BYTES)).toString('utf-8');
   const parsed = containerParser.parse(xml) as Record<string, unknown>;
   const container = parsed['container'] as Record<string, unknown> | undefined;
   const rootfiles = (container?.['rootfiles'] as Record<string, unknown>)?.['rootfile'];

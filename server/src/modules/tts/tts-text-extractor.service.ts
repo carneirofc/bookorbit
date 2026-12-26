@@ -6,6 +6,7 @@ import { XMLParser } from 'fast-xml-parser';
 
 import type { TtsChapterText } from '@bookorbit/types';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readContentDocument, readZipMarkup } from '../../common/zip-entry-buffer';
 import { BookReadService } from '../book/book-read.service';
 
 const MAX_CACHE_ENTRIES = 100;
@@ -28,7 +29,7 @@ export function normalizePath(p: string): string {
   return resolved.join('/');
 }
 
-// The chapter HTML is untrusted and uncapped. The `<tag ...>` + lazy-body regexes these helpers
+// The chapter HTML is untrusted. The `<tag ...>` + lazy-body regexes these helpers
 // replaced rescan to the end of the input from every unterminated opener, which is quadratic:
 // ~140 KB of `<script` blocked the event loop for seconds. Each helper below makes one forward pass.
 function openTag(name: string): RegExp {
@@ -132,7 +133,7 @@ export function htmlToBlocks(html: string): string[] {
  * "hi", and "5 &lt; 6" would lose its operator.
  */
 function blockText(chunk: string): string {
-  return load(chunk, undefined, false).root().text().replace(/\s+/g, ' ').trim();
+  return load(`<body>${chunk}`).root().text().replace(/\s+/g, ' ').trim();
 }
 
 function decodeHref(href: string): string {
@@ -192,7 +193,7 @@ export class TtsTextExtractorService {
     const containerXml = zip.files.find((f) => f.path === 'META-INF/container.xml');
     if (!containerXml) throw new NotFoundException('Invalid EPUB: missing container.xml');
 
-    const containerContent = await containerXml.buffer();
+    const containerContent = await readZipMarkup(containerXml, CONTAINER_XML_MAX_BYTES);
 
     const xmlParserWithAttrs = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text' });
     const containerParsedWithAttrs = xmlParserWithAttrs.parse(containerContent.toString()) as {
@@ -207,7 +208,7 @@ export class TtsTextExtractorService {
     const opfFile = zip.files.find((f) => f.path === opfPath);
     if (!opfFile) throw new NotFoundException('Invalid EPUB: OPF file not found');
 
-    const opfContent = await opfFile.buffer();
+    const opfContent = await readZipMarkup(opfFile, PACKAGE_DOCUMENT_MAX_BYTES);
     const opfParsed = xmlParserWithAttrs.parse(opfContent.toString()) as {
       package?: {
         manifest?: { item?: Array<{ '@_id'?: string; '@_href'?: string; '@_media-type'?: string }> | { '@_id'?: string; '@_href'?: string } };
@@ -241,7 +242,7 @@ export class TtsTextExtractorService {
     const chapterFile = zip.files.find((f) => f.path === chapterPath);
     if (!chapterFile) throw new NotFoundException(`Chapter file not found: ${chapterPath}`);
 
-    const chapterContent = await chapterFile.buffer();
+    const chapterContent = await readContentDocument(chapterFile);
     const blocks = htmlToBlocks(chapterContent.toString('utf8'));
 
     return {

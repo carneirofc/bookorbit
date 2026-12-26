@@ -26,6 +26,7 @@ import UserKindleRecipients from './components/UserKindleRecipients.vue'
 import UserPermissionsSection from './components/UserPermissionsSection.vue'
 import UserRestrictionsSection from './components/UserRestrictionsSection.vue'
 import ApiKeyManager from '@/features/api-keys/components/ApiKeyManager.vue'
+import { useGrantLimits } from './composables/useGrantLimits'
 import { useUserForm, type UserFormSection, type UserFormTarget } from './composables/useUserForm'
 
 interface LibraryOption {
@@ -104,6 +105,10 @@ const sizeClass = computed(() => (isNarrowViewport.value ? 'h-full rounded-none'
 const showSectionMenu = computed(() => !isWide.value && activeSection.value === null)
 const showBackButton = computed(() => !isWide.value && activeSection.value !== null)
 const isOwnAccount = computed(() => props.user?.id === props.currentUserId)
+const ownAccessLocked = computed(() => isEdit.value && isOwnAccount.value && props.canManageSuperuser !== true)
+const { beyondViewer, lockedExcept } = useGrantLimits()
+const lockedPermissions = lockedExcept(() => (isEdit.value ? props.user?.permissions : props.startingPermissions))
+const emailLocked = computed(() => isEdit.value && beyondViewer(props.user?.permissions ?? []).length > 0)
 const canChangeSuperuser = computed(
   () =>
     isEdit.value &&
@@ -449,9 +454,13 @@ async function handleSubmit() {
                 v-model="email"
                 type="email"
                 :required="!isEdit && !isSharedAccount"
-                class="h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+                :readonly="emailLocked"
+                class="h-9 w-full rounded-lg border border-input px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                :class="emailLocked ? 'bg-muted text-muted-foreground' : 'bg-background text-foreground'"
               />
-              <p class="settings-hint">{{ t('adminFeature.userForm.emailHint') }}</p>
+              <p class="settings-hint">
+                {{ emailLocked ? t('adminFeature.userForm.emailLockedHint') : t('adminFeature.userForm.emailHint') }}
+              </p>
             </div>
 
             <UserKindleRecipients
@@ -514,7 +523,14 @@ async function handleSubmit() {
                 <h3 class="settings-label">{{ t('adminFeature.userForm.libraryAccess') }}</h3>
                 <p class="settings-hint">{{ t('adminFeature.userForm.libraryAccessHint') }}</p>
               </div>
-              <Button v-if="libraries.length > 0" variant="outline" size="sm" type="button" class="shrink-0" @click="toggleAllLibraries">
+              <Button
+                v-if="libraries.length > 0 && !ownAccessLocked"
+                variant="outline"
+                size="sm"
+                type="button"
+                class="shrink-0"
+                @click="toggleAllLibraries"
+              >
                 {{ allLibrariesSelected ? t('adminFeature.userForm.clearAll') : t('adminFeature.userForm.selectAll') }}
               </Button>
             </div>
@@ -526,7 +542,8 @@ async function handleSubmit() {
               {{ t('adminFeature.usersPage.defaultLibraryAccess.noLibraries') }}
             </p>
             <template v-else>
-              <div class="grid gap-2 @lg:grid-cols-2">
+              <p v-if="ownAccessLocked" class="settings-hint">{{ t('adminFeature.userForm.ownAccessLockedHint') }}</p>
+              <fieldset :disabled="ownAccessLocked" class="grid gap-2 disabled:opacity-60 @lg:grid-cols-2">
                 <label
                   v-for="library in libraries"
                   :key="library.id"
@@ -543,7 +560,7 @@ async function handleSubmit() {
                     {{ t('adminFeature.userForm.libraryBookCount', { count: library.bookCount }) }}
                   </span>
                 </label>
-              </div>
+              </fieldset>
               <p v-if="selectedLibraryIds.size === 0" class="flex items-center gap-2 text-xs text-[var(--pill-warning)]">
                 <TriangleAlert :size="14" aria-hidden="true" />
                 {{ t('adminFeature.userForm.noLibrariesSelected') }}
@@ -603,25 +620,28 @@ async function handleSubmit() {
               :granted="grantedCount"
               :total="totalPermissions"
               :notes="permissionNotes"
+              :locked="lockedPermissions"
               @toggle="togglePermission"
               @preset="applyPreset"
             />
           </section>
 
-          <UserRestrictionsSection
-            v-else-if="activeSection === 'restrictions'"
-            v-model:include-tags="includeTagItems"
-            v-model:exclude-tags="excludeTagItems"
-            v-model:include-genres="includeGenreItems"
-            v-model:exclude-genres="excludeGenreItems"
-            v-model:see-own-requested-books="seeOwnRequestedBooks"
-            :is-edit="isEdit"
-            :is-superuser-target="isSuperuserTarget"
-            :selected="selectedPermissionNames"
-            :content-filters-enabled="contentFiltersEnabled"
-            @toggle="togglePermission"
-            @update:content-filters-enabled="setContentFiltersEnabled"
-          />
+          <fieldset v-else-if="activeSection === 'restrictions'" :disabled="ownAccessLocked" class="space-y-3 disabled:opacity-60">
+            <p v-if="ownAccessLocked" class="settings-hint">{{ t('adminFeature.userForm.ownAccessLockedHint') }}</p>
+            <UserRestrictionsSection
+              v-model:include-tags="includeTagItems"
+              v-model:exclude-tags="excludeTagItems"
+              v-model:include-genres="includeGenreItems"
+              v-model:exclude-genres="excludeGenreItems"
+              v-model:see-own-requested-books="seeOwnRequestedBooks"
+              :is-edit="isEdit"
+              :is-superuser-target="isSuperuserTarget"
+              :selected="selectedPermissionNames"
+              :content-filters-enabled="contentFiltersEnabled"
+              @toggle="togglePermission"
+              @update:content-filters-enabled="setContentFiltersEnabled"
+            />
+          </fieldset>
 
           <section v-else-if="activeSection === 'apiKeys' && showApiKeys && user?.id" class="space-y-4">
             <div>

@@ -186,6 +186,11 @@ const bulkRunItems: { name: string; run: (ctx: Context, id: number) => Promise<u
   { name: 'embed audiobook cover', run: ({ service }, id) => service.embedAudioCoverBulkItem(id, user) },
 ];
 
+function hideEveryBookBehindFilters(ctx: Context) {
+  ctx.bookRepo.checkBookPassesContentFilters.mockResolvedValue(false);
+  ctx.bookRepo.findLibraryIdsByBookIds.mockReturnValue([]);
+}
+
 function expectNoWrites(ctx: Context) {
   for (const mock of [
     ctx.bookRepo.withTransaction,
@@ -231,6 +236,13 @@ describe('library roles for book metadata writes', () => {
     expectNoWrites(ctx);
   });
 
+  it.each(singleWrites)('answers not found for a book hidden from an editor before $name has side effects', async ({ run }) => {
+    const ctx = await context('editor');
+    hideEveryBookBehindFilters(ctx);
+    await expect(run(ctx, user)).rejects.toThrow(NotFoundException);
+    expectNoWrites(ctx);
+  });
+
   it.each([
     { role: 'viewer' as const, ids: [1], rating: 4 },
     { role: 'editor' as const, ids: [1], rating: null },
@@ -260,6 +272,13 @@ describe('library roles for book metadata writes', () => {
   it.each(bulkRunItems)('passes over a viewer-only book in a bulk $name run without writing', async ({ run }) => {
     const ctx = await context();
     await expect(run(ctx, 1)).resolves.toEqual(expect.objectContaining({ status: 'skipped', code: 'no-access' }));
+    expectNoWrites(ctx);
+  });
+
+  it.each(bulkRunItems)('passes over a hidden book in a bulk $name run as if it did not exist', async ({ run }) => {
+    const ctx = await context('editor');
+    hideEveryBookBehindFilters(ctx);
+    await expect(run(ctx, 1)).resolves.toEqual(expect.objectContaining({ status: 'skipped', code: 'not-found' }));
     expectNoWrites(ctx);
   });
 

@@ -57,6 +57,9 @@ describe('describeUploadFailure', () => {
     expect(render(describeUploadFailure(server({ status: 507, errorCode: UploadErrorCode.StorageFull, message: 'no space' })))).toBe(
       'The server is out of storage space',
     )
+    expect(render(describeUploadFailure(server({ status: 429, errorCode: UploadErrorCode.TooManyOpen, message: 'too many' })))).toBe(
+      'You have too many unfinished uploads. Finish or cancel one, or try again in an hour.',
+    )
   })
 
   it('treats an uncoded 413 from BookOrbit as its own limit', () => {
@@ -89,6 +92,7 @@ describe('describeUploadFailure', () => {
       { kind: 'network' },
       server({ status: 413, errorCode: UploadErrorCode.TooLarge }),
       server({ status: 507, errorCode: UploadErrorCode.StorageFull }),
+      server({ status: 429, errorCode: UploadErrorCode.TooManyOpen }),
       server({ status: 413, fromBookOrbit: false }),
       server({ status: 418 }),
     ]

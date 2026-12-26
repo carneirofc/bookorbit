@@ -4,6 +4,7 @@ import { join } from 'path';
 import { promisify } from 'util';
 
 import { providerRequestKey, recordProviderRequest, recordProviderRequestError } from '../../../../common/provider-cache/provider-call-context';
+import { networkToolEnv } from '../../../../common/utils/child-process-env';
 
 const execFile = promisify(execFileCallback);
 
@@ -177,6 +178,7 @@ async function runCloudscraper(url: string, options: KoboCloudscraperFetchOption
   for (const pythonPath of getPythonCandidates(options.pythonPath)) {
     try {
       const output = await execFile(pythonPath, ['-c', CLOUDSCRAPER_SCRIPT, payload], {
+        env: networkToolEnv(),
         maxBuffer: MAX_STDOUT_BYTES,
         signal: options.signal,
         timeout: options.timeoutMs,

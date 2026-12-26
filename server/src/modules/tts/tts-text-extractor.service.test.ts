@@ -153,7 +153,7 @@ describe('htmlToBlocks script, style and body handling', () => {
   });
 });
 
-// Chapter HTML comes from the EPUB and is not size-capped. Each of these inputs made a regex rescan
+// Chapter HTML comes from the EPUB and can hold 150,000 tags. Each of these inputs made a regex rescan
 // to the end of the string from every opener (quadratic). Growth is asserted instead of an absolute
 // time because the absolute time depends on the runner: quadratic growth is 16x for a 4x input,
 // linear is 4x, so the bound sits between them with room for timer noise.
@@ -184,6 +184,13 @@ describe('htmlToBlocks on adversarial input', () => {
     const baseline = bestTimeMs(unit.repeat(BASE_REPEATS));
     const grown = bestTimeMs(unit.repeat(BASE_REPEATS * INPUT_GROWTH));
     expect(grown / Math.max(baseline, MIN_BASELINE_MS)).toBeLessThan(MAX_TIME_GROWTH);
+  });
+
+  it('reads one long paragraph with a tag around every word as fast as the same words in short ones', () => {
+    const paragraph = (words: number) => `<p>${'<span>a</span>'.repeat(words)}</p>`;
+    const short = bestTimeMs(paragraph(100).repeat(700));
+    const long = bestTimeMs(paragraph(70_000));
+    expect(long / Math.max(short, MIN_BASELINE_MS)).toBeLessThan(3);
   });
 
   it('still returns the text before an unterminated tail', () => {

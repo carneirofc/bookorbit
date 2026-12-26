@@ -5,7 +5,16 @@ import { AuthSessionRepository } from './auth-session.repository';
 
 const now = new Date('2026-09-12T12:00:00Z');
 const expiresAt = new Date(now.getTime() + 60_000);
-const session = { id: 7, userId: 2, tokenVersion: 3, authenticationMethod: 'password', clientKind: 'native', revokedAt: null, expiresAt };
+const session = {
+  id: 7,
+  userId: 2,
+  tokenVersion: 3,
+  authenticationMethod: 'password',
+  clientKind: 'native',
+  createdAt: new Date(now.getTime() - 3_600_000),
+  revokedAt: null,
+  expiresAt,
+};
 const token = {
   id: 10,
   sessionId: 7,
@@ -144,6 +153,28 @@ describe('AuthSessionRepository refresh transactions', () => {
     const { repository, writes } = await fixture(options);
     expect(await repository.exchange(params)).toBeNull();
     expect(writes).toEqual([]);
+  });
+
+  it('gives a session near its maximum age only the time it has left', async () => {
+    const { repository, writes } = await fixture();
+    const until = new Date(now.getTime() + 10_000);
+    const result = await repository.exchange({ ...params, maxAgeMs: 3_610_000 });
+    expect(result).toMatchObject({ session: { expiresAt: until }, refresh: { expiresAt: until } });
+    expect(writes).toContainEqual({ table: schema.refreshTokens, value: expect.objectContaining({ tokenHash: 'next', expiresAt: until }) });
+    expect(writes).toContainEqual({ table: schema.authSessions, value: { expiresAt: until } });
+    expect(writes).toContainEqual({ table: schema.oidcSessions, value: { expiresAt: until } });
+  });
+
+  it('refuses a session that has reached its maximum age, although it was used until now', async () => {
+    const { repository, writes } = await fixture();
+    expect(await repository.exchange({ ...params, maxAgeMs: 3_600_000 })).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
+  it('keeps extending a session far below its maximum age', async () => {
+    const { repository, writes } = await fixture();
+    await repository.exchange({ ...params, maxAgeMs: 30 * 86_400_000 });
+    expect(writes).toContainEqual({ table: schema.authSessions, value: { expiresAt } });
   });
 
   it('cannot recover through a successor explicitly revoked after rotation', async () => {

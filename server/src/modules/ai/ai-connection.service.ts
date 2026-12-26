@@ -3,6 +3,7 @@ import {
   AI_HEADER_MAX_COUNT,
   AI_RESERVED_HEADER_NAMES,
   isAiApiType,
+  isSameUrlOrigin,
   type AiApiType,
   type AiConnection,
   type AiConnectionHeaderInput,
@@ -152,7 +153,8 @@ export class AiConnectionService implements OnApplicationBootstrap {
         fields.push('baseUrl');
       }
     }
-    if (request.key === null || request.key === '') {
+    const movesHost = values.baseUrl !== undefined && !isSameUrlOrigin(values.baseUrl, current.baseUrl);
+    if (request.key === null || request.key === '' || (movesHost && request.key === undefined)) {
       if (current.keyEncrypted) {
         values.keyEncrypted = null;
         values.keyHint = null;
@@ -165,9 +167,10 @@ export class AiConnectionService implements OnApplicationBootstrap {
       keyChange = 'replaced';
       fields.push('key');
     }
-    if (request.headers !== undefined) {
-      const stored = request.headers.some((header) => header.value === undefined) ? this.storedHeaders(current) : [];
-      const headers = this.mergeHeaders(request.headers, stored);
+    const requestedHeaders = request.headers ?? (movesHost && current.headersEncrypted ? [] : undefined);
+    if (requestedHeaders !== undefined) {
+      const stored = !movesHost && requestedHeaders.some((header) => header.value === undefined) ? this.storedHeaders(current) : [];
+      const headers = this.mergeHeaders(requestedHeaders, stored);
       values.headers = headers.map((header): AiStoredHeader => ({ name: header.name, hint: AiSecretsService.hint(header.value) || null }));
       values.headersEncrypted = this.secrets.sealHeaders(headers);
       fields.push('headers');
@@ -251,18 +254,19 @@ export class AiConnectionService implements OnApplicationBootstrap {
 
   /**
    * An unsaved connection from the dialog. Editing a saved one sends no key or header value it did
-   * not change, so those come from the saved row.
+   * not change, so those come from the saved row, as long as they go to the host they were saved for.
    */
   async resolveDraft(request: CreateAiConnectionRequest & { connectionId?: number }): Promise<ResolvedAiConnection> {
     const saved = request.connectionId !== undefined ? await this.getRow(request.connectionId) : null;
-    const savedResolved = saved ? await this.resolveRow(saved).catch(() => null) : null;
+    const baseUrl = normaliseAiBaseUrl(request.baseUrl, request.apiType);
+    const savedResolved = saved && isSameUrlOrigin(baseUrl, saved.baseUrl) ? await this.resolveRow(saved).catch(() => null) : null;
     const key = request.key === undefined ? (savedResolved?.key ?? null) : request.key || null;
     const headers = this.mergeHeaders(request.headers ?? [], savedResolved?.headers ?? [], { requireEncryption: false });
     return {
       id: saved?.id ?? null,
       name: request.name,
       apiType: request.apiType,
-      baseUrl: normaliseAiBaseUrl(request.baseUrl, request.apiType),
+      baseUrl,
       key,
       headers,
       networkProfile: request.networkProfile ?? null,

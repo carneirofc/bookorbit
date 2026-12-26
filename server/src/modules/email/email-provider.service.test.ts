@@ -158,6 +158,32 @@ describe('EmailProviderService', () => {
       expect(repo.update).toHaveBeenCalledWith(10, 1, expect.objectContaining({ tlsRejectUnauthorized: false }));
     });
 
+    it('keeps the saved password from following the server to another host', async () => {
+      await expect(service.update(10, { host: 'smtp.elsewhere.example' }, mockUser)).rejects.toMatchObject({
+        response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+      });
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it('moves the server when its password is entered again or removed', async () => {
+      await service.update(10, { host: 'smtp.elsewhere.example', password: 'entered-again' }, mockUser);
+      await service.update(10, { host: 'smtp.elsewhere.example', password: '' }, mockUser);
+
+      expect(repo.update).toHaveBeenCalledWith(10, 1, expect.objectContaining({ host: 'smtp.elsewhere.example', passwordEnc: 'encrypted' }));
+      expect(repo.update).toHaveBeenCalledWith(10, 1, expect.objectContaining({ host: 'smtp.elsewhere.example', passwordEnc: null }));
+    });
+
+    it('moves a server without a saved password', async () => {
+      (repo.findById as vi.Mock).mockResolvedValue([{ ...mockProvider, passwordEnc: null }]);
+      await service.update(10, { host: 'smtp.elsewhere.example' }, mockUser);
+      expect(repo.update).toHaveBeenCalledWith(10, 1, { host: 'smtp.elsewhere.example' });
+    });
+
+    it('keeps the saved password when only the port or the spelling of the host changes', async () => {
+      await service.update(10, { host: 'SMTP.test.com', port: 465, ssl: true }, mockUser);
+      expect(repo.update).toHaveBeenCalledWith(10, 1, { host: 'SMTP.test.com', port: 465, ssl: true });
+    });
+
     it('should throw NotFoundException if update fails', async () => {
       (repo.update as vi.Mock).mockResolvedValue([]);
       await expect(service.update(10, {}, mockUser)).rejects.toThrow(NotFoundException);

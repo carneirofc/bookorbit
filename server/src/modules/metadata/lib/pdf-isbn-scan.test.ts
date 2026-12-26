@@ -5,6 +5,7 @@ vi.mock('child_process', () => ({
 }));
 
 import { execFile } from 'child_process';
+import { localToolEnv } from '../../../common/utils/child-process-env';
 import { readPdfIsbnHits } from './pdf-isbn-scan';
 
 const mockExecFile = execFile as MockedFunction<typeof execFile>;
@@ -54,7 +55,7 @@ describe('readPdfIsbnHits', () => {
   it('bounds pdftotext with a timeout and an output cap', async () => {
     answerPages(() => '');
     await readPdfIsbnHits('/books/book.pdf', 5);
-    expect(mockExecFile.mock.calls[0][2]).toEqual({ timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
+    expect(mockExecFile.mock.calls[0][2]).toEqual({ env: localToolEnv(), timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
   });
 
   it('returns null when pdftotext fails', async () => {

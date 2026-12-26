@@ -1,12 +1,14 @@
 import { Body, Controller, Delete, Get, HttpCode, Param, ParseIntPipe, Post, Put } from '@nestjs/common';
 
 import { Permission } from '@bookorbit/types';
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { AddTtsProviderDto, ReorderTtsProvidersDto, UpdateTtsProviderDto } from './dto/tts-admin.dto';
 import { TtsAdminService } from './tts-admin.service';
 
 @Controller('tts/admin')
 @RequirePermission(Permission.ManageAppSettings)
+@InteractiveOnly()
 export class TtsAdminController {
   constructor(private readonly adminService: TtsAdminService) {}
 

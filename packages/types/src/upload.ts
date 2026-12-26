@@ -34,6 +34,7 @@ export const UploadErrorCode = {
   Duplicate: "UPLOAD_DUPLICATE",
   DestinationConflict: "UPLOAD_DESTINATION_CONFLICT",
   StorageFull: "UPLOAD_STORAGE_FULL",
+  TooManyOpen: "UPLOAD_TOO_MANY_OPEN",
   InvalidTarget: "UPLOAD_TARGET_INVALID",
   OffsetMismatch: "UPLOAD_OFFSET_MISMATCH",
   ChecksumMismatch: "UPLOAD_CHECKSUM_MISMATCH",

@@ -128,6 +128,19 @@ describe('validateEnv', () => {
     ).toThrow('OIDC_ALLOW_LOCAL_ISSUERS must be one of true/false/1/0/yes/no/on/off');
   });
 
+  it('accepts an unset, blank or complete AUTH_SESSION_MAX_AGE', () => {
+    expect(() => validateEnv(BASE_ENV)).not.toThrow();
+    for (const AUTH_SESSION_MAX_AGE of ['', ' ', '30d', ' 12h ', '90m', '3600s']) {
+      expect(() => validateEnv({ ...BASE_ENV, AUTH_SESSION_MAX_AGE })).not.toThrow();
+    }
+  });
+
+  it('refuses an AUTH_SESSION_MAX_AGE that would sign everybody out or be ignored', () => {
+    for (const AUTH_SESSION_MAX_AGE of ['30', '0d', '-1d', '1.5d', '30 days', 'never']) {
+      expect(() => validateEnv({ ...BASE_ENV, AUTH_SESSION_MAX_AGE }), AUTH_SESSION_MAX_AGE).toThrow('AUTH_SESSION_MAX_AGE');
+    }
+  });
+
   it('accepts boolean-like values for DISABLE_LOCAL_AUTH', () => {
     for (const DISABLE_LOCAL_AUTH of ['true', 'false', '1', '0', 'yes', 'no', 'on', 'off']) {
       expect(() => validateEnv({ ...BASE_ENV, DISABLE_LOCAL_AUTH })).not.toThrow();

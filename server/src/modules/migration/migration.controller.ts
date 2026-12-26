@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPip
 import type { FastifyReply } from 'fastify';
 import { Permission } from '@bookorbit/types';
 
+import { InteractiveOnly } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import type { RequestUser } from '../../common/types/request-user';
@@ -46,6 +47,7 @@ export class MigrationController {
   }
 
   @Post('sources')
+  @InteractiveOnly()
   createSource(@Body() dto: CreateMigrationSourceDto, @CurrentUser() user: RequestUser) {
     return this.sourceService.createSource(dto, user.id);
   }

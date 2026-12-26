@@ -105,8 +105,9 @@ export class ReadAloudService {
 
   async capability(bookId: number, user: RequestUser): Promise<ReadAloudCapability> {
     const book = await this.books.getDetail(bookId, user);
-    const [library, placement, readAlongs, health] = await Promise.all([
+    const [library, editable, placement, readAlongs, health] = await Promise.all([
       this.libraries.findOne(book.libraryId),
+      this.canEditLibrary(user, book.libraryId),
       this.jobs.findBookPlacement(bookId),
       this.jobs.findReadAlongFiles(bookId),
       this.worker.lastKnownHealthState(),
@@ -117,6 +118,7 @@ export class ReadAloudService {
     const latest = active ?? (await this.jobs.findLatestFinishedForViewer(bookId, user));
     const mounted = health.state === 'ok' && placement ? await this.isMounted(placement.folderPath, health.health.libraryRoots) : false;
     const reason = this.eligibility({
+      editable,
       readOnly: libraryFilePolicy.isReadOnly(book.libraryId, library.readOnly),
       health,
       mounted,
@@ -162,8 +164,9 @@ export class ReadAloudService {
   async queueBatchItem(bookId: number, jobId: string, options: ReadAloudBatchOptions, user: RequestUser): Promise<string | null> {
     const book = await this.books.getDetail(bookId, user);
     if (await this.jobs.findById(jobId)) return null;
-    const [library, placement, existing, health, active] = await Promise.all([
+    const [library, editable, placement, existing, health, active] = await Promise.all([
       this.libraries.findOne(book.libraryId),
+      this.canEditLibrary(user, book.libraryId),
       this.jobs.findBookPlacement(bookId),
       this.jobs.findReadAlongFiles(bookId),
       this.worker.healthState(),
@@ -175,6 +178,7 @@ export class ReadAloudService {
     const epubs = this.epubCandidates(book);
     const audio = this.audioCandidates(book);
     const reason = this.eligibility({
+      editable,
       readOnly: libraryFilePolicy.isReadOnly(book.libraryId, library.readOnly),
       health,
       mounted: health.state === 'ok' && !!placement && (await this.isMounted(placement.folderPath, health.health.libraryRoots)),
@@ -214,6 +218,7 @@ export class ReadAloudService {
 
   private async createForBook(book: BookDetail, dto: CreateReadAloudJobDto, user: RequestUser, batchJobId?: string): Promise<ReadAloudJobRow> {
     const bookId = book.id;
+    await this.libraries.verifyAccessLevel(user, book.libraryId, 'editor');
     const [library, placement, health] = await Promise.all([
       this.libraries.findOne(book.libraryId),
       this.jobs.findBookPlacement(bookId),
@@ -450,7 +455,7 @@ export class ReadAloudService {
 
   /**
    * Re-checks everything a long-queued job depends on, as of now: the requester still exists and
-   * may generate, can still reach the book, and the sources are the files that were chosen.
+   * may generate, can still edit the book, and the sources are the files that were chosen.
    */
   async resolveProcessingContext(row: ReadAloudJobRow): Promise<ReadAloudProcessingContext> {
     const user = row.requestedByUserId == null ? null : await this.users.findByIdWithPermissions(row.requestedByUserId);
@@ -458,10 +463,10 @@ export class ReadAloudService {
     if (!user.isSuperuser && !user.permissions.includes(Permission.LibraryGenerateReadAloud)) {
       throw new ReadAloudJobError('source_missing', 'The requesting account no longer has read-aloud permission');
     }
-    await this.books.verifyBookAccess(row.bookId, user).catch((error: unknown) => {
+    await this.books.verifyBookAccess(row.bookId, user, 'editor').catch((error: unknown) => {
       // A denial is permanent for this job; an HTTP exception would otherwise read as a retryable unknown failure.
       if (error instanceof NotFoundException || error instanceof ForbiddenException) {
-        throw new ReadAloudJobError('source_missing', 'The requesting account can no longer reach this book');
+        throw new ReadAloudJobError('source_missing', 'The requesting account can no longer edit this book');
       }
       throw error;
     });
@@ -550,7 +555,12 @@ export class ReadAloudService {
     }
   }
 
+  private async canEditLibrary(user: RequestUser, libraryId: number): Promise<boolean> {
+    return (await this.libraries.findEditableLibraryIds(user)).includes(libraryId);
+  }
+
   private eligibility(state: {
+    editable: boolean;
     readOnly: boolean;
     health: WorkerHealthState;
     mounted: boolean;
@@ -563,6 +573,7 @@ export class ReadAloudService {
     hasActiveJob: boolean;
   }): ReadAloudEligibilityReason | null {
     if (state.health.state === 'not_configured') return 'worker_not_configured';
+    if (!state.editable) return 'library_not_editable';
     if (state.singleFileLibrary) return 'single_file_library';
     if (!state.hasAudio) return 'no_audiobook';
     if (state.readOnly) return 'library_read_only';

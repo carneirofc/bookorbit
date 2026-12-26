@@ -1,4 +1,4 @@
-import { load } from 'cheerio';
+import { loadXmlMarkup } from '../../../../common/utils/xml-markup.utils';
 
 import type { EpubCoverImage } from './epub-cover-image';
 
@@ -7,7 +7,7 @@ function localName(name: string): string {
 }
 
 function coverDocumentImages(xml: string) {
-  const $ = load(xml, { xml: { withStartIndices: true } });
+  const $ = loadXmlMarkup(xml, { withStartIndices: true });
   return $('*')
     .toArray()
     .flatMap((node) => {

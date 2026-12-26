@@ -1,5 +1,6 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 
+import { AddressTurns } from '../../common/utils/address-turns';
 import { clientAddressKey } from '../../common/utils/client-address.utils';
 
 const WINDOW_MS = 60_000;
@@ -19,7 +20,7 @@ interface FailureWindow {
  * by incrementing, and a successful request must not count.
  */
 @Injectable()
-export class ApiKeyFailureLimiter {
+export class ApiKeyFailureLimiter extends AddressTurns {
   private readonly windows = new Map<string, FailureWindow>();
 
   assertNotBlocked(address: string | null): void {

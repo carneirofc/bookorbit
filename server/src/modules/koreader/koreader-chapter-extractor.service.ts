@@ -5,6 +5,7 @@ import { XMLParser } from 'fast-xml-parser';
 import type { EpubTocItem } from '@bookorbit/types';
 import { parseEpubNavigation } from '../../common/utils/epub-xhtml.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../common/zip-entry-buffer';
 import { KoreaderRepository } from './koreader.repository';
 
 const EXTRACT_EVENT = 'koreader.chapter_extract';
@@ -134,7 +135,7 @@ export class KoreaderChapterExtractorService {
 
     const containerEntry = findInZip(zip.files, 'META-INF/container.xml');
     if (!containerEntry) throw new Error('Missing META-INF/container.xml');
-    const containerDoc = xmlParser.parse(await containerEntry.buffer()) as Record<string, unknown>;
+    const containerDoc = xmlParser.parse(await readZipMarkup(containerEntry, CONTAINER_XML_MAX_BYTES)) as Record<string, unknown>;
 
     const container = containerDoc['container'] as Record<string, unknown>;
     const rootfiles = (container?.rootfiles as Record<string, unknown>)?.rootfile;
@@ -146,7 +147,7 @@ export class KoreaderChapterExtractorService {
 
     const opfEntry = findInZip(zip.files, opfPath);
     if (!opfEntry) throw new Error(`OPF not found: ${opfPath}`);
-    const opfDoc = xmlParser.parse(await opfEntry.buffer()) as Record<string, unknown>;
+    const opfDoc = xmlParser.parse(await readZipMarkup(opfEntry, PACKAGE_DOCUMENT_MAX_BYTES)) as Record<string, unknown>;
     const pkg = (opfDoc['package'] ?? opfDoc) as Record<string, unknown>;
     const manifestEl = pkg['manifest'] as Record<string, unknown> | undefined;
     const spineEl = pkg['spine'] as Record<string, unknown> | undefined;
@@ -190,7 +191,7 @@ export class KoreaderChapterExtractorService {
         const navEntry = findInZip(zip.files, navItem.href);
         if (navEntry) {
           const navDir = navItem.href.includes('/') ? navItem.href.slice(0, navItem.href.lastIndexOf('/') + 1) : rootPath;
-          const items = parseEpubNavigation(await navEntry.buffer(), (href) => {
+          const items = parseEpubNavigation(await readZipMarkup(navEntry, PACKAGE_DOCUMENT_MAX_BYTES), (href) => {
             if (!/^[a-z][a-z\d+.-]*:/i.test(href)) return resolveHref(href, navDir);
           });
           if (items) this.addNavTitles(items, tocMap);
@@ -206,7 +207,7 @@ export class KoreaderChapterExtractorService {
         try {
           const ncxEntry = findInZip(zip.files, ncxItem.href);
           if (ncxEntry) {
-            const ncxDoc = xmlParser.parse(await ncxEntry.buffer()) as Record<string, unknown>;
+            const ncxDoc = xmlParser.parse(await readZipMarkup(ncxEntry, PACKAGE_DOCUMENT_MAX_BYTES)) as Record<string, unknown>;
             const ncxDir = ncxItem.href.includes('/') ? ncxItem.href.slice(0, ncxItem.href.lastIndexOf('/') + 1) : rootPath;
             const ncx = (ncxDoc['ncx'] ?? ncxDoc) as Record<string, unknown>;
             const navMap = ncx['navMap'] as Record<string, unknown> | undefined;

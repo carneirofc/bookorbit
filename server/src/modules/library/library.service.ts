@@ -3,7 +3,15 @@ import { isDeepStrictEqual } from 'node:util';
 import { RegexMetadataService } from '../metadata/regex/regex-metadata.service';
 import { RegexMetadataPreviewDto, RegexMetadataValidationDto } from './dto/regex-metadata.dto';
 import { ReadingAttemptEventsService } from '../user-book-status/reading-attempt-events.service';
-import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { readdir, rm, stat } from 'fs/promises';
 import { join } from 'path';
@@ -20,7 +28,7 @@ import type {
 import { LibraryOperationGate } from '../../common/services/library-operation-gate.service';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { normalizeIconValue } from '../../common/utils/icon-value.utils';
-import { LibraryScopeService, type LibraryScopeSubject } from '../../common/library-scope/library-scope.service';
+import { EDITOR_LEVELS, LibraryScopeService, meetsAccessLevel, type LibraryScopeSubject } from '../../common/library-scope/library-scope.service';
 import { apiKeyCredentialOf, type RequestUser } from '../../common/types/request-user';
 import type { LibraryFolder } from '../../db/schema/libraries';
 import { AchievementEventsService, ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED } from '../achievement/achievement-events.service';
@@ -119,6 +127,12 @@ export class LibraryService {
     return new Set(rows.map(({ id }) => id));
   }
 
+  async findUserIdsWithEditorAccess(libraryId: number, userIds: number[]): Promise<Set<number>> {
+    if (userIds.length === 0) return new Set();
+    const rows = await this.libraryRepo.findUserIdsWithAccess(libraryId, userIds, EDITOR_LEVELS);
+    return new Set(rows.map(({ id }) => id));
+  }
+
   async findAccessibleLibraryIds(user: RequestUser): Promise<number[]> {
     return this.libraryScope.visibleIds(user);
   }
@@ -164,6 +178,12 @@ export class LibraryService {
   async previewRegexMetadata(dto: RegexMetadataPreviewDto) {
     await this.assertRegexMetadataLibrary(dto.libraryId);
     return this.regexMetadata.preview(dto.config, dto.relativePath);
+  }
+
+  async createFor(dto: CreateLibraryDto, creator: RequestUser) {
+    const library = await this.create(dto);
+    if (!creator.isSuperuser) await this.libraryRepo.grantAccess(library.id, creator.id, 'owner');
+    return library;
   }
 
   async create(dto: CreateLibraryDto) {
@@ -496,16 +516,25 @@ export class LibraryService {
     return this.libraryRepo.getAccessWithUsers(libraryId);
   }
 
-  async grantAccess(libraryId: number, dto: GrantLibraryAccessDto) {
+  async grantAccess(libraryId: number, dto: GrantLibraryAccessDto, requester: RequestUser) {
     await this.assertLibraryAvailable(libraryId);
+    await this.assertNotRaisingOwnAccess(requester, libraryId, dto.userId, dto.accessLevel);
     const result = await this.libraryRepo.grantAccess(libraryId, dto.userId, dto.accessLevel);
     this.achievementEvents.emit(ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED, { userId: dto.userId, libraryId });
     return result;
   }
 
-  async updateAccess(libraryId: number, userId: number, accessLevel: AccessLevel) {
+  async updateAccess(libraryId: number, userId: number, accessLevel: AccessLevel, requester: RequestUser) {
     await this.assertLibraryAvailable(libraryId);
+    await this.assertNotRaisingOwnAccess(requester, libraryId, userId, accessLevel);
     return this.libraryRepo.updateAccess(libraryId, userId, accessLevel);
+  }
+
+  private async assertNotRaisingOwnAccess(requester: RequestUser, libraryId: number, targetUserId: number, accessLevel: AccessLevel): Promise<void> {
+    if (requester.isSuperuser || targetUserId !== requester.id) return;
+    if (!meetsAccessLevel(await this.libraryScope.levelFor(requester, libraryId), accessLevel)) {
+      throw new ForbiddenException('Only administrators can raise their own library access');
+    }
   }
 
   async revokeAccess(libraryId: number, userId: number) {

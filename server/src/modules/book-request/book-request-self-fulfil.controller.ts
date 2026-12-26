@@ -29,6 +29,7 @@ import { SearchBookRequestReleasesDto } from './dto/search-book-request-releases
  * Fulfilling your own request without an approver in the loop. Every route here has an identical
  * twin under `admin/book-requests`; the difference is who may call it and on which rows, which
  * `assertCanFulfil` answers per request rather than the guard answering once for all of them.
+ * Routes that send files towards the library ask `assertCanFile`, which also checks that library.
  *
  * Its own path rather than a segment under `book-requests`, for the reason the automation
  * controller has one: `book-requests/:id` would match `book-requests/download-clients` first and
@@ -107,7 +108,7 @@ export class BookRequestSelfFulfilController {
     description: 'Sent their own book request to a download client',
   })
   async grab(@Param('id', ParseIntPipe) id: number, @Body() dto: GrabBookRequestDto, @CurrentUser() user: RequestUser) {
-    await this.service.assertCanFulfil(id, user);
+    await this.service.assertCanFile(id, user);
     return this.fulfillment.grab(id, dto, user);
   }
 
@@ -115,7 +116,7 @@ export class BookRequestSelfFulfilController {
   @RouteConfig({ bodyLimit: UPLOAD_PLAN_BODY_LIMIT_BYTES })
   @HttpCode(HttpStatus.OK)
   async planUpload(@Param('id', ParseIntPipe) id: number, @Body() dto: PlanBookRequestUploadDto, @CurrentUser() user: RequestUser) {
-    await this.service.assertCanFulfil(id, user);
+    await this.service.assertCanFile(id, user);
     return this.uploads.plan(id, dto.files);
   }
 
@@ -129,7 +130,7 @@ export class BookRequestSelfFulfilController {
     description: 'Started uploading the files of their own book request',
   })
   async startUpload(@Param('id', ParseIntPipe) id: number, @Body() dto: StartBookRequestUploadDto, @CurrentUser() user: RequestUser) {
-    await this.service.assertCanFulfil(id, user);
+    await this.service.assertCanFile(id, user);
     const upload = await this.uploads.start(id, dto.files, dto.holdForReview === true, user);
     return { request: await this.service.getOne(id, user), upload };
   }
@@ -182,7 +183,7 @@ export class BookRequestSelfFulfilController {
     description: 'Filed their own held book request import',
   })
   async forceFile(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: RequestUser) {
-    await this.service.assertCanFulfil(id, user);
+    await this.service.assertCanFile(id, user);
     await this.verification.fileHeldImport(id, user);
     return this.service.getOne(id, user);
   }
@@ -221,7 +222,7 @@ export class BookRequestSelfFulfilController {
     @Body() dto: SelectReleaseUnitDto,
     @CurrentUser() user: RequestUser,
   ) {
-    await this.service.assertCanFulfil(id, user);
+    await this.service.assertCanFile(id, user);
     return this.imports.importChosenUnit(id, downloadId, dto.unitIndex);
   }
 }

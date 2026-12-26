@@ -10,7 +10,7 @@ const BASE_PROVIDER: TtsDbProvider = {
   type: 'openai-compatible',
   enabled: true,
   baseUrl: 'http://localhost:8000/v1',
-  apiKey: null,
+  hasApiKey: false,
   defaultModel: 'kokoro',
   displayOrder: 0,
   staticVoices: null,

@@ -45,4 +45,10 @@ describe('resolveClientAddress', () => {
     }
     await app.close();
   });
+
+  it('names the visitor behind the tunnel and its proxy, not either of them or an address the visitor wrote', () => {
+    const headers = { 'x-forwarded-for': '10.0.0.1, 198.51.100.77, 203.0.113.9, 10.0.0.3' };
+    expect(resolveClientAddress('10.0.0.2', headers, '10.0.0.0/8')).toBe('203.0.113.9');
+    expect(resolveClientAddress('10.0.0.2', headers, parseTrustProxy(undefined))).toBe('203.0.113.9');
+  });
 });

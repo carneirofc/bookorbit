@@ -152,8 +152,9 @@ describe('AppSettingsController', () => {
 
     it('setDefaultLibraryAccess delegates to service', async () => {
       service.setDefaultLibraryAccess.mockResolvedValue({ libraryIds: [3] });
-      const result = await controller.setDefaultLibraryAccess({ libraryIds: [3] });
-      expect(service.setDefaultLibraryAccess).toHaveBeenCalledWith({ libraryIds: [3] });
+      const requester = { id: 7, isSuperuser: false } as RequestUser;
+      const result = await controller.setDefaultLibraryAccess({ libraryIds: [3] }, requester);
+      expect(service.setDefaultLibraryAccess).toHaveBeenCalledWith({ libraryIds: [3] }, requester);
       expect(result).toEqual({ libraryIds: [3] });
     });
   });

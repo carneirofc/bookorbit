@@ -12,6 +12,7 @@ function resetEnv(): void {
   delete process.env.APP_VERSION;
   delete process.env.OIDC_ALLOW_LOCAL_ISSUERS;
   delete process.env.SWAGGER_ENABLED;
+  delete process.env.DISABLE_PLUGIN_UPLOAD;
   delete process.env.KOBO_CLOUDSCRAPER_PYTHON;
   delete process.env.KOREADER_PLUGIN_PATH;
   delete process.env.METADATA_PROVIDER_DIRECTORY_URL;
@@ -19,6 +20,7 @@ function resetEnv(): void {
   delete process.env.JWT_SECRET;
   delete process.env.JWT_EXPIRES_IN;
   delete process.env.JWT_REFRESH_EXPIRES_IN;
+  delete process.env.AUTH_SESSION_MAX_AGE;
   delete process.env.SETUP_BOOTSTRAP_TOKEN;
   delete process.env.DISABLE_LOCAL_AUTH;
   delete process.env.APP_DATA_PATH;
@@ -57,6 +59,7 @@ describe('config', () => {
       metadataProviderDirectoryUrl: 'https://raw.githubusercontent.com/bookorbit/bookorbit-metadata-providers/main/directory.json',
       oidcAllowLocalIssuers: false,
       swaggerEnabled: false,
+      pluginUploadEnabled: true,
       koboCloudscraperPython: undefined,
       koreaderPluginSourcePath: undefined,
     });
@@ -69,6 +72,7 @@ describe('config', () => {
     process.env.APP_VERSION = 'v2.3.4';
     process.env.OIDC_ALLOW_LOCAL_ISSUERS = 'true';
     process.env.SWAGGER_ENABLED = 'true';
+    process.env.DISABLE_PLUGIN_UPLOAD = 'true';
     process.env.KOBO_CLOUDSCRAPER_PYTHON = '/opt/bookorbit-python/bin/python';
     process.env.KOREADER_PLUGIN_PATH = '/opt/koreader/bookorbit.koplugin';
     process.env.GITHUB_RELEASES_REPO = 'acme/app';
@@ -87,6 +91,7 @@ describe('config', () => {
       metadataProviderDirectoryUrl: null,
       oidcAllowLocalIssuers: true,
       swaggerEnabled: true,
+      pluginUploadEnabled: false,
       koboCloudscraperPython: '/opt/bookorbit-python/bin/python',
       koreaderPluginSourcePath: '/opt/koreader/bookorbit.koplugin',
     });
@@ -132,6 +137,17 @@ describe('config', () => {
       process.env.DISABLE_LOCAL_AUTH = value;
       expect(authConfig().passwordLoginEnabled).toBe(true);
     }
+  });
+
+  it('limits the age of a session only when AUTH_SESSION_MAX_AGE is set', () => {
+    for (const value of ['', ' ']) {
+      process.env.AUTH_SESSION_MAX_AGE = value;
+      expect(authConfig().sessionMaxAgeMs).toBeUndefined();
+    }
+    process.env.AUTH_SESSION_MAX_AGE = ' 30d ';
+    expect(authConfig().sessionMaxAgeMs).toBe(30 * 86_400_000);
+    process.env.AUTH_SESSION_MAX_AGE = '12h';
+    expect(authConfig().sessionMaxAgeMs).toBe(12 * 3_600_000);
   });
 
   it('resolves the configured migration import root', () => {

@@ -371,6 +371,7 @@ describe('extractReleaseArchive with a 7z', () => {
   /** `x` writes the payload wherever the caller asked for it, which is what the real one does. */
   function mountSevenZip(payload: Record<string, string>): void {
     const callMain = vi.fn((args: string[]) => {
+      if (args[0] !== 'x') return;
       const outDir = args.find((arg) => arg.startsWith('-o'))!.slice(2);
       for (const [name, contents] of Object.entries(payload)) vfs.writeAt(`${outDir}/${name}`, contents);
     });
@@ -400,6 +401,7 @@ describe('extractReleaseArchive with a 7z', () => {
   it('gives two concurrent extractions separate trees', async () => {
     mountSevenZip({});
     const callMain = vi.fn((args: string[]) => {
+      if (args[0] !== 'x') return;
       const outDir = args.find((arg) => arg.startsWith('-o'))!.slice(2);
       vfs.writeAt(`${outDir}/book.epub`, outDir);
     });

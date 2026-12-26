@@ -1,4 +1,4 @@
-import { Readable } from 'stream';
+import { PassThrough } from 'stream';
 
 import { scanEpubSpineForIsbn } from './epub-isbn-scan';
 
@@ -9,8 +9,7 @@ const ISBN_13_OTHER = '9781635766264';
 interface FakeFile {
   path: string;
   uncompressedSize: number;
-  buffer: () => Promise<Buffer>;
-  stream: () => Readable;
+  stream: () => PassThrough;
 }
 
 function file(path: string, content: string, sizeOverride?: number): FakeFile {
@@ -18,8 +17,7 @@ function file(path: string, content: string, sizeOverride?: number): FakeFile {
   return {
     path,
     uncompressedSize: sizeOverride ?? buf.length,
-    buffer: () => Promise.resolve(buf),
-    stream: () => Readable.from([buf]),
+    stream: () => new PassThrough().end(buf),
   };
 }
 
@@ -141,8 +139,7 @@ describe('scanEpubSpineForIsbn', () => {
     const failing: FakeFile = {
       path: 'copyright.xhtml',
       uncompressedSize: 10,
-      buffer: () => Promise.reject(new Error('boom')),
-      stream: () => Readable.from([]),
+      stream: () => new PassThrough().destroy(new Error('boom')),
     };
 
     const result = await scanEpubSpineForIsbn(zip([failing]), opf(manifest, spine(['copy'])), 'content.opf');
@@ -157,8 +154,7 @@ describe('scanEpubSpineForIsbn', () => {
     const bad: FakeFile = {
       path: 'bad.xhtml',
       uncompressedSize: 10,
-      buffer: () => Promise.reject(new Error('boom')),
-      stream: () => Readable.from([]),
+      stream: () => new PassThrough().destroy(new Error('boom')),
     };
     const z = zip([bad, file('copyright.xhtml', copyrightHtml(`ISBN: ${ISBN_13_HUMAN}`))]);
 

@@ -309,6 +309,19 @@ describe('uploadWithSession', () => {
     })
   })
 
+  it('asks again after a busy answer, but not when too many uploads are open', async () => {
+    mocks.api.mockResolvedValue(response(429, bookOrbitError(429, 'Too many requests')))
+    await settled(upload().pending)
+    expect(mocks.api).toHaveBeenCalledTimes(4)
+
+    mocks.api.mockClear()
+    mocks.api.mockResolvedValue(response(429, bookOrbitError(429, 'You have too many unfinished uploads', UploadErrorCode.TooManyOpen)))
+    const outcome = await settled(upload().pending)
+
+    expect(mocks.api).toHaveBeenCalledTimes(1)
+    expect(outcome).toMatchObject({ ok: false, failure: { status: 429, errorCode: UploadErrorCode.TooManyOpen } })
+  })
+
   it('treats a library upload as done once it has its book, as the single request does', async () => {
     server.onComplete = { status: 'processing', bookId: 41 }
 

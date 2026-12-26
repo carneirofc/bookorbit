@@ -1,11 +1,16 @@
 import { BadGatewayException, BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 
-import type { TtsProviderStatus, TtsVoice } from '@bookorbit/types';
+import { isSameUrlOrigin, type TtsProviderStatus, type TtsVoice } from '@bookorbit/types';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import type { TtsProvider } from '../../db/schema';
 import type { AddTtsProviderDto, UpdateTtsProviderDto } from './dto/tts-admin.dto';
 import { OpenAiCompatibleProvider } from './providers/openai-compatible.provider';
 import { TtsProviderFactory } from './providers/tts-provider.factory';
 import { TtsRepository } from './tts.repository';
+
+function withoutKey(provider: TtsProvider) {
+  return { ...provider, apiKey: null, hasApiKey: Boolean(provider.apiKey) };
+}
 
 @Injectable()
 export class TtsAdminService {
@@ -17,11 +22,11 @@ export class TtsAdminService {
   ) {}
 
   async getAllProviders() {
-    return this.ttsRepo.findAllProviders();
+    return (await this.ttsRepo.findAllProviders()).map(withoutKey);
   }
 
   async addProvider(dto: AddTtsProviderDto) {
-    return this.ttsRepo.insertProvider({
+    const added = await this.ttsRepo.insertProvider({
       name: dto.name,
       type: 'openai-compatible',
       baseUrl: dto.baseUrl,
@@ -31,15 +36,18 @@ export class TtsAdminService {
       enabled: true,
       supportsVoiceDiscovery: dto.supportsVoiceDiscovery ?? true,
     });
+    return withoutKey(added);
   }
 
   async updateProvider(id: number, dto: UpdateTtsProviderDto) {
     const existing = await this.ttsRepo.findProviderById(id);
     if (!existing) throw new NotFoundException(`TTS provider ${id} not found`);
+    const movesHost = dto.baseUrl !== undefined && !isSameUrlOrigin(dto.baseUrl, existing.baseUrl);
+    const apiKey = dto.apiKey === undefined && movesHost && existing.apiKey ? null : dto.apiKey;
     const updated = await this.ttsRepo.updateProvider(id, {
       ...(dto.name !== undefined && { name: dto.name }),
       ...(dto.baseUrl !== undefined && { baseUrl: dto.baseUrl }),
-      ...(dto.apiKey !== undefined && { apiKey: dto.apiKey }),
+      ...(apiKey !== undefined && { apiKey }),
       ...(dto.enabled !== undefined && { enabled: dto.enabled }),
       ...(dto.defaultModel !== undefined && { defaultModel: dto.defaultModel }),
       ...(dto.staticVoices !== undefined && { staticVoices: dto.staticVoices }),
@@ -48,7 +56,7 @@ export class TtsAdminService {
     // Invalidated after the write: a request landing between an earlier eviction and the commit
     // would otherwise re-cache the pre-update row and serve the old curation until the next edit.
     this.providerFactory.invalidateCache(id);
-    return updated;
+    return updated && withoutKey(updated);
   }
 
   /**

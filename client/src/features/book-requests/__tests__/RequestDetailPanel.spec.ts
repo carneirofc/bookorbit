@@ -1,7 +1,9 @@
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { Permission } from '@bookorbit/types'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest'
+import { i18n } from '@/i18n'
 import { api } from '@/lib/api'
+import { resetLibraries } from '@/features/library/composables/useLibraries'
 import RequestDetailPanel from '../components/RequestDetailPanel.vue'
 
 vi.mock('@/lib/api', () => ({ api: vi.fn<typeof api>() }))
@@ -10,9 +12,8 @@ vi.mock('vue-router', async (importOriginal) => ({
   useRouter: () => ({}),
   useRoute: () => ({ params: { id: '7' } }),
 }))
-vi.mock('@/features/auth/composables/useAuth', () => ({
-  useAuth: () => ({ user: { value: { id: 1, permissions: [Permission.ManageBookRequests] } } }),
-}))
+const account = vi.hoisted(() => ({ value: { id: 1, permissions: [] as string[] } }))
+vi.mock('@/features/auth/composables/useAuth', () => ({ useAuth: () => ({ user: account }) }))
 vi.mock('../composables/useBookRequestProgress', () => ({
   useBookRequestProgress: () => ({
     progressByRequest: { value: {} },
@@ -20,6 +21,84 @@ vi.mock('../composables/useBookRequestProgress', () => ({
     pruneSettledProgress: vi.fn<() => void>(),
   }),
 }))
+
+beforeEach(() => {
+  resetLibraries()
+  account.value = { id: 1, permissions: [Permission.ManageBookRequests] }
+})
+
+it.each([
+  { accessLevel: 'editor', offered: true },
+  { accessLevel: 'viewer', offered: false },
+])('offers a self-fulfiller the release picker for a library they hold as $accessLevel: $offered', async ({ accessLevel, offered }) => {
+  account.value = { id: 1, permissions: [Permission.BookRequestAccess, Permission.BookRequestSelfFulfill] }
+  const request = {
+    id: 7,
+    userId: 1,
+    title: 'Dune',
+    authors: [],
+    mediaKind: 'ebook',
+    status: 'approved',
+    targetLibraryId: 3,
+    targetLibraryName: 'Books',
+    targetFolderId: 5,
+    targetBookId: null,
+    subscribers: [],
+    preferredFormats: [],
+  }
+  vi.mocked(api).mockImplementation(async (url) => {
+    if (url === '/api/v1/libraries') return Response.json([{ id: 3, name: 'Books', folders: [{ id: 5 }], accessLevel }])
+    if (url === '/api/v1/book-requests/7') return Response.json(request)
+    return Response.json({})
+  })
+
+  const wrapper = shallowMount(RequestDetailPanel, {
+    global: { renderStubDefaultSlot: true, stubs: { RouterLink: true, Button: false, Primitive: false } },
+  })
+  onTestFinished(() => wrapper.unmount())
+  await flushPromises()
+
+  expect(wrapper.text()).toContain('Dune')
+  expect(wrapper.text().includes(i18n.global.t('bookRequests.actions.pickRelease'))).toBe(offered)
+})
+
+it.each([
+  { accessLevel: 'editor', filable: true },
+  { accessLevel: 'viewer', filable: false },
+])('lets a self-fulfiller file a held import into a library they hold as $accessLevel: $filable', async ({ accessLevel, filable }) => {
+  account.value = { id: 1, permissions: [Permission.BookRequestAccess, Permission.BookRequestSelfFulfill] }
+  const request = {
+    id: 7,
+    userId: 1,
+    title: 'Dune',
+    authors: [],
+    mediaKind: 'ebook',
+    status: 'needs_review',
+    targetLibraryId: 3,
+    targetLibraryName: 'Books',
+    targetFolderId: 5,
+    targetBookId: null,
+    subscribers: [],
+    preferredFormats: [],
+  }
+  const review = { requestId: 7, bookDockFileId: 100, verification: null, files: [], totalSizeBytes: null, canFile: true, heldOnRequest: true }
+  vi.mocked(api).mockImplementation(async (url) => {
+    if (url === '/api/v1/libraries') return Response.json([{ id: 3, name: 'Books', folders: [{ id: 5 }], accessLevel }])
+    if (url === '/api/v1/book-requests/7') return Response.json(request)
+    if (url === '/api/v1/book-request-fulfilment/7/review') return Response.json(review)
+    return Response.json({})
+  })
+
+  const wrapper = shallowMount(RequestDetailPanel, {
+    global: { renderStubDefaultSlot: true, stubs: { RouterLink: true, Button: false, Primitive: false } },
+  })
+  onTestFinished(() => wrapper.unmount())
+  await flushPromises()
+
+  const fileIt = wrapper.findAll('button').find((button) => button.text() === i18n.global.t('bookRequests.review.fileIt'))
+  expect(fileIt?.attributes('disabled') === undefined).toBe(filable)
+  expect(fileIt).toBeDefined()
+})
 
 it('keeps the saved library and folder when the approver switches back from a visible library', async () => {
   const destination = { targetLibraryId: 42, targetFolderId: 71 }

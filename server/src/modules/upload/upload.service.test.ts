@@ -10,6 +10,7 @@ vi.mock('../metadata/lib/epub', () => ({ extractEpubMetadata: vi.fn() }));
 vi.mock('../metadata/lib/cbz-metadata', () => ({ extractCbzMetadata: vi.fn(), extractCbrMetadata: vi.fn(), extractCb7Metadata: vi.fn() }));
 vi.mock('../metadata/lib/mobi-parser', () => ({ parseMobiFile: vi.fn() }));
 vi.mock('../metadata/lib/pdf-parser', () => ({ parsePdfFile: vi.fn() }));
+vi.mock('../metadata/extractors/audio.extractor', () => ({ extractAudioMetadata: vi.fn() }));
 
 import { access as fsAccess, lstat, readdir, stat } from 'fs/promises';
 import { BadRequestException, ConflictException, ForbiddenException, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
@@ -24,6 +25,7 @@ import { extractEpubMetadata } from '../metadata/lib/epub';
 import { extractCbzMetadata } from '../metadata/lib/cbz-metadata';
 import { parseMobiFile } from '../metadata/lib/mobi-parser';
 import { parsePdfFile } from '../metadata/lib/pdf-parser';
+import { extractAudioMetadata } from '../metadata/extractors/audio.extractor';
 import { RegexMetadataService } from '../metadata/regex/regex-metadata.service';
 import { computeFileHash } from '../scanner/lib/hash';
 import { realignAudioTrackOrder } from '../../db/audio-track-order';
@@ -97,6 +99,7 @@ describe('UploadService', () => {
 
   const appSettings = { getUploadPattern: vi.fn(), getUploadPatternBookPerFolder: vi.fn(), isCrossPlatformPathSanitizationEnabled: vi.fn() };
   const libraryService = { verifyAccessLevel: vi.fn() };
+  const bookService = { verifyBookAccess: vi.fn() };
   const validator = {
     sanitizeFilename: vi.fn(),
     validateFormat: vi.fn(),
@@ -145,6 +148,7 @@ describe('UploadService', () => {
       new FileLockService(),
       regexMetadata as any,
       bookChanges as any,
+      bookService as any,
     );
 
     validator.sanitizeFilename.mockReturnValue('book.epub');
@@ -157,6 +161,7 @@ describe('UploadService', () => {
     processor.createBookRecord.mockResolvedValue({ bookId: 99, created: true });
     processor.withFolderBookLock.mockImplementation((_libraryId: number, _folderPath: string, work: () => Promise<unknown>) => work());
     libraryService.verifyAccessLevel.mockResolvedValue(undefined);
+    bookService.verifyBookAccess.mockResolvedValue(undefined);
     appSettings.getUploadPattern.mockResolvedValue(null);
     appSettings.getUploadPatternBookPerFolder.mockResolvedValue(null);
     appSettings.isCrossPlatformPathSanitizationEnabled.mockResolvedValue(false);
@@ -824,6 +829,20 @@ describe('UploadService', () => {
     expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', `/library/${expected}`);
   });
 
+  it('names an audiobook from its tags without loading the embedded cover', async () => {
+    validator.validateFormat.mockReturnValue('mp3');
+    validator.sanitizeFilename.mockReturnValue('track.mp3');
+    vi.mocked(extractAudioMetadata).mockResolvedValue({ title: 'Dune', authors: [] } as any);
+    db.select
+      .mockReturnValueOnce(selectChain([{ id: 1, allowedFormats: ['mp3'], fileNamingPattern: '{title}' }]))
+      .mockReturnValueOnce(selectChain([{ id: 2, libraryId: 1, path: '/library' }]));
+
+    await service.upload(1, 2, 'raw.mp3', {} as any, user);
+
+    expect(extractAudioMetadata).toHaveBeenCalledWith('/tmp/upload.bin', { cover: false });
+    expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', '/library/Dune.mp3');
+  });
+
   it('unsupported format returns base tokens only', async () => {
     validator.validateFormat.mockReturnValue('fb2');
     validator.sanitizeFilename.mockReturnValue('book.fb2');
@@ -1168,6 +1187,7 @@ describe('UploadService', () => {
         locks,
         regexMetadata as any,
         bookChanges as any,
+        bookService as any,
       );
       db.select
         .mockReturnValueOnce(selectJoinChain([makeBookRow()]))
@@ -1517,7 +1537,7 @@ describe('UploadService', () => {
 
     it('throws ForbiddenException when user has no library access', async () => {
       db.select.mockReturnValueOnce(selectJoinChain([makeBookRow()])).mockReturnValueOnce(selectJoinChain([makeBookRow()]));
-      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('No access'));
+      bookService.verifyBookAccess.mockRejectedValue(new ForbiddenException('No access'));
 
       await expect(service.addFileToBook(10, 'book.epub', {} as any, user)).rejects.toBeInstanceOf(ForbiddenException);
       expect(storage.streamToTemp).not.toHaveBeenCalled();
@@ -1654,18 +1674,16 @@ describe('UploadService', () => {
     it('calls performRename with force=true', async () => {
       const mockRenameService = { performRename: vi.fn().mockResolvedValue({ status: 'success', durationMs: 50 }) };
       moduleRef.get.mockReturnValue(mockRenameService);
-      db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
 
       await expect(service.renameBookFiles(10, user)).resolves.toBeUndefined();
-      expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(expect.objectContaining({ id: user.id, isSuperuser: false }), 1, 'editor');
+      expect(bookService.verifyBookAccess).toHaveBeenCalledWith(10, user, 'editor');
       expect(mockRenameService.performRename).toHaveBeenCalledWith(10, user.id, true, false);
     });
 
     it('rejects a viewer before resolving or invoking the rename service', async () => {
       const renameService = { performRename: vi.fn() };
       moduleRef.get.mockReturnValue(renameService);
-      db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
-      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Editor access required'));
+      bookService.verifyBookAccess.mockRejectedValue(new ForbiddenException('Editor access required'));
 
       await expect(service.renameBookFiles(10, user)).rejects.toThrow(ForbiddenException);
       expect(moduleRef.get).not.toHaveBeenCalled();
@@ -1675,10 +1693,9 @@ describe('UploadService', () => {
     it('checks the current role again after a downgrade', async () => {
       const renameService = { performRename: vi.fn().mockResolvedValue({ status: 'success' }) };
       moduleRef.get.mockReturnValue(renameService);
-      db.select.mockReturnValue(selectChain([{ id: 10, libraryId: 1 }]));
       await service.renameBookFiles(10, user);
       renameService.performRename.mockClear();
-      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Editor access required'));
+      bookService.verifyBookAccess.mockRejectedValue(new ForbiddenException('Editor access required'));
 
       await expect(service.renameBookFiles(10, user)).rejects.toThrow(ForbiddenException);
       expect(renameService.performRename).not.toHaveBeenCalled();
@@ -1688,29 +1705,26 @@ describe('UploadService', () => {
       const caller = { ...user, isSuperuser: true };
       const renameService = { performRename: vi.fn().mockResolvedValue({ status: 'success' }) };
       moduleRef.get.mockReturnValue(renameService);
-      db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
 
       await service.renameBookFiles(10, caller);
-      expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(expect.objectContaining({ id: caller.id, isSuperuser: true }), 1, 'editor');
+      expect(bookService.verifyBookAccess).toHaveBeenCalledWith(10, caller, 'editor');
       expect(renameService.performRename).toHaveBeenCalledWith(10, caller.id, true, false);
     });
 
     it('throws NotFoundException when book does not exist', async () => {
-      db.select.mockReturnValueOnce(selectChain([]));
+      bookService.verifyBookAccess.mockRejectedValue(new NotFoundException('Book 999 not found'));
 
       await expect(service.renameBookFiles(999, user)).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('throws ForbiddenException when user has no library access', async () => {
-      db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
-      libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('No access to this library'));
+      bookService.verifyBookAccess.mockRejectedValue(new ForbiddenException('No access to this library'));
 
       await expect(service.renameBookFiles(10, user)).rejects.toBeInstanceOf(ForbiddenException);
     });
 
     it('throws ServiceUnavailableException when rename service is unavailable', async () => {
       moduleRef.get.mockReturnValue(null);
-      db.select.mockReturnValueOnce(selectChain([{ id: 10, libraryId: 1 }]));
 
       await expect(service.renameBookFiles(10, user)).rejects.toThrow(ServiceUnavailableException);
     });

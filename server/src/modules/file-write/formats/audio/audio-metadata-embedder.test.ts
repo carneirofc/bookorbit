@@ -48,6 +48,7 @@ vi.mock('./mp4-freeform-tags', async (importOriginal) => ({
   writeMp4FreeformTags: mocks.writeMp4FreeformTags,
 }));
 
+import { localToolEnv } from '../../../../common/utils/child-process-env';
 import { replaceFileAtomically } from '../shared/atomic-file-replace';
 import { AudioMetadataEmbedder, probeAudioDurationMs, testing } from './audio-metadata-embedder';
 import { FfmpegStalledError } from './ffmpeg-runner';
@@ -174,7 +175,7 @@ describe('AudioMetadataEmbedder', () => {
     await embedder.embedMetadata('/books/audio/book.m4b', 'm4b', { coverBytes: null, metadata: [{ key: 'album', value: 'Book' }] });
 
     const probeCall = execFileMock.mock.calls.find(([bin]) => bin === '/opt/bin/ffprobe')!;
-    expect(probeCall[2]).toEqual({ timeout: 30_000 });
+    expect(probeCall[2]).toEqual({ env: localToolEnv(), timeout: 30_000 });
     expect(ffmpegArgs()).not.toContain('use_metadata_tags');
     expect(ffmpegArgs()).not.toContain('-f');
   });
@@ -458,7 +459,7 @@ describe('AudioMetadataEmbedder', () => {
       expect(execFileMock).toHaveBeenCalledWith(
         'ffprobe',
         ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', '/books/audio/book.m4b'],
-        { timeout: 30_000 },
+        { env: localToolEnv(), timeout: 30_000 },
         expect.any(Function),
       );
       expect(ffmpegArgs().slice(-3)).toEqual(['-f', 'mp4', '/books/audio/.bookorbit-write-fixed-id.m4b']);
