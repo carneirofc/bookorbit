@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import * as unzipper from 'unzipper';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { fakeZipEntry } from '../../common/test-utils/zip-fixture';
 import { KoreaderChapterExtractorService } from './koreader-chapter-extractor.service';
 
 vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
@@ -24,10 +25,9 @@ const NAV = `<html xmlns:epub="http://www.idpf.org/2007/ops"><body><section><nav
 
 function makeZip(nav: string) {
   return {
-    files: Object.entries({ 'META-INF/container.xml': CONTAINER, 'OPS/content.opf': PACKAGE, 'OPS/nav.xhtml': nav }).map(([path, content]) => ({
-      path,
-      buffer: () => Promise.resolve(Buffer.from(content)),
-    })),
+    files: Object.entries({ 'META-INF/container.xml': CONTAINER, 'OPS/content.opf': PACKAGE, 'OPS/nav.xhtml': nav }).map(([path, content]) =>
+      fakeZipEntry(path, content),
+    ),
   } as unknown as unzipper.CentralDirectory;
 }
 

@@ -7,6 +7,7 @@ import { randomUUID } from 'crypto';
 import * as unzipper from 'unzipper';
 import { ZipArchive } from 'archiver';
 
+import { fakeZipEntry } from '../../../../common/test-utils/zip-fixture';
 import { readComicInfoFromZip, writeComicInfoToZip } from './cbz-zip-patcher';
 
 vi.mock('fs', async () => {
@@ -95,10 +96,7 @@ describe('cbz-zip-patcher', () => {
 
   it('readComicInfoFromZip finds comicinfo case-insensitively at the archive root only', async () => {
     mockOpenFile.mockResolvedValue({
-      files: [
-        { path: 'Issue 1/ComicInfo.xml', buffer: vi.fn().mockResolvedValue(Buffer.from('<ComicInfo><Title>Nested</Title></ComicInfo>')) },
-        { path: 'comicinfo.XML', buffer: vi.fn().mockResolvedValue(Buffer.from('<ComicInfo/>')) },
-      ],
+      files: [fakeZipEntry('Issue 1/ComicInfo.xml', '<ComicInfo><Title>Nested</Title></ComicInfo>'), fakeZipEntry('comicinfo.XML', '<ComicInfo/>')],
     } as never);
 
     await expect(readComicInfoFromZip('/book.cbz')).resolves.toBe('<ComicInfo/>');

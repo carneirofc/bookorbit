@@ -8,6 +8,7 @@ import type { EpubBookInfo, EpubManifestItem, EpubMediaOverlayPlaylist, EpubSpin
 import { BookReadService } from '../../book/book-read.service';
 import { LibraryService } from '../../library/library.service';
 import type { RequestUser } from '../../../common/types/request-user';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../common/zip-entry-buffer';
 import { parseEpubNavigation } from '../../../common/utils/epub-xhtml.utils';
 import { buildEpubMediaOverlayPlaylist, cleanEpubZipPath, findEpubZipEntry } from './epub-media-overlay';
 import { parseEpubPackage } from './epub-package';
@@ -164,7 +165,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
 
   const containerEntry = findEpubZipEntry(zip.files, 'META-INF/container.xml');
   if (!containerEntry) throw new Error('Missing META-INF/container.xml');
-  const containerDoc = xmlParser.parse(await containerEntry.buffer()) as Record<string, unknown>;
+  const containerDoc = xmlParser.parse(await readZipMarkup(containerEntry, CONTAINER_XML_MAX_BYTES)) as Record<string, unknown>;
 
   const container = containerDoc['container'] as Record<string, unknown>;
   const rootfiles = (container?.rootfiles as Record<string, unknown>)?.rootfile;
@@ -176,7 +177,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
 
   const opfEntry = findEpubZipEntry(zip.files, opfPath);
   if (!opfEntry) throw new Error(`OPF not found: ${opfPath}`);
-  const pkg = parseEpubPackage(await opfEntry.buffer());
+  const pkg = parseEpubPackage(await readZipMarkup(opfEntry, PACKAGE_DOCUMENT_MAX_BYTES));
   const manifestEl = pkg['manifest'] as Record<string, unknown> | undefined;
   const spineEl = pkg['spine'] as Record<string, unknown> | undefined;
   const metadataEl = pkg['metadata'] as Record<string, unknown> | undefined;
@@ -240,7 +241,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
       const navEntry = findEpubZipEntry(zip.files, navItem.href);
       if (navEntry) {
         const navDir = navItem.href.includes('/') ? navItem.href.slice(0, navItem.href.lastIndexOf('/') + 1) : rootPath;
-        const children = parseEpubNavigation(await navEntry.buffer(), (href) => resolveHref(href, navDir));
+        const children = parseEpubNavigation(await readZipMarkup(navEntry, PACKAGE_DOCUMENT_MAX_BYTES), (href) => resolveHref(href, navDir));
         if (children) toc = { label: 'Table of Contents', children };
       }
     } catch {
@@ -254,7 +255,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
       try {
         const ncxEntry = findEpubZipEntry(zip.files, ncxItem.href);
         if (ncxEntry) {
-          const ncxDoc = xmlParser.parse(await ncxEntry.buffer()) as Record<string, unknown>;
+          const ncxDoc = xmlParser.parse(await readZipMarkup(ncxEntry, PACKAGE_DOCUMENT_MAX_BYTES)) as Record<string, unknown>;
           const ncxDir = ncxItem.href.includes('/') ? ncxItem.href.slice(0, ncxItem.href.lastIndexOf('/') + 1) : rootPath;
           const ncx = (ncxDoc['ncx'] ?? ncxDoc) as Record<string, unknown>;
           const navMap = ncx['navMap'] as Record<string, unknown> | undefined;

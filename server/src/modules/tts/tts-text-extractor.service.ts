@@ -6,6 +6,7 @@ import { XMLParser } from 'fast-xml-parser';
 
 import type { TtsChapterText } from '@bookorbit/types';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { CONTAINER_XML_MAX_BYTES, CONTENT_DOCUMENT_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../common/zip-entry-buffer';
 import { BookReadService } from '../book/book-read.service';
 
 const MAX_CACHE_ENTRIES = 100;
@@ -192,7 +193,7 @@ export class TtsTextExtractorService {
     const containerXml = zip.files.find((f) => f.path === 'META-INF/container.xml');
     if (!containerXml) throw new NotFoundException('Invalid EPUB: missing container.xml');
 
-    const containerContent = await containerXml.buffer();
+    const containerContent = await readZipMarkup(containerXml, CONTAINER_XML_MAX_BYTES);
 
     const xmlParserWithAttrs = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text' });
     const containerParsedWithAttrs = xmlParserWithAttrs.parse(containerContent.toString()) as {
@@ -207,7 +208,7 @@ export class TtsTextExtractorService {
     const opfFile = zip.files.find((f) => f.path === opfPath);
     if (!opfFile) throw new NotFoundException('Invalid EPUB: OPF file not found');
 
-    const opfContent = await opfFile.buffer();
+    const opfContent = await readZipMarkup(opfFile, PACKAGE_DOCUMENT_MAX_BYTES);
     const opfParsed = xmlParserWithAttrs.parse(opfContent.toString()) as {
       package?: {
         manifest?: { item?: Array<{ '@_id'?: string; '@_href'?: string; '@_media-type'?: string }> | { '@_id'?: string; '@_href'?: string } };
@@ -241,7 +242,7 @@ export class TtsTextExtractorService {
     const chapterFile = zip.files.find((f) => f.path === chapterPath);
     if (!chapterFile) throw new NotFoundException(`Chapter file not found: ${chapterPath}`);
 
-    const chapterContent = await chapterFile.buffer();
+    const chapterContent = await readZipMarkup(chapterFile, CONTENT_DOCUMENT_MAX_BYTES);
     const blocks = htmlToBlocks(chapterContent.toString('utf8'));
 
     return {

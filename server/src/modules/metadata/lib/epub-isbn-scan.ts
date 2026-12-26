@@ -1,6 +1,7 @@
 import * as unzipper from 'unzipper';
 import { XMLParser } from 'fast-xml-parser';
 
+import { readZipEntryPrefix } from '../../../common/zip-entry-buffer';
 import { attr, findInZip, toRecordArray } from './epub-zip-utils';
 import { findIsbnInText, type IsbnHit, type IsbnResult, markupToScanText, mergeIsbnHits, pickSingleIsbn } from './isbn-detect';
 
@@ -14,27 +15,6 @@ const parser = new XMLParser({
   removeNSPrefix: true,
   isArray: (name) => name === 'item' || name === 'itemref',
 });
-
-async function readEntryCapped(file: unzipper.File): Promise<string> {
-  const size = file.uncompressedSize ?? 0;
-  if (size === 0 || size <= PER_DOC_BYTE_CAP) {
-    return (await file.buffer()).toString('utf-8');
-  }
-  return await new Promise<string>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let len = 0;
-    const stream = file.stream();
-    stream.on('data', (chunk: Buffer) => {
-      chunks.push(chunk);
-      len += chunk.length;
-      if (len >= PER_DOC_BYTE_CAP) stream.destroy();
-    });
-    const finish = () => resolve(Buffer.concat(chunks).toString('utf-8'));
-    stream.on('close', finish);
-    stream.on('end', finish);
-    stream.on('error', reject);
-  });
-}
 
 function resolveContentDocs(opfXml: string, opfDir: string, zip: unzipper.CentralDirectory): unzipper.File[] {
   const opf = parser.parse(opfXml) as Record<string, unknown>;
@@ -75,7 +55,7 @@ export async function collectEpubIsbnHits(zip: unzipper.CentralDirectory, opfXml
     const opfDir = opfPath.includes('/') ? opfPath.substring(0, opfPath.lastIndexOf('/') + 1) : '';
     for (const doc of windowDocs(resolveContentDocs(opfXml, opfDir, zip))) {
       try {
-        passages.push(findIsbnInText(markupToScanText(await readEntryCapped(doc))));
+        passages.push(findIsbnInText(markupToScanText((await readZipEntryPrefix(doc, PER_DOC_BYTE_CAP)).toString('utf-8'))));
       } catch {
         continue;
       }

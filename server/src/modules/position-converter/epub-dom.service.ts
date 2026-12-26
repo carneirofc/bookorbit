@@ -9,6 +9,7 @@ import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { bookFiles } from '../../db/schema';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
+import { CONTAINER_XML_MAX_BYTES, CONTENT_DOCUMENT_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../common/zip-entry-buffer';
 import { ChapterDocument, parseChapterDocument } from './position-converter.core';
 
 type Db = NodePgDatabase<typeof schema>;
@@ -81,7 +82,7 @@ export interface EpubSpine {
 export async function readEpubSpine(zip: unzipper.CentralDirectory): Promise<EpubSpine> {
   const containerEntry = findInZip(zip.files, 'META-INF/container.xml');
   if (!containerEntry) throw new Error('Missing META-INF/container.xml');
-  const containerDoc = xmlParser.parse(await containerEntry.buffer()) as Record<string, unknown>;
+  const containerDoc = xmlParser.parse(await readZipMarkup(containerEntry, CONTAINER_XML_MAX_BYTES)) as Record<string, unknown>;
   const container = containerDoc['container'] as Record<string, unknown>;
   const rootfiles = (container?.rootfiles as Record<string, unknown>)?.rootfile;
   const rootfile: unknown = Array.isArray(rootfiles) ? rootfiles[0] : rootfiles;
@@ -91,7 +92,7 @@ export async function readEpubSpine(zip: unzipper.CentralDirectory): Promise<Epu
   const rootPath = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
   const opfEntry = findInZip(zip.files, opfPath);
   if (!opfEntry) throw new Error(`OPF not found: ${opfPath}`);
-  const opfDoc = xmlParser.parse(await opfEntry.buffer()) as Record<string, unknown>;
+  const opfDoc = xmlParser.parse(await readZipMarkup(opfEntry, PACKAGE_DOCUMENT_MAX_BYTES)) as Record<string, unknown>;
   const pkg = (opfDoc['package'] ?? opfDoc) as Record<string, unknown>;
   const manifestEl = pkg['manifest'] as Record<string, unknown> | undefined;
   const spineEl = pkg['spine'] as Record<string, unknown> | undefined;
@@ -114,7 +115,7 @@ export async function readEpubSpine(zip: unzipper.CentralDirectory): Promise<Epu
 export async function loadChapterFromZip(zip: unzipper.CentralDirectory, href: string, canonicalKepub = false): Promise<ChapterDocument | null> {
   const entry = findInZip(zip.files, href);
   if (!entry) return null;
-  const xhtml = (await entry.buffer()).toString('utf-8');
+  const xhtml = (await readZipMarkup(entry, CONTENT_DOCUMENT_MAX_BYTES)).toString('utf-8');
   return parseChapterDocument(xhtml, canonicalKepub);
 }
 
