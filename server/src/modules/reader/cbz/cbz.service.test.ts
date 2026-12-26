@@ -35,6 +35,7 @@ import { createExtractorFromFile } from 'node-unrar-js';
 import { Readable } from 'stream';
 import { createInflateRaw, deflateRawSync } from 'zlib';
 
+import { ReleaseArchiveError } from '../../../common/archive/release-archive';
 import { detectComicContainerFormat } from '../../../common/comic-format-detect';
 import { extractCb7ToDisk, removeCb7Extraction } from './cb7-disk-extraction';
 import { CbzService, matchesIfNoneMatch, type ComicPageResult } from './cbz.service';
@@ -285,7 +286,7 @@ describe('CbzService', () => {
     expect(streamed.mimeType).toBe('image/jpeg');
     await expect(service.getPageCount(6, user)).resolves.toBe(2);
     expect(mockCreateExtractorFromFile).toHaveBeenCalledTimes(2);
-    expect(mockCreateExtractorFromFile.mock.calls[0]![0]).toEqual({ filepath: '/books/six.cbr' });
+    expect(mockCreateExtractorFromFile.mock.calls[0]![0]).toMatchObject({ filepath: '/books/six.cbr' });
     await vi.waitFor(() => expect(access(extractionDir)).rejects.toThrow());
   });
 
@@ -409,6 +410,39 @@ describe('CbzService', () => {
       pages.push((await readStream(served(await service.streamPage(15, index, user)).stream)).toString());
     }
     expect(pages).toEqual(['c1p1', 'c2p1', 'c1p2', 'thumb']);
+  });
+
+  it('extracts a CB7 once for requests that arrive while it is still extracting', async () => {
+    bookService.verifyFileAccess.mockResolvedValue({ format: 'cb7', absolutePath: '/books/busy.cb7' });
+    mockExtractCb7ToDisk.mockResolvedValue({ dir: '/tmp/cb7-busy', pages: ['1.jpg', '2.jpg'], sizeBytes: 6 });
+
+    await expect(Promise.all([service.getPageCount(8, user), service.getPageCount(8, user), service.getPageCount(8, user)])).resolves.toEqual([
+      2, 2, 2,
+    ]);
+    expect(mockExtractCb7ToDisk).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 422 for a CB7 that expands beyond the archive bounds', async () => {
+    bookService.verifyFileAccess.mockResolvedValue({ format: 'cb7', absolutePath: '/books/bomb.cb7' });
+    mockExtractCb7ToDisk.mockRejectedValue(new ReleaseArchiveError('too large'));
+
+    await expect(service.getPageCount(8, user)).rejects.toThrow(UnprocessableEntityException);
+  });
+
+  it('frees cached CB7 pages before a large archive is written', async () => {
+    bookService.verifyFileAccess.mockImplementation((fileId: number) => Promise.resolve({ format: 'cb7', absolutePath: `/books/${fileId}.cb7` }));
+    mockExtractCb7ToDisk
+      .mockResolvedValueOnce({ dir: '/tmp/cb7-first', pages: ['1.jpg'], sizeBytes: 300 * 1024 * 1024 })
+      .mockImplementationOnce(async (_path, reserve) => {
+        await reserve(300 * 1024 * 1024);
+        expect(mockRemoveCb7Extraction).toHaveBeenCalledWith('/tmp/cb7-first');
+        return { dir: '/tmp/cb7-second', pages: ['1.jpg'], sizeBytes: 300 * 1024 * 1024 };
+      });
+
+    await service.getPageCount(1, user);
+    await service.getPageCount(2, user);
+
+    expect(mockRemoveCb7Extraction).toHaveBeenCalledTimes(1);
   });
 
   it('does not cache a failed CB7 extraction', async () => {

@@ -1,5 +1,7 @@
+import { UnprocessableEntityException } from '@nestjs/common';
 import * as unzipper from 'unzipper';
 import { XMLParser } from 'fast-xml-parser';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../common/zip-entry-buffer';
 import { parseEpubPackage } from './epub-package';
 
 import type {
@@ -199,7 +201,7 @@ async function readPackageMediaDurations(zip: unzipper.CentralDirectory, opfPath
   if (!entry) return durations;
   let pkg: Record<string, unknown>;
   try {
-    pkg = parseEpubPackage(await entry.buffer());
+    pkg = parseEpubPackage(await readZipMarkup(entry, PACKAGE_DOCUMENT_MAX_BYTES));
   } catch {
     return durations;
   }
@@ -229,7 +231,7 @@ async function parseEpubMediaOverlayBookInfo(epubPath: string): Promise<EpubBook
   const containerEntry = findEpubZipEntry(zip.files, 'META-INF/container.xml');
   if (!containerEntry) throw new Error('Missing META-INF/container.xml');
 
-  const containerDoc = xmlParser.parse(await containerEntry.buffer()) as Record<string, unknown>;
+  const containerDoc = xmlParser.parse(await readZipMarkup(containerEntry, CONTAINER_XML_MAX_BYTES)) as Record<string, unknown>;
   const container = containerDoc['container'] as Record<string, unknown>;
   const rootfiles = (container?.rootfiles as Record<string, unknown>)?.rootfile;
   const rootfile: unknown = Array.isArray(rootfiles) ? rootfiles[0] : rootfiles;
@@ -240,7 +242,7 @@ async function parseEpubMediaOverlayBookInfo(epubPath: string): Promise<EpubBook
   const opfEntry = findEpubZipEntry(zip.files, opfPath);
   if (!opfEntry) throw new Error(`OPF not found: ${opfPath}`);
 
-  const pkg = parseEpubPackage(await opfEntry.buffer());
+  const pkg = parseEpubPackage(await readZipMarkup(opfEntry, PACKAGE_DOCUMENT_MAX_BYTES));
   const manifestEl = pkg['manifest'] as Record<string, unknown> | undefined;
   const spineEl = pkg['spine'] as Record<string, unknown> | undefined;
 
@@ -304,23 +306,20 @@ function flattenTocLabels(toc: EpubTocItem | null): Map<string, string> {
   return labels;
 }
 
-async function parseSmilItems(
-  zip: unzipper.CentralDirectory,
-  smilHref: string,
-): Promise<
-  Array<{
-    textHref: string;
-    textFragment: string | null;
-    audioHref: string;
-    clipBeginSeconds: number;
-    clipEndSeconds: number | null;
-    durationSeconds: number | null;
-  }>
-> {
+interface SmilItem {
+  textHref: string;
+  textFragment: string | null;
+  audioHref: string;
+  clipBeginSeconds: number;
+  clipEndSeconds: number | null;
+  durationSeconds: number | null;
+}
+
+async function parseSmilItems(zip: unzipper.CentralDirectory, smilHref: string): Promise<SmilItem[]> {
   const entry = findEpubZipEntry(zip.files, smilHref);
   if (!entry) return [];
   const smilDir = zipDir(smilHref);
-  const doc = smilParser.parse(await entry.buffer()) as OrderedXmlNode[];
+  const doc = smilParser.parse(await readZipMarkup(entry, PACKAGE_DOCUMENT_MAX_BYTES)) as OrderedXmlNode[];
   return collectPars(doc)
     .map((par) => {
       const textSrc = orderedAttr(par.text, 'src');
@@ -343,6 +342,8 @@ async function parseSmilItems(
     .filter((item): item is NonNullable<typeof item> => item != null);
 }
 
+export const MAX_NARRATION_CLIPS = 300_000;
+
 export async function buildEpubMediaOverlayPlaylist(
   epubPath: string,
   info: EpubBookInfo,
@@ -357,6 +358,7 @@ export async function buildEpubMediaOverlayPlaylist(
   const items: EpubMediaOverlayPlaylistItem[] = [];
   const sections: EpubMediaOverlayPlaylistSection[] = [];
   const audioHrefs = new Set<string>();
+  const overlayClips = new Map<string, SmilItem[]>();
   let totalKnownDuration = 0;
   let hasUnknownDuration = false;
   let clockSeconds = 0;
@@ -375,7 +377,11 @@ export async function buildEpubMediaOverlayPlaylist(
     const sectionStart = clockSeconds;
     let knownSectionSeconds = 0;
     let sectionHasUnknownClip = false;
-    const smilItems = await parseSmilItems(zip, overlay.href);
+    const smilItems = overlayClips.get(overlay.href) ?? (await parseSmilItems(zip, overlay.href));
+    overlayClips.set(overlay.href, smilItems);
+    if (items.length + smilItems.length > MAX_NARRATION_CLIPS) {
+      throw new UnprocessableEntityException(`This book has more than ${MAX_NARRATION_CLIPS} narration clips`);
+    }
     for (const smilItem of smilItems) {
       const audioManifest = manifestByHref.get(smilItem.audioHref);
       audioHrefs.add(smilItem.audioHref);
@@ -469,7 +475,7 @@ export async function inspectEpubMediaOverlayFile(epubPath: string): Promise<Epu
   const containerEntry = findEpubZipEntry(zip.files, 'META-INF/container.xml');
   if (!containerEntry) return { available: false, durationSeconds: null };
 
-  const containerDoc = xmlParser.parse(await containerEntry.buffer()) as Record<string, unknown>;
+  const containerDoc = xmlParser.parse(await readZipMarkup(containerEntry, CONTAINER_XML_MAX_BYTES)) as Record<string, unknown>;
   const container = containerDoc['container'] as Record<string, unknown>;
   const rootfiles = (container?.rootfiles as Record<string, unknown>)?.rootfile;
   const rootfile: unknown = Array.isArray(rootfiles) ? rootfiles[0] : rootfiles;
@@ -480,7 +486,7 @@ export async function inspectEpubMediaOverlayFile(epubPath: string): Promise<Epu
   const opfEntry = findEpubZipEntry(zip.files, opfPath);
   if (!opfEntry) return { available: false, durationSeconds: null };
 
-  const pkg = parseEpubPackage(await opfEntry.buffer());
+  const pkg = parseEpubPackage(await readZipMarkup(opfEntry, PACKAGE_DOCUMENT_MAX_BYTES));
   const manifestEl = pkg['manifest'] as Record<string, unknown> | undefined;
   const spineEl = pkg['spine'] as Record<string, unknown> | undefined;
 

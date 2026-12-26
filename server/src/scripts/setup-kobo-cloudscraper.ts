@@ -14,6 +14,7 @@ const REQUIREMENTS_PATH = join(SERVER_ROOT, 'requirements', 'kobo-cloudscraper.t
 async function runCommand(command: string, args: string[]): Promise<void> {
   await execFile(command, args, {
     cwd: SERVER_ROOT,
+    env: process.env,
     maxBuffer: 1024 * 1024,
   });
 }

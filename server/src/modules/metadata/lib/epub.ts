@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import * as unzipper from 'unzipper';
 import { XMLParser } from 'fast-xml-parser';
 
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../common/zip-entry-buffer';
 import { collectEpubIsbnHits, scanEpubSpineForIsbn } from './epub-isbn-scan';
 import type { IsbnHit } from './isbn-detect';
 import { ParsedOpf, parseOpf } from './opf-parser';
@@ -13,15 +14,15 @@ const containerParser = new XMLParser({
   attributeNamePrefix: '@_',
 });
 
-async function readFileFromZip(zip: unzipper.CentralDirectory, filePath: string): Promise<string> {
+async function readFileFromZip(zip: unzipper.CentralDirectory, filePath: string, maxBytes: number): Promise<string> {
   const file = zip.files.find((f) => f.path === filePath || f.path === filePath.replace(/^\//, ''));
   if (!file) throw new Error(`File not found in EPUB: ${filePath}`);
-  const buf = await file.buffer();
+  const buf = await readZipMarkup(file, maxBytes);
   return buf.toString('utf-8');
 }
 
 async function findOpfPath(zip: unzipper.CentralDirectory): Promise<string> {
-  const containerXml = await readFileFromZip(zip, 'META-INF/container.xml');
+  const containerXml = await readFileFromZip(zip, 'META-INF/container.xml', CONTAINER_XML_MAX_BYTES);
   const parsed = containerParser.parse(containerXml) as Record<string, unknown>;
 
   const container = parsed['container'] as Record<string, unknown>;
@@ -53,7 +54,7 @@ export async function extractEpubFixedLayout(absolutePath: string): Promise<bool
   try {
     const zip = await unzipper.Open.file(absolutePath);
     const opfPath = await findOpfPath(zip);
-    return isPrePaginated(parseOpf(await readFileFromZip(zip, opfPath)));
+    return isPrePaginated(parseOpf(await readFileFromZip(zip, opfPath, PACKAGE_DOCUMENT_MAX_BYTES)));
   } catch {
     return null;
   }
@@ -64,7 +65,7 @@ export async function readEpubIsbnHits(absolutePath: string): Promise<IsbnHit[] 
   try {
     const zip = await unzipper.Open.file(absolutePath);
     const opfPath = await findOpfPath(zip);
-    return await collectEpubIsbnHits(zip, await readFileFromZip(zip, opfPath), opfPath);
+    return await collectEpubIsbnHits(zip, await readFileFromZip(zip, opfPath, PACKAGE_DOCUMENT_MAX_BYTES), opfPath);
   } catch {
     return null;
   }
@@ -78,7 +79,7 @@ export async function extractEpubMetadata(absolutePath: string): Promise<ParsedO
   try {
     const zip = await unzipper.Open.file(absolutePath);
     const opfPath = await findOpfPath(zip);
-    const opfXml = await readFileFromZip(zip, opfPath);
+    const opfXml = await readFileFromZip(zip, opfPath, PACKAGE_DOCUMENT_MAX_BYTES);
     const opf = parseOpf(opfXml);
 
     if (opf.isbn10 == null && opf.isbn13 == null) {

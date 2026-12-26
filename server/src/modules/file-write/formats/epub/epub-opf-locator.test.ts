@@ -1,6 +1,7 @@
 import * as unzipper from 'unzipper';
 import type { MockedFunction } from 'vitest';
 
+import { fakeZipEntry } from '../../../../common/test-utils/zip-fixture';
 import { locateOpf } from './epub-opf-locator';
 
 vi.mock('unzipper', () => ({
@@ -19,14 +20,10 @@ describe('locateOpf', () => {
   it('returns OPF path and directory from container.xml', async () => {
     mockOpenFile.mockResolvedValue({
       files: [
-        {
-          path: 'META-INF/container.xml',
-          buffer: vi
-            .fn()
-            .mockResolvedValue(
-              Buffer.from(`<?xml version="1.0"?><container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>`),
-            ),
-        },
+        fakeZipEntry(
+          'META-INF/container.xml',
+          `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>`,
+        ),
       ],
     } as never);
 
@@ -41,12 +38,7 @@ describe('locateOpf', () => {
 
   it('throws when container has no rootfile full-path', async () => {
     mockOpenFile.mockResolvedValue({
-      files: [
-        {
-          path: 'META-INF/container.xml',
-          buffer: vi.fn().mockResolvedValue(Buffer.from('<container><rootfiles><rootfile/></rootfiles></container>')),
-        },
-      ],
+      files: [fakeZipEntry('META-INF/container.xml', '<container><rootfiles><rootfile/></rootfiles></container>')],
     } as never);
 
     await expect(locateOpf('/book.epub')).rejects.toThrow('Cannot locate OPF path in container.xml');

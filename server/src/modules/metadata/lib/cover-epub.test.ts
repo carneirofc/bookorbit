@@ -2,17 +2,10 @@ vi.mock('unzipper', () => ({ Open: { file: vi.fn() } }));
 
 import * as unzipper from 'unzipper';
 
+import { fakeZipEntry } from '../../../common/test-utils/zip-fixture';
 import { extractEpubAudioCover, extractEpubCover } from './cover-epub';
 
 const mockOpenFile = (unzipper as any).Open.file as vi.Mock;
-
-function zipFile(path: string, content: string | Buffer) {
-  const buf = typeof content === 'string' ? Buffer.from(content) : content;
-  return {
-    path,
-    buffer: () => Promise.resolve(buf),
-  };
-}
 
 describe('extractEpubCover', () => {
   beforeEach(() => vi.resetAllMocks());
@@ -29,7 +22,11 @@ describe('extractEpubCover', () => {
     const cover = Buffer.from([1, 2, 3]);
 
     mockOpenFile.mockResolvedValue({
-      files: [zipFile('META-INF/container.xml', containerXml), zipFile('OPS/content.opf', opfXml), zipFile('OPS/images/cover.jpg', cover)],
+      files: [
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry('OPS/content.opf', opfXml),
+        fakeZipEntry('OPS/images/cover.jpg', cover),
+      ],
     });
 
     await expect(extractEpubCover('/book.epub')).resolves.toEqual(cover);
@@ -50,10 +47,10 @@ describe('extractEpubCover', () => {
 
     mockOpenFile.mockResolvedValue({
       files: [
-        zipFile('META-INF/container.xml', containerXml),
-        zipFile('OPS/content.opf', opfXml),
-        zipFile('OPS/text/cover.xhtml', html),
-        zipFile('OPS/images/c1.png', cover),
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry('OPS/content.opf', opfXml),
+        fakeZipEntry('OPS/text/cover.xhtml', html),
+        fakeZipEntry('OPS/images/c1.png', cover),
       ],
     });
 
@@ -89,10 +86,10 @@ describe('audio cover property', () => {
   function open(opfXml: string, extra: Array<ReturnType<typeof zipFile>> = []) {
     mockOpenFile.mockResolvedValue({
       files: [
-        zipFile('META-INF/container.xml', containerXml),
-        zipFile('OPS/content.opf', opfXml),
-        zipFile('OPS/images/cover.jpg', portrait),
-        zipFile('OPS/images/audio-cover.jpg', square),
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry('OPS/content.opf', opfXml),
+        fakeZipEntry('OPS/images/cover.jpg', portrait),
+        fakeZipEntry('OPS/images/audio-cover.jpg', square),
         ...extra,
       ],
     });
@@ -134,9 +131,12 @@ describe('audio cover property', () => {
   it('refuses an image that inflates past the size bound', async () => {
     mockOpenFile.mockResolvedValue({
       files: [
-        zipFile('META-INF/container.xml', containerXml),
-        zipFile('OPS/content.opf', opf('<item id="big" href="images/big.jpg" media-type="image/jpeg" properties="storyteller:audio-cover-image" />')),
-        { path: 'OPS/images/big.jpg', uncompressedSize: 33 * 1024 * 1024, buffer: () => Promise.reject(new Error('must not inflate')) },
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry(
+          'OPS/content.opf',
+          opf('<item id="big" href="images/big.jpg" media-type="image/jpeg" properties="storyteller:audio-cover-image" />'),
+        ),
+        { path: 'OPS/images/big.jpg', uncompressedSize: 33 * 1024 * 1024, stream: () => expect.fail('must not inflate') },
       ],
     });
 
@@ -146,9 +146,9 @@ describe('audio cover property', () => {
   it('never takes the audio cover for the book cover when the book declares none', async () => {
     mockOpenFile.mockResolvedValue({
       files: [
-        zipFile('META-INF/container.xml', containerXml),
-        zipFile('OPS/content.opf', `<package><metadata /><manifest>${AUDIO_ITEM}</manifest></package>`),
-        zipFile('OPS/images/audio-cover.jpg', square),
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry('OPS/content.opf', `<package><metadata /><manifest>${AUDIO_ITEM}</manifest></package>`),
+        fakeZipEntry('OPS/images/audio-cover.jpg', square),
       ],
     });
 

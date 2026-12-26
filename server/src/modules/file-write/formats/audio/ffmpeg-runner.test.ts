@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({ spawn: vi.fn() }));
 
 vi.mock('child_process', () => ({ spawn: mocks.spawn }));
 
+import { localToolEnv } from '../../../../common/utils/child-process-env';
 import { describeWriteFailure } from '../../write-failure-reason';
 import { FfmpegStalledError, runFfmpeg } from './ffmpeg-runner';
 
@@ -47,6 +48,7 @@ describe('runFfmpeg', () => {
 
     await expect(run).resolves.toBeUndefined();
     expect(mocks.spawn).toHaveBeenCalledWith('/opt/bin/ffmpeg', ['-progress', 'pipe:1', '-v', 'error', '-i', 'in.m4b', 'out.m4b'], {
+      env: localToolEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   });

@@ -4,7 +4,9 @@ import { dirname, join } from 'path';
 import { randomUUID } from 'crypto';
 
 import { CBX_BOOK_FILE_WRITE_FIELDS, type WriteResult } from '@bookorbit/types';
+import { extractSevenZipEntry, listSevenZipEntries } from '../../../../common/archive/archive-expansion';
 import { getSevenZip, type SevenZipFS } from '../../../../common/sevenzip';
+import { PACKAGE_DOCUMENT_MAX_BYTES } from '../../../../common/zip-entry-buffer';
 import type { BookWritePayload, BookWritePayloadKey } from '../../interfaces/book-write-payload.interface';
 import type { FormatWriter } from '../../interfaces/format-writer.interface';
 import type { FormatWriteOptions } from '../../interfaces/format-write-options.interface';
@@ -53,7 +55,13 @@ export class Cb7FormatWriter implements FormatWriter {
       let existingXml: string | null = null;
       try {
         sz.FS.mkdir(vfsExtractDir);
-        sz.callMain(['e', vfsArchivePath, `-o${vfsExtractDir}`, 'ComicInfo.xml', '-y']);
+        extractSevenZipEntry(sz, listSevenZipEntries(sz, vfsArchivePath), {
+          archivePath: vfsArchivePath,
+          archiveBytes: archiveBytes.length,
+          outDir: vfsExtractDir,
+          entryPath: 'ComicInfo.xml',
+          maxBytes: PACKAGE_DOCUMENT_MAX_BYTES,
+        });
         const raw = sz.FS.readFile(`${vfsExtractDir}/ComicInfo.xml`);
         existingXml = Buffer.from(raw).toString('utf-8');
       } catch (error) {

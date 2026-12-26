@@ -222,12 +222,12 @@ export async function extractCover(absolutePath: string, format: string): Promis
     case 'azw':
       return extractMobiCover(absolutePath);
     case 'cbz':
-    case 'cbr': {
-      const actual = await detectComicContainerFormat(absolutePath, format.toLowerCase() as 'cbz' | 'cbr');
+    case 'cbr':
+    case 'cb7': {
+      const actual = await detectComicContainerFormat(absolutePath, format.toLowerCase() as 'cbz' | 'cbr' | 'cb7');
+      if (actual === 'cb7') return extractCb7Cover(absolutePath);
       return actual === 'cbr' ? extractCbrCover(absolutePath) : extractCbzCover(absolutePath);
     }
-    case 'cb7':
-      return extractCb7Cover(absolutePath);
     case 'fb2':
       return extractFb2Cover(absolutePath);
     case 'pdf':

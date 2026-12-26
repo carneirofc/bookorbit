@@ -8,7 +8,9 @@ import type { EpubBookInfo, EpubManifestItem, EpubMediaOverlayPlaylist, EpubSpin
 import { BookReadService } from '../../book/book-read.service';
 import { LibraryService } from '../../library/library.service';
 import type { RequestUser } from '../../../common/types/request-user';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../common/zip-entry-buffer';
 import { parseEpubNavigation } from '../../../common/utils/epub-xhtml.utils';
+import { entriesPastBudget, MAX_CACHED_CLIPS } from './epub-cache-budget';
 import { buildEpubMediaOverlayPlaylist, cleanEpubZipPath, findEpubZipEntry } from './epub-media-overlay';
 import { parseEpubPackage } from './epub-package';
 import { openEpubZipEntryRange } from './epub-zip-entry-stream';
@@ -44,6 +46,8 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 const MAX_CACHE = 50;
+const MAX_CACHED_LISTINGS = 1_000_000;
+const TRAILING_PATHS_COMPARED = 8;
 const OPTIONAL_META_INF_FILES = [
   'META-INF/encryption.xml',
   'META-INF/com.apple.ibooks.display-options.xml',
@@ -52,12 +56,14 @@ const OPTIONAL_META_INF_FILES = [
 ] as const;
 
 interface CacheEntry {
+  path: string;
   info: EpubBookInfo;
   mtime: number;
   validPaths: Set<string>;
   lastAccessed: number;
   /** Narration playlists built from this copy of the file, by `bookId:fileId`. */
   playlists?: Map<string, Promise<EpubMediaOverlayPlaylist>>;
+  playlistClips?: number;
 }
 
 interface EpubFileResolution {
@@ -164,7 +170,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
 
   const containerEntry = findEpubZipEntry(zip.files, 'META-INF/container.xml');
   if (!containerEntry) throw new Error('Missing META-INF/container.xml');
-  const containerDoc = xmlParser.parse(await containerEntry.buffer()) as Record<string, unknown>;
+  const containerDoc = xmlParser.parse(await readZipMarkup(containerEntry, CONTAINER_XML_MAX_BYTES)) as Record<string, unknown>;
 
   const container = containerDoc['container'] as Record<string, unknown>;
   const rootfiles = (container?.rootfiles as Record<string, unknown>)?.rootfile;
@@ -176,7 +182,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
 
   const opfEntry = findEpubZipEntry(zip.files, opfPath);
   if (!opfEntry) throw new Error(`OPF not found: ${opfPath}`);
-  const pkg = parseEpubPackage(await opfEntry.buffer());
+  const pkg = parseEpubPackage(await readZipMarkup(opfEntry, PACKAGE_DOCUMENT_MAX_BYTES));
   const manifestEl = pkg['manifest'] as Record<string, unknown> | undefined;
   const spineEl = pkg['spine'] as Record<string, unknown> | undefined;
   const metadataEl = pkg['metadata'] as Record<string, unknown> | undefined;
@@ -240,7 +246,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
       const navEntry = findEpubZipEntry(zip.files, navItem.href);
       if (navEntry) {
         const navDir = navItem.href.includes('/') ? navItem.href.slice(0, navItem.href.lastIndexOf('/') + 1) : rootPath;
-        const children = parseEpubNavigation(await navEntry.buffer(), (href) => resolveHref(href, navDir));
+        const children = parseEpubNavigation(await readZipMarkup(navEntry, PACKAGE_DOCUMENT_MAX_BYTES), (href) => resolveHref(href, navDir));
         if (children) toc = { label: 'Table of Contents', children };
       }
     } catch {
@@ -254,7 +260,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
       try {
         const ncxEntry = findEpubZipEntry(zip.files, ncxItem.href);
         if (ncxEntry) {
-          const ncxDoc = xmlParser.parse(await ncxEntry.buffer()) as Record<string, unknown>;
+          const ncxDoc = xmlParser.parse(await readZipMarkup(ncxEntry, PACKAGE_DOCUMENT_MAX_BYTES)) as Record<string, unknown>;
           const ncxDir = ncxItem.href.includes('/') ? ncxItem.href.slice(0, ncxItem.href.lastIndexOf('/') + 1) : rootPath;
           const ncx = (ncxDoc['ncx'] ?? ncxDoc) as Record<string, unknown>;
           const navMap = ncx['navMap'] as Record<string, unknown> | undefined;
@@ -271,6 +277,38 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
   return { containerPath: opfPath, rootPath, spine, manifest, optionalFiles, toc, metadata, coverPath };
 }
 
+function listingsIn({ manifest, spine, toc }: EpubBookInfo): number {
+  const contentsEntries = (items: EpubTocItem[] = []): number => items.reduce((total, { children }) => total + 1 + contentsEntries(children), 0);
+  return manifest.length + spine.length + contentsEntries(toc?.children);
+}
+
+function trailingPaths(path: string): string[] {
+  const trailing: string[] = [];
+  for (let slash = path.lastIndexOf('/'); slash > 0 && trailing.length < TRAILING_PATHS_COMPARED; slash = path.lastIndexOf('/', slash - 1)) {
+    trailing.push(path.slice(slash + 1));
+  }
+  return trailing;
+}
+
+function spineIndexLookup(spine: EpubBookInfo['spine']): (href: string) => number {
+  const byPath = new Map<string, number>();
+  const byTrailingPath = new Map<string, number>();
+  for (const [index, item] of spine.entries()) {
+    const path = normalizeZipPath(item.href);
+    if (byPath.has(path)) continue;
+    byPath.set(path, index);
+    for (const trailing of trailingPaths(path)) {
+      if (!byTrailingPath.has(trailing)) byTrailingPath.set(trailing, index);
+    }
+  }
+  return (href) => {
+    const path = normalizeZipPath(href.split('#')[0]);
+    const matches = [byPath.get(path), byTrailingPath.get(path), ...trailingPaths(path).map((trailing) => byPath.get(trailing))];
+    const found = matches.filter((index) => index !== undefined);
+    return found.length ? Math.min(...found) : -1;
+  };
+}
+
 /**
  * The contents title for the spine item holding `chapterHref`: its own entry, else the nearest entry before it in
  * reading order, as a reader shows it. Within one file only the first entry can be placed without the text offset.
@@ -278,13 +316,7 @@ async function parseEpub(epubPath: string): Promise<EpubBookInfo> {
 export function chapterTitleForHref(info: Pick<EpubBookInfo, 'spine' | 'toc'>, chapterHref: string): string | null {
   const wanted = normalizeZipPath(chapterHref.split('#')[0]);
   if (!wanted) return null;
-  const spineIndexOf = (href: string) => {
-    const path = normalizeZipPath(href.split('#')[0]);
-    return info.spine.findIndex((item) => {
-      const spinePath = normalizeZipPath(item.href);
-      return spinePath === path || spinePath.endsWith(`/${path}`) || path.endsWith(`/${spinePath}`);
-    });
-  };
+  const spineIndexOf = spineIndexLookup(info.spine);
   const target = spineIndexOf(wanted);
   if (target < 0) return null;
   let best: { label: string; spineIndex: number } | null = null;
@@ -345,9 +377,18 @@ export class EpubService {
     const built = buildEpubMediaOverlayPlaylist(absolutePath, entry.info, bookId, fileId);
     playlists.set(key, built);
     // A failure is not kept, so the next request tries again.
-    built.catch(() => {
-      if (playlists.get(key) === built) playlists.delete(key);
-    });
+    built.then(
+      ({ items }) => {
+        entry.playlistClips = (entry.playlistClips ?? 0) + items.length;
+        for (const past of entriesPastBudget(this.cache.values(), ({ playlistClips }) => playlistClips ?? 0, MAX_CACHED_CLIPS)) {
+          past.playlists = undefined;
+          past.playlistClips = 0;
+        }
+      },
+      () => {
+        if (playlists.get(key) === built) playlists.delete(key);
+      },
+    );
     return built;
   }
 
@@ -503,9 +544,10 @@ export class EpubService {
     for (const item of info.manifest) validPaths.add(normalizeZipPath(item.href));
     for (const path of info.optionalFiles ?? []) validPaths.add(normalizeZipPath(path));
 
-    const entry: CacheEntry = { info, mtime: mtimeMs, validPaths, lastAccessed: Date.now() };
+    const entry: CacheEntry = { path: epubPath, info, mtime: mtimeMs, validPaths, lastAccessed: Date.now() };
     this.evict();
     this.cache.set(epubPath, entry);
+    for (const past of entriesPastBudget(this.cache.values(), ({ info }) => listingsIn(info), MAX_CACHED_LISTINGS)) this.cache.delete(past.path);
     return entry;
   }
 

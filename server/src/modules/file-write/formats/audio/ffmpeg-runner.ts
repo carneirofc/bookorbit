@@ -1,5 +1,7 @@
 import { spawn } from 'child_process';
 
+import { localToolEnv } from '../../../../common/utils/child-process-env';
+
 const FFMPEG_STALL_MIN_MS = 120_000;
 /**
  * The slowest storage a write is waited out on. FFmpeg falls silent while the kernel flushes what
@@ -40,7 +42,7 @@ export function runFfmpeg(binary: string, args: string[]): Promise<void> {
   const fullArgs = ['-progress', 'pipe:1', ...args];
 
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, fullArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binary, fullArgs, { env: localToolEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     const lastProgress = new Map<string, string>();
     let partialLine = '';
     let stderr = '';

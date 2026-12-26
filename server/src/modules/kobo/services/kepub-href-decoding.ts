@@ -3,6 +3,8 @@ import { posix } from 'path';
 import { ZipArchive } from 'archiver';
 import * as unzipper from 'unzipper';
 
+import { readZipEntry } from '../../../common/zip-entry-buffer';
+
 // kepubify looks a manifest href up in the archive exactly as written, so a chapter listed as
 // `Text/My%20Chapter.xhtml` but stored as `Text/My Chapter.xhtml` is shipped unconverted. With no
 // KoboSpans in it a Kobo can only bookmark the chapter's start, and every synced position snaps
@@ -94,7 +96,7 @@ async function rewriteOpf(epubPath: string, outputPath: string, rewrite: (opf: s
 
   try {
     const mimetype = pkg.files.find((file) => file.path === 'mimetype');
-    if (mimetype) await append(await readBounded(mimetype), { name: 'mimetype', store: true });
+    if (mimetype) await append(await readZipEntry(mimetype, MAX_PACKAGE_BYTES), { name: 'mimetype', store: true });
     for (const file of pkg.files) {
       if (file.type !== 'File' || file.path === 'mimetype') continue;
       await append(file.path === pkg.opfPath ? Buffer.from(rewrite(pkg.opf), 'utf8') : file.stream(), { name: file.path });
@@ -112,15 +114,10 @@ async function readPackageDocument(epubPath: string): Promise<PackageDocument | 
   if (zip.files.length > MAX_ENTRIES) return null;
   const container = zip.files.find((file) => file.path === 'META-INF/container.xml');
   if (!container) return null;
-  const opfPath = /full-path=(["'])([^"']+)\1/.exec((await readBounded(container)).toString('utf8'))?.[2];
+  const opfPath = /full-path=(["'])([^"']+)\1/.exec((await readZipEntry(container, MAX_PACKAGE_BYTES)).toString('utf8'))?.[2];
   const opfEntry = opfPath ? zip.files.find((file) => file.path === opfPath) : undefined;
   if (!opfPath || !opfEntry) return null;
-  return { files: zip.files, opfPath, opf: (await readBounded(opfEntry)).toString('utf8') };
-}
-
-async function readBounded(file: unzipper.File): Promise<Buffer> {
-  if (file.uncompressedSize > MAX_PACKAGE_BYTES) throw new Error(`EPUB entry ${file.path} is too large to read`);
-  return file.buffer();
+  return { files: zip.files, opfPath, opf: (await readZipEntry(opfEntry, MAX_PACKAGE_BYTES)).toString('utf8') };
 }
 
 /** Decodes the path of an href; a fragment is left as written. */

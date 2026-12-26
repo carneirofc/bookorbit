@@ -7,6 +7,14 @@ function coded(ExceptionType: UploadExceptionConstructor, errorCode: UploadError
   return new ExceptionType({ errorCode, message });
 }
 
+function exceptionWithStatus(status: HttpStatus): UploadExceptionConstructor {
+  return class extends HttpException {
+    constructor(response: object) {
+      super(response, status);
+    }
+  };
+}
+
 export const uploadError = {
   tooLarge: (message: string) => coded(PayloadTooLargeException, UploadErrorCode.TooLarge, message),
   empty: () => coded(BadRequestException, UploadErrorCode.Empty, 'File must not be empty'),
@@ -20,14 +28,12 @@ export const uploadError = {
   checksumMismatch: (message: string) => coded(BadRequestException, UploadErrorCode.ChecksumMismatch, message),
   sessionExpired: () => coded(GoneException, UploadErrorCode.SessionExpired, 'Upload session has expired'),
   invalidSessionState: (message: string) => coded(ConflictException, UploadErrorCode.SessionStateInvalid, message),
-  storageFull: (message: string) =>
+  storageFull: (message = 'The server does not have enough storage for this upload') =>
+    coded(exceptionWithStatus(HttpStatus.INSUFFICIENT_STORAGE), UploadErrorCode.StorageFull, message),
+  tooManyOpen: () =>
     coded(
-      class extends HttpException {
-        constructor(response: object) {
-          super(response, HttpStatus.INSUFFICIENT_STORAGE);
-        }
-      },
-      UploadErrorCode.StorageFull,
-      message,
+      exceptionWithStatus(HttpStatus.TOO_MANY_REQUESTS),
+      UploadErrorCode.TooManyOpen,
+      'You have too many unfinished uploads. Finish or cancel one, or try again in an hour.',
     ),
 };

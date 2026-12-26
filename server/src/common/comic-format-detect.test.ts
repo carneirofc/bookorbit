@@ -22,9 +22,13 @@ function makeHandle(bytes: number[]): MockFileHandle {
 describe('detectComicContainerFormat', () => {
   beforeEach(() => vi.resetAllMocks());
 
-  it('returns "cb7" immediately without reading the file', async () => {
+  it('keeps "cb7" for a 7z signature and corrects a ZIP or RAR stored as "cb7"', async () => {
+    mockOpen.mockResolvedValueOnce(makeHandle([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]));
     await expect(detectComicContainerFormat('/a.cb7', 'cb7')).resolves.toBe('cb7');
-    expect(mockOpen).not.toHaveBeenCalled();
+    mockOpen.mockResolvedValueOnce(makeHandle([0x50, 0x4b, 0x03, 0x04]));
+    await expect(detectComicContainerFormat('/zip.cb7', 'cb7')).resolves.toBe('cbz');
+    mockOpen.mockResolvedValueOnce(makeHandle([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]));
+    await expect(detectComicContainerFormat('/rar.cb7', 'cb7')).resolves.toBe('cbr');
   });
 
   it('detects a ZIP file as "cbz" regardless of stored format', async () => {

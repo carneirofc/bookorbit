@@ -24,16 +24,11 @@ function startsWithSignature(buf: Buffer, bytesRead: number, signature: readonly
  * as .cbr. Extension-based classification routes them to the wrong reader;
  * magic bytes always tell the truth.
  *
- * Only overrides the stored format for cbz/cbr (ZIP vs RAR are the common
- * swap). CB7 (7-zip) has no overlap with either and is passed through as-is.
- *
  * Falls back to storedFmt on any I/O error (file not found, permission denied,
  * truncated file) so callers get predictable behaviour and produce a clear
  * downstream error rather than an unexpected I/O exception.
  */
 export async function detectComicContainerFormat(absolutePath: string, storedFmt: ComicContainerFormat): Promise<ComicContainerFormat> {
-  if (storedFmt === 'cb7') return 'cb7';
-
   let fh: Awaited<ReturnType<typeof open>> | undefined;
   try {
     fh = await open(absolutePath, 'r');

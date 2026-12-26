@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
+import { redactUrlCredentials } from '../../../common/utils/log-url.utils';
 import { decodeSyncToken } from './kobo-sync-token';
 
 /** The Kobo services a device is relayed to: its store API, and the reading services that hold its notebooks. */
@@ -172,7 +173,7 @@ export class KoboProxyService {
     } catch (err: unknown) {
       const errorClass = err instanceof Error ? err.name : 'UnknownError';
       const errorMessage = sanitizeLogValue(err instanceof Error ? err.message : 'unknown error');
-      const sanitizedUrl = sanitizeLogValue(targetUrl);
+      const sanitizedUrl = sanitizeLogValue(redactUrlCredentials(targetUrl));
       this.logger.warn(
         `[kobo.proxy] [fail] deviceId=${deviceId ?? 'unknown'} durationMs=${Date.now() - startedAt} errorClass=${errorClass} error="${errorMessage}" targetUrl="${sanitizedUrl}" - upstream Kobo relay failed`,
       );

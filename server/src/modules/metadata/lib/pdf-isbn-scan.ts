@@ -1,6 +1,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 
+import { localToolEnv } from '../../../common/utils/child-process-env';
 import { findIsbnInText, type IsbnHit, mergeIsbnHits } from './isbn-detect';
 
 const execFileAsync = promisify(execFile);
@@ -21,6 +22,7 @@ function pageWindows(pageCount: number | null): [number, number][] {
 
 async function pageText(absolutePath: string, first: number, last: number): Promise<string> {
   const { stdout } = await execFileAsync('pdftotext', ['-q', '-enc', 'UTF-8', '-f', String(first), '-l', String(last), absolutePath, '-'], {
+    env: localToolEnv(),
     timeout: PDFTOTEXT_TIMEOUT_MS,
     maxBuffer: PDFTOTEXT_MAX_BUFFER_BYTES,
   });

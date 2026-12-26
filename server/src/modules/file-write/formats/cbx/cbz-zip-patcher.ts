@@ -1,6 +1,7 @@
 import { dirname, join } from 'path';
 import { randomUUID } from 'crypto';
 import * as unzipper from 'unzipper';
+import { PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../../../common/zip-entry-buffer';
 import { replaceFileAtomically } from '../shared/atomic-file-replace';
 import { writeZipArchive, type ZipRewriteEntry } from '../shared/zip-rewrite';
 
@@ -33,7 +34,7 @@ export async function readComicInfoFromZip(filePath: string): Promise<string | n
   const zip = await openZipFile(filePath);
   const entry = zip.files.find((f) => isComicInfoEntry(f.path));
   if (!entry) return null;
-  return (await entry.buffer()).toString('utf-8');
+  return (await readZipMarkup(entry, PACKAGE_DOCUMENT_MAX_BYTES)).toString('utf-8');
 }
 
 export async function writeComicInfoToZip(filePath: string, xmlContent: string): Promise<void> {

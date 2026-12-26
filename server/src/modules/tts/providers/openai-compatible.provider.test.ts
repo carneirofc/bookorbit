@@ -28,14 +28,10 @@ function makeProvider(
   });
 }
 
-function mockFetchResponse(body: unknown, ok = true, status = 200): Response {
-  return {
-    ok,
-    status,
-    arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)),
-    text: () => Promise.resolve(typeof body === 'string' ? body : ''),
-    json: () => Promise.resolve(body),
-  } as unknown as Response;
+vi.mock('../../../common/utils/safe-fetch', () => ({ safeFetch: (url: string, init: RequestInit) => fetch(url, init) }));
+
+function mockFetchResponse(body: unknown, status = 200): Response {
+  return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
 }
 
 describe('OpenAiCompatibleProvider', () => {
@@ -154,7 +150,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('throws when API returns non-ok response', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('Internal Server Error', false, 500));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('Internal Server Error', 500));
 
       await expect(provider.synthesize('hello', 'alloy', 1.0, 'mp3')).rejects.toThrow('TTS API error 500');
     });
@@ -163,7 +159,7 @@ describe('OpenAiCompatibleProvider', () => {
   describe('listVoices', () => {
     it('returns empty array when API returns 404 without static voices', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', false, 404));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', 404));
 
       const voices = await provider.listVoices();
       expect(voices).toEqual([]);
@@ -171,7 +167,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('returns static voices when API returns 404 and static voices are configured', async () => {
       const provider = makeProvider({ staticVoices: STATIC_VOICES });
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', false, 404));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', 404));
 
       const voices = await provider.listVoices();
       expect(voices).toHaveLength(2);
@@ -197,7 +193,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('returns empty array when API returns 404', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', false, 404));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', 404));
 
       const voices = await provider.listVoices();
       expect(voices).toEqual([]);
@@ -400,7 +396,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('throws when API returns non-ok non-404 response', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('Server error', false, 500));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('Server error', 500));
 
       await expect(provider.listVoices()).rejects.toThrow('Voice list API error 500');
     });
@@ -475,7 +471,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('returns null when API returns 404', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', false, 404));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', 404));
 
       const result = await provider.discoverVoicesLive();
       expect(result).toBeNull();
@@ -483,7 +479,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('does NOT fall back to static voices (returns null on 404 even when static voices configured)', async () => {
       const provider = makeProvider({ staticVoices: STATIC_VOICES });
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', false, 404));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('', 404));
 
       const result = await provider.discoverVoicesLive();
       expect(result).toBeNull();
@@ -491,7 +487,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('throws when API returns non-ok non-404 response', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('Server error', false, 500));
+      vi.spyOn(global, 'fetch').mockResolvedValue(mockFetchResponse('Server error', 500));
 
       await expect(provider.discoverVoicesLive()).rejects.toThrow('Voice discovery API error 500');
     });
@@ -534,9 +530,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('returns connected=true when /models fails but /audio/voices succeeds', async () => {
       const provider = makeProvider();
-      vi.spyOn(global, 'fetch')
-        .mockResolvedValueOnce(mockFetchResponse('not found', false, 404))
-        .mockResolvedValueOnce(mockFetchResponse([]));
+      vi.spyOn(global, 'fetch').mockResolvedValueOnce(mockFetchResponse('not found', 404)).mockResolvedValueOnce(mockFetchResponse([]));
 
       const result = await provider.testConnection();
       expect(result.connected).toBe(true);
@@ -544,9 +538,7 @@ describe('OpenAiCompatibleProvider', () => {
 
     it('still probes the network when voice discovery is disabled', async () => {
       const provider = makeProvider({ staticVoices: STATIC_VOICES, supportsVoiceDiscovery: false });
-      vi.spyOn(global, 'fetch')
-        .mockResolvedValueOnce(mockFetchResponse('not found', false, 404))
-        .mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      vi.spyOn(global, 'fetch').mockResolvedValueOnce(mockFetchResponse('not found', 404)).mockRejectedValueOnce(new Error('ECONNREFUSED'));
 
       const result = await provider.testConnection();
       expect(result.connected).toBe(false);
@@ -556,14 +548,7 @@ describe('OpenAiCompatibleProvider', () => {
 
   describe('synthesizeCaptioned', () => {
     function mockCaptionedResponse(payload: unknown, status = 200): Response {
-      const encoded = Buffer.from(JSON.stringify(payload), 'utf8');
-      return {
-        ok: status >= 200 && status < 300,
-        status,
-        arrayBuffer: () => Promise.resolve(encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)),
-        text: () => Promise.resolve(encoded.toString('utf8')),
-        json: () => Promise.resolve(payload),
-      } as unknown as Response;
+      return new Response(JSON.stringify(payload), { status });
     }
 
     const CAPTIONED_PAYLOAD = {

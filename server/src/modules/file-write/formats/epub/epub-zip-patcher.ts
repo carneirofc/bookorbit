@@ -5,6 +5,7 @@ import { Logger } from '@nestjs/common';
 import { ERR_AMBIGUOUS_ARCHIVE } from '@zip.js/zip.js';
 import * as unzipper from 'unzipper';
 import { sanitizeLogValue } from '../../../../common/utils/log-sanitize.utils';
+import { COVER_IMAGE_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipEntry, readZipMarkup } from '../../../../common/zip-entry-buffer';
 import { replaceFileAtomically } from '../shared/atomic-file-replace';
 import { writeZipArchive, type ZipRewriteEntry } from '../shared/zip-rewrite';
 import { rewriteEpubZip } from './epub-zip-rewrite';
@@ -14,25 +15,19 @@ const EPUB_ZIP_REWRITE_EVENT = 'epub_zip.rewrite';
 
 const logger = new Logger('EpubZipPatcher');
 
-export async function readEntryBuffer(filePath: string, entryPath: string, maxBytes?: number): Promise<Buffer> {
+async function findEntry(filePath: string, entryPath: string): Promise<unzipper.File> {
   const zip = await unzipper.Open.file(filePath);
   const entry = zip.files.find((f) => f.path === entryPath);
   if (!entry) throw new Error(`Entry not found in EPUB: ${entryPath}`);
-  if (maxBytes === undefined) return entry.buffer();
-  if (entry.uncompressedSize > maxBytes) throw new Error('EPUB entry exceeds the byte limit');
-
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of entry.stream() as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > maxBytes) throw new Error('EPUB entry exceeds the byte limit');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, size);
+  return entry;
 }
 
-export async function readEntry(filePath: string, entryPath: string, maxBytes?: number): Promise<string> {
-  return (await readEntryBuffer(filePath, entryPath, maxBytes)).toString('utf-8');
+export async function readEntryBuffer(filePath: string, entryPath: string, maxBytes = COVER_IMAGE_MAX_BYTES): Promise<Buffer> {
+  return readZipEntry(await findEntry(filePath, entryPath), maxBytes);
+}
+
+export async function readEntry(filePath: string, entryPath: string, maxBytes = PACKAGE_DOCUMENT_MAX_BYTES): Promise<string> {
+  return (await readZipMarkup(await findEntry(filePath, entryPath), maxBytes)).toString('utf-8');
 }
 
 export async function listEntryPaths(filePath: string): Promise<string[]> {

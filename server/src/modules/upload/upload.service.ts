@@ -587,7 +587,7 @@ export class UploadService {
           parsed = { title: pdf.title, publisher: pdf.publisher, authors: pdf.authors, seriesName: null, seriesIndex: null };
         }
       } else if (isAudioFormat(format)) {
-        parsed = await extractAudioMetadata(tempPath);
+        parsed = await extractAudioMetadata(tempPath, { cover: false });
       }
 
       if (!parsed) return fallback;

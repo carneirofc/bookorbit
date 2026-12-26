@@ -3,19 +3,12 @@ vi.mock('./opf-parser', () => ({ parseOpf: vi.fn() }));
 
 import * as unzipper from 'unzipper';
 
+import { fakeZipEntry } from '../../../common/test-utils/zip-fixture';
 import { parseOpf } from './opf-parser';
 import { extractEpubFixedLayout, extractEpubMetadata, isPrePaginated } from './epub';
 
 const mockOpenFile = (unzipper as any).Open.file as vi.Mock;
 const mockParseOpf = parseOpf as MockedFunction<typeof parseOpf>;
-
-function zipFile(path: string, content: string | Buffer) {
-  const buf = typeof content === 'string' ? Buffer.from(content) : content;
-  return {
-    path,
-    buffer: () => Promise.resolve(buf),
-  };
-}
 
 describe('extractEpubMetadata', () => {
   beforeEach(() => vi.resetAllMocks());
@@ -30,7 +23,7 @@ describe('extractEpubMetadata', () => {
     `;
 
     mockOpenFile.mockResolvedValue({
-      files: [zipFile('META-INF/container.xml', containerXml), zipFile('OPS/content.opf', '<package/>')],
+      files: [fakeZipEntry('META-INF/container.xml', containerXml), fakeZipEntry('OPS/content.opf', '<package/>')],
     });
 
     mockParseOpf.mockReturnValue({
@@ -55,7 +48,7 @@ describe('extractEpubMetadata', () => {
     const containerXml = `<container><rootfiles><rootfile full-path="/OPS/content.opf" /></rootfiles></container>`;
 
     mockOpenFile.mockResolvedValue({
-      files: [zipFile('META-INF/container.xml', containerXml), zipFile('OPS/content.opf', '<package/>')],
+      files: [fakeZipEntry('META-INF/container.xml', containerXml), fakeZipEntry('OPS/content.opf', '<package/>')],
     });
 
     mockParseOpf.mockReturnValue({
@@ -88,9 +81,9 @@ describe('extractEpubMetadata', () => {
 
     mockOpenFile.mockResolvedValue({
       files: [
-        zipFile('META-INF/container.xml', containerXml),
-        zipFile('content.opf', opfXml),
-        zipFile('copyright.xhtml', '<html><body><p>ISBN: 978-0-306-40615-7</p></body></html>'),
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry('content.opf', opfXml),
+        fakeZipEntry('copyright.xhtml', '<html><body><p>ISBN: 978-0-306-40615-7</p></body></html>'),
       ],
     });
 
@@ -118,9 +111,9 @@ describe('extractEpubMetadata', () => {
 
     mockOpenFile.mockResolvedValue({
       files: [
-        zipFile('META-INF/container.xml', containerXml),
-        zipFile('content.opf', opfXml),
-        zipFile('copyright.xhtml', '<html><body><p>ISBN: 978-1-63576-626-4</p></body></html>'),
+        fakeZipEntry('META-INF/container.xml', containerXml),
+        fakeZipEntry('content.opf', opfXml),
+        fakeZipEntry('copyright.xhtml', '<html><body><p>ISBN: 978-1-63576-626-4</p></body></html>'),
       ],
     });
 
@@ -169,7 +162,7 @@ describe('extractEpubFixedLayout', () => {
   function mockEpub(renditionLayout: string | null) {
     const containerXml = `<container><rootfiles><rootfile full-path="content.opf" /></rootfiles></container>`;
     mockOpenFile.mockResolvedValue({
-      files: [zipFile('META-INF/container.xml', containerXml), zipFile('content.opf', '<package/>')],
+      files: [fakeZipEntry('META-INF/container.xml', containerXml), fakeZipEntry('content.opf', '<package/>')],
     });
     mockParseOpf.mockReturnValue({ renditionLayout } as never);
   }
@@ -202,7 +195,7 @@ describe('extractEpubFixedLayout', () => {
   it('returns null when the OPF itself cannot be parsed', async () => {
     const containerXml = `<container><rootfiles><rootfile full-path="content.opf" /></rootfiles></container>`;
     mockOpenFile.mockResolvedValue({
-      files: [zipFile('META-INF/container.xml', containerXml), zipFile('content.opf', '<package/>')],
+      files: [fakeZipEntry('META-INF/container.xml', containerXml), fakeZipEntry('content.opf', '<package/>')],
     });
     mockParseOpf.mockImplementation(() => {
       throw new Error('malformed xml');

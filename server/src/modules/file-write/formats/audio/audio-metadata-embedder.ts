@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
+import { localToolEnv } from '../../../../common/utils/child-process-env';
 import { audioToolsConfig } from '../../../../config/config';
 import { execFile as execFileCallback } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -200,6 +201,7 @@ function outputMuxer(format: string, streams: ProbedStream[] | null): string | u
 async function probeStreams(filePath: string, ffprobePath: string): Promise<ProbedStream[] | null> {
   try {
     const { stdout } = await execFile(ffprobePath, ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', filePath], {
+      env: localToolEnv(),
       timeout: FFPROBE_TIMEOUT_MS,
     });
     const parsed = JSON.parse(String(stdout)) as { streams?: Array<{ codec_type?: unknown; codec_name?: unknown }> };
@@ -238,7 +240,7 @@ export async function probeAudioDurationMs(filePath: string, ffprobePath?: strin
     const { stdout } = await execFile(
       ffprobePath?.trim() || resolveFfprobePath(),
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath],
-      { timeout: 30_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 },
+      { env: localToolEnv(), timeout: 30_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 },
     );
     const seconds = Number(String(stdout).trim());
     return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null;

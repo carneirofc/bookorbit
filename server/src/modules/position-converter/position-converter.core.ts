@@ -5,8 +5,7 @@
  * and comparing normalized text, with search-based re-anchoring as repair.
  */
 
-import * as cheerio from 'cheerio';
-
+import { loadXmlMarkup } from '../../common/utils/xml-markup.utils';
 import { ChapterTextIndex, normalizeForSearch, type RawPoint, TextRun } from './chapter-text-index';
 import {
   CfiNode,
@@ -29,10 +28,18 @@ const ENGINE_TEXT_SPLIT_SIZE = 8192;
 /** KOReader sidecar text is truncated at 10000 chars; treat near-limit text as a prefix. */
 const TRUNCATED_TEXT_THRESHOLD = 9990;
 const EXACT_HINT_TOLERANCE_CP = 2;
+const CHARACTERS_A_TAG_WEIGHS = 64;
 
 export interface ChapterDocument {
   root: CfiNode;
   index: ChapterTextIndex;
+  weight: number;
+}
+
+function weightOfMarkup(xhtml: string): number {
+  let tags = 0;
+  for (let at = xhtml.indexOf('<'); at !== -1; at = xhtml.indexOf('<', at + 1)) tags++;
+  return xhtml.length + tags * CHARACTERS_A_TAG_WEIGHS;
 }
 
 export interface ConversionSuccess {
@@ -49,7 +56,8 @@ export interface ConversionFailure {
 export type ConversionResult = ConversionSuccess | ConversionFailure;
 
 export function parseChapterDocument(xhtml: string, canonicalKepub = false): ChapterDocument {
-  const $ = cheerio.load(decodeNamedEntities(xhtml), { xml: true });
+  const weight = weightOfMarkup(xhtml);
+  const $ = loadXmlMarkup(decodeNamedEntities(xhtml));
   if (canonicalKepub) {
     // Match the iOS CFI projection, retaining text order and semantic markup.
     $('span.koboSpan, div#book-columns, div#book-inner').each((_index, wrapper) => {
@@ -57,9 +65,9 @@ export function parseChapterDocument(xhtml: string, canonicalKepub = false): Cha
     });
   }
   const root = $.root()[0] as unknown as CfiNode;
-  if (xhtml.length < ENGINE_TEXT_SPLIT_SIZE) return { root, index: new ChapterTextIndex(root) };
+  if (xhtml.length < ENGINE_TEXT_SPLIT_SIZE) return { root, index: new ChapterTextIndex(root), weight };
   // CREngine splits source before entity decoding; decoded text lengths cannot determine its node indexes.
-  const rawRoot = cheerio.load(xhtml, { xml: { decodeEntities: false } }).root()[0] as unknown as CfiNode;
+  const rawRoot = loadXmlMarkup(xhtml, { decodeEntities: false }).root()[0] as unknown as CfiNode;
   const boundaries = new Map<CfiNode, number[]>();
   const visit = (node: CfiNode, raw: CfiNode) => {
     if (isTextNode(node) && Array.from(raw.data ?? '').length >= ENGINE_TEXT_SPLIT_SIZE) {
@@ -78,9 +86,7 @@ export function parseChapterDocument(xhtml: string, canonicalKepub = false): Cha
           }
         }
         const chunk = chars.slice(consumed, end).join('');
-        decoded += cheerio
-          .load(`<p>${decodeNamedEntities(chunk)}</p>`, { xml: true })('p')
-          .text();
+        decoded += loadXmlMarkup(`<p>${decodeNamedEntities(chunk)}</p>`)('p').text();
         offsets.push(decoded.length);
         consumed = end;
       }
@@ -92,7 +98,7 @@ export function parseChapterDocument(xhtml: string, canonicalKepub = false): Cha
     }
   };
   visit(root, rawRoot);
-  return { root, index: new ChapterTextIndex(root, boundaries) };
+  return { root, index: new ChapterTextIndex(root, boundaries), weight };
 }
 
 interface StructuralAnchor {
