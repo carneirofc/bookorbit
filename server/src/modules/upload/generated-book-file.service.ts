@@ -255,7 +255,7 @@ export class GeneratedBookFileService {
   private async loadBook(bookId: number, user: RequestUser) {
     const book = await this.repository.findBookPlacement(bookId);
     if (!book) throw new NotFoundException(`Book ${bookId} not found`);
-    await this.libraryService.verifyAccess(user, book.libraryId);
+    await this.libraryService.verifyAccessLevel(user, book.libraryId, 'editor');
     if (book.organizationMode === 'book_per_file') {
       throw new GeneratedFileError('not_allowed', 'Single-file libraries cannot hold more than one file per book');
     }

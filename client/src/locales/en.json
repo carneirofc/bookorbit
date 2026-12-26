@@ -7710,6 +7710,7 @@
         "choose-language": "Choose a language from the book’s menu.",
         "unsupported_language": "The speech model doesn’t support this language.",
         "library_read_only": "The library is read-only.",
+        "library_not_editable": "You need Editor access to this library.",
         "already-guide": "Already has a story guide.",
         "no-story-text": "No supported ebook file.",
         "same-story-text": "Another selected book has the same text.",

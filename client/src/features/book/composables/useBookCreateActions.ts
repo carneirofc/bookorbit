@@ -19,7 +19,7 @@ type CreateActionBook = Pick<BookCard, 'id' | 'title' | 'status' | 'libraryId' |
 export function useBookCreateActions(book: MaybeRefOrGetter<CreateActionBook | null | undefined>) {
   const { openReadAloudMenu } = useReadAloudMenuRequest()
   const { hasPermission, isDemoRestrictedAccount } = usePermissions()
-  const { isReadOnlyLibrary } = useLibraryPermissions()
+  const { hasLibraryPermission, isReadOnlyLibrary } = useLibraryPermissions()
   const { storyGuides, readAloud, supportsFeature } = useAppInfo()
   const { openStoryGuideBuild } = useStoryGuideBuildRequest()
 
@@ -36,7 +36,7 @@ export function useBookCreateActions(book: MaybeRefOrGetter<CreateActionBook | n
     const current = toValue(book)
     if (!current || current.status === 'missing') return false
     if (readAloud.value?.workerConfigured !== true) return false
-    if (!hasPermission(Permission.LibraryGenerateReadAloud) || isDemoRestrictedAccount.value) return false
+    if (!hasLibraryPermission(Permission.LibraryGenerateReadAloud, current.libraryId, 'editor') || isDemoRestrictedAccount.value) return false
     if (isReadOnlyLibrary(current.libraryId)) return false
     return hasReadAloudSources(current.files)
   })

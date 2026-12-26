@@ -2,6 +2,8 @@ import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { ForbiddenException } from '@nestjs/common';
+
 import type { RequestUser } from '../../common/types/request-user';
 import {
   fitGeneratedFilename,
@@ -94,11 +96,12 @@ describe('GeneratedBookFileService', () => {
       recordHashHistory: vi.fn().mockResolvedValue(undefined),
       updateFileStateAfterMetadataWrite: vi.fn().mockResolvedValue(undefined),
     };
+    const libraryService = { verifyAccessLevel: vi.fn().mockResolvedValue(undefined) };
     const fileLocks = { withLock: vi.fn((_path: string, fn: () => Promise<unknown>) => fn()) };
     const service = new GeneratedBookFileService(
       { beginFileWrites: vi.fn().mockResolvedValue(null) } as never,
       repository as never,
-      { verifyAccess: vi.fn().mockResolvedValue(undefined) } as never,
+      libraryService as never,
       validator as never,
       { assertWithinRoot: vi.fn().mockResolvedValue(undefined) } as never,
       uploads as never,
@@ -106,8 +109,22 @@ describe('GeneratedBookFileService', () => {
       fileLocks as never,
       fileWriteRepo as never,
     );
-    return { service, folder, uploads, fileWriteRepo, fileLocks, repository };
+    return { service, folder, uploads, fileWriteRepo, fileLocks, repository, libraryService };
   }
+
+  it('refuses to add or replace a file for someone without Editor access to the library', async () => {
+    const { service, folder, uploads, fileWriteRepo, libraryService } = makeService({ id: 321 });
+    libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+    const attempt = { bookId: 12, sourcePath: source, partialKey: 'abc', maxBytes: 1e12, user: USER };
+
+    await expect(service.addFile({ ...attempt, filename: 'novel.readaloud.epub' })).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.replaceFile({ ...attempt, fileId: 321 })).rejects.toBeInstanceOf(ForbiddenException);
+
+    expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(USER, 3, 'editor');
+    await expect(readdir(folder)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(uploads.registerBookFile).not.toHaveBeenCalled();
+    expect(fileWriteRepo.updateFileStateAfterMetadataWrite).not.toHaveBeenCalled();
+  });
 
   it('copies the file into the book folder and registers it without any upload size limit', async () => {
     const { service, folder, uploads } = makeService(null);

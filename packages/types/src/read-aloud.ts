@@ -197,6 +197,7 @@ export const READ_ALOUD_MAX_AUDIO_FILES = 2000;
 
 export type ReadAloudEligibilityReason =
   | "library_read_only"
+  | "library_not_editable"
   | "worker_not_configured"
   | "worker_unavailable"
   | "worker_incompatible"
