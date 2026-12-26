@@ -2,7 +2,6 @@ import { ValidationPipe } from '@nestjs/common';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { IoAdapter } from '@nestjs/platform-socket.io';
 import { Test } from '@nestjs/testing';
 import { ThrottlerModule } from '@nestjs/throttler';
 import type { ScanProgressEvent } from '@bookorbit/types';
@@ -15,6 +14,7 @@ import { AuditInterceptor } from '../../common/interceptors/audit.interceptor';
 import { PermissionService } from '../../common/services/permission.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
+import { NamespacedIoAdapter } from '../../common/utils/namespaced-io.adapter';
 import { appConfig, authConfig } from '../../config/config';
 import { DB } from '../../db';
 import { AchievementEventsService } from '../achievement/achievement-events.service';
@@ -78,7 +78,7 @@ describe('scan gateway over socket.io behind the global guards', () => {
     }).compile();
 
     app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter(), { logger: false });
-    app.useWebSocketAdapter(new IoAdapter(app));
+    app.useWebSocketAdapter(new NamespacedIoAdapter(app));
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
     app.useGlobalFilters(new GlobalExceptionFilter());
     await app.listen(0, '127.0.0.1');

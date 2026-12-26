@@ -1,7 +1,6 @@
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import { ValidationPipe } from '@nestjs/common';
-import { IoAdapter } from '@nestjs/platform-socket.io';
 import { Logger } from 'nestjs-pino';
 import type { ConfigType } from '@nestjs/config';
 import { AppModule } from './app.module';
@@ -30,6 +29,7 @@ import {
   shouldServeSpaFallback,
 } from './common/utils/bootstrap.utils';
 import { registerBrowserPolicyHeaders } from './common/utils/browser-policy.utils';
+import { NamespacedIoAdapter } from './common/utils/namespaced-io.adapter';
 import { applyStaticCacheHeaders } from './common/utils/static-cache.utils';
 import { demoCacheControl } from './common/utils/public-demo';
 
@@ -80,7 +80,7 @@ async function bootstrap() {
     done();
   });
 
-  app.useWebSocketAdapter(new IoAdapter(app));
+  app.useWebSocketAdapter(new NamespacedIoAdapter(app));
 
   app.setGlobalPrefix('api/v1', {
     exclude: ['api/kobo/:deviceToken/(.*)', 'api/v3/(.*)', 'api/UserStorage/(.*)'],
