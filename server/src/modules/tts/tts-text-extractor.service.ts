@@ -6,7 +6,7 @@ import { XMLParser } from 'fast-xml-parser';
 
 import type { TtsChapterText } from '@bookorbit/types';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import { CONTAINER_XML_MAX_BYTES, CONTENT_DOCUMENT_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../common/zip-entry-buffer';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readContentDocument, readZipMarkup } from '../../common/zip-entry-buffer';
 import { BookReadService } from '../book/book-read.service';
 
 const MAX_CACHE_ENTRIES = 100;
@@ -242,7 +242,7 @@ export class TtsTextExtractorService {
     const chapterFile = zip.files.find((f) => f.path === chapterPath);
     if (!chapterFile) throw new NotFoundException(`Chapter file not found: ${chapterPath}`);
 
-    const chapterContent = await readZipMarkup(chapterFile, CONTENT_DOCUMENT_MAX_BYTES);
+    const chapterContent = await readContentDocument(chapterFile);
     const blocks = htmlToBlocks(chapterContent.toString('utf8'));
 
     return {

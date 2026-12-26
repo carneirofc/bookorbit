@@ -29,10 +29,18 @@ const ENGINE_TEXT_SPLIT_SIZE = 8192;
 /** KOReader sidecar text is truncated at 10000 chars; treat near-limit text as a prefix. */
 const TRUNCATED_TEXT_THRESHOLD = 9990;
 const EXACT_HINT_TOLERANCE_CP = 2;
+const CHARACTERS_A_TAG_WEIGHS = 64;
 
 export interface ChapterDocument {
   root: CfiNode;
   index: ChapterTextIndex;
+  weight: number;
+}
+
+function weightOfMarkup(xhtml: string): number {
+  let tags = 0;
+  for (let at = xhtml.indexOf('<'); at !== -1; at = xhtml.indexOf('<', at + 1)) tags++;
+  return xhtml.length + tags * CHARACTERS_A_TAG_WEIGHS;
 }
 
 export interface ConversionSuccess {
@@ -49,6 +57,7 @@ export interface ConversionFailure {
 export type ConversionResult = ConversionSuccess | ConversionFailure;
 
 export function parseChapterDocument(xhtml: string, canonicalKepub = false): ChapterDocument {
+  const weight = weightOfMarkup(xhtml);
   const $ = cheerio.load(decodeNamedEntities(xhtml), { xml: true });
   if (canonicalKepub) {
     // Match the iOS CFI projection, retaining text order and semantic markup.
@@ -57,7 +66,7 @@ export function parseChapterDocument(xhtml: string, canonicalKepub = false): Cha
     });
   }
   const root = $.root()[0] as unknown as CfiNode;
-  if (xhtml.length < ENGINE_TEXT_SPLIT_SIZE) return { root, index: new ChapterTextIndex(root) };
+  if (xhtml.length < ENGINE_TEXT_SPLIT_SIZE) return { root, index: new ChapterTextIndex(root), weight };
   // CREngine splits source before entity decoding; decoded text lengths cannot determine its node indexes.
   const rawRoot = cheerio.load(xhtml, { xml: { decodeEntities: false } }).root()[0] as unknown as CfiNode;
   const boundaries = new Map<CfiNode, number[]>();
@@ -92,7 +101,7 @@ export function parseChapterDocument(xhtml: string, canonicalKepub = false): Cha
     }
   };
   visit(root, rawRoot);
-  return { root, index: new ChapterTextIndex(root, boundaries) };
+  return { root, index: new ChapterTextIndex(root, boundaries), weight };
 }
 
 interface StructuralAnchor {

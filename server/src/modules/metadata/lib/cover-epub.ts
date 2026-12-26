@@ -4,9 +4,9 @@ import { XMLParser } from 'fast-xml-parser';
 import { EPUB_AUDIO_COVER_MAX_BYTES, EPUB_AUDIO_COVER_PROPERTY } from '../../../common/epub-audio-cover';
 import {
   CONTAINER_XML_MAX_BYTES,
-  CONTENT_DOCUMENT_MAX_BYTES,
   COVER_IMAGE_MAX_BYTES,
   PACKAGE_DOCUMENT_MAX_BYTES,
+  readContentDocument,
   readZipEntry,
   readZipMarkup,
 } from '../../../common/zip-entry-buffer';
@@ -20,7 +20,7 @@ async function imageFromHtmlCoverPage(zip: unzipper.CentralDirectory, htmlItem: 
   if (!htmlHref) return null;
   const htmlFile = findInZip(zip, htmlHref, opfDir);
   if (!htmlFile) return null;
-  const html = (await readZipMarkup(htmlFile, CONTENT_DOCUMENT_MAX_BYTES)).toString('utf-8');
+  const html = (await readContentDocument(htmlFile)).toString('utf-8');
   const srcMatch = html.match(/<img[^<>]+src=["']([^"']+)["']/i);
   if (!srcMatch) return null;
   const imgSrc = srcMatch[1];

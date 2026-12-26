@@ -9,13 +9,13 @@ import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { bookFiles } from '../../db/schema';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
-import { CONTAINER_XML_MAX_BYTES, CONTENT_DOCUMENT_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readZipMarkup } from '../../common/zip-entry-buffer';
+import { CONTAINER_XML_MAX_BYTES, PACKAGE_DOCUMENT_MAX_BYTES, readContentDocument, readZipMarkup } from '../../common/zip-entry-buffer';
+import { ChapterDocumentCache } from './chapter-document-cache';
 import { ChapterDocument, parseChapterDocument } from './position-converter.core';
 
 type Db = NodePgDatabase<typeof schema>;
 
 const EVENT = 'position_converter.epub_dom';
-const CHAPTER_CACHE_MAX = 12;
 const SPINE_CACHE_MAX = 24;
 
 const xmlParser = new XMLParser({
@@ -115,7 +115,7 @@ export async function readEpubSpine(zip: unzipper.CentralDirectory): Promise<Epu
 export async function loadChapterFromZip(zip: unzipper.CentralDirectory, href: string, canonicalKepub = false): Promise<ChapterDocument | null> {
   const entry = findInZip(zip.files, href);
   if (!entry) return null;
-  const xhtml = (await readZipMarkup(entry, CONTENT_DOCUMENT_MAX_BYTES)).toString('utf-8');
+  const xhtml = (await readContentDocument(entry)).toString('utf-8');
   return parseChapterDocument(xhtml, canonicalKepub);
 }
 
@@ -134,7 +134,7 @@ function versionOf(entry: SpineCacheEntry): string {
 export class EpubDomService {
   private readonly logger = new Logger(EpubDomService.name);
   private readonly spineCache = new Map<number, SpineCacheEntry>();
-  private readonly chapterCache = new Map<string, ChapterDocument>();
+  private readonly chapterCache = new ChapterDocumentCache();
 
   constructor(@Inject(DB) private readonly db: Db) {}
 
@@ -191,21 +191,14 @@ export class EpubDomService {
 
     const cacheKey = `${bookFileId}:${entry.format}:${entry.mtimeMs}:${chapterIndex}`;
     const cached = this.chapterCache.get(cacheKey);
-    if (cached) {
-      this.chapterCache.delete(cacheKey);
-      this.chapterCache.set(cacheKey, cached);
-      return cached;
-    }
+    if (cached) return cached;
 
     try {
+      this.chapterCache.makeRoom();
       const zip = await unzipper.Open.file(entry.absolutePath);
       const doc = await loadChapterFromZip(zip, href, entry.format === 'kepub');
       if (!doc) return null;
       this.chapterCache.set(cacheKey, doc);
-      while (this.chapterCache.size > CHAPTER_CACHE_MAX) {
-        const oldest = this.chapterCache.keys().next().value as string;
-        this.chapterCache.delete(oldest);
-      }
       return doc;
     } catch (error) {
       this.logFail(bookFileId, error);

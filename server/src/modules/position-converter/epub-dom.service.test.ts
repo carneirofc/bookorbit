@@ -5,6 +5,7 @@ import * as unzipper from 'unzipper';
 import { ZipArchive } from 'archiver';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { ZipEntryLimitError } from '../../common/zip-entry-buffer';
 import { collapsedPointToCfi } from './position-converter.core';
 import { EpubDomService, loadChapterFromZip, readEpubSpine } from './epub-dom.service';
 import { PositionConverterService } from './position-converter.service';
@@ -74,6 +75,18 @@ describe('EpubDomService', () => {
     const select = vi.fn().mockReturnValue({ from });
     return { select };
   }
+
+  it.each([
+    ['longer than 8 MB', () => `<html><body><p>${'a'.repeat(8 * 1024 * 1024)}</p></body></html>`],
+    ['holding more than 150,000 tags', () => `<html><body>${'a<b/>'.repeat(150_000)}</body></html>`],
+  ])('does not index a chapter %s', async (_case, chapter) => {
+    const heavyPath = join(dir, 'heavy.epub');
+    await buildEpub(heavyPath, { chapter: chapter() });
+
+    const loading = loadChapterFromZip(await unzipper.Open.file(heavyPath), 'OEBPS/text/ch1.xhtml').then(() => 'indexed');
+
+    await expect(loading).rejects.toBeInstanceOf(ZipEntryLimitError);
+  });
 
   it('reads the spine in order from a real zip', async () => {
     const zip = await unzipper.Open.file(epubPath);
