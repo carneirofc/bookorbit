@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { OidcErrorCode } from '@bookorbit/types';
 import type { OidcAutoProvision, OidcClaimMapping } from '@bookorbit/types';
 
+import { assertSecretStaysOnServer } from '../../common/secrets/stored-secret-address';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { ensureSafeUrl, PrivateAddressException } from '../../common/utils/ssrf.utils';
 import { OidcProviderRepository } from './oidc-provider.repository';
@@ -86,6 +87,9 @@ export class OidcProviderService {
     },
   ) {
     const provider = await this.findBySlugOrFail(slug);
+    if (data.issuerUri !== undefined && data.clientSecret === undefined && provider.clientSecret) {
+      assertSecretStaysOnServer(provider.issuerUri, data.issuerUri);
+    }
     const updated = await this.repo.update(provider.id, data);
     if (!updated) throw new NotFoundException(`OIDC provider '${slug}' not found`);
     return updated;

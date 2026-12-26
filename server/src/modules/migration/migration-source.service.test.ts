@@ -219,6 +219,77 @@ describe('MigrationSourceService', () => {
     expect((result.connectionConfig as Record<string, unknown>).password).toBe('********');
   });
 
+  it.each([
+    {
+      moved: 'database to another host',
+      type: 'booklore',
+      saved: { host: 'db.example.com', port: 3306, user: 'admin', password: 'keep-this', database: 'booklore' },
+      sent: { host: 'elsewhere.example', port: 3306, user: 'admin', password: '********', database: 'booklore', ssl: true },
+    },
+    {
+      moved: 'database to another port',
+      type: 'booklore',
+      saved: { host: 'db.example.com', user: 'admin', password: 'keep-this', database: 'booklore' },
+      sent: { host: 'db.example.com', port: 3307, user: 'admin', password: '********', database: 'booklore' },
+    },
+    {
+      moved: 'Audiobookshelf server to another origin',
+      type: 'audiobookshelf',
+      saved: { mode: 'api', baseUrl: 'https://abs.example.com', apiToken: 'keep-this' },
+      sent: { mode: 'api', baseUrl: 'https://elsewhere.example', apiToken: '********' },
+    },
+    {
+      moved: 'database behind an unchanged web address',
+      type: 'booklore',
+      saved: { host: 'db.example.com', user: 'admin', password: 'keep-this', database: 'booklore' },
+      sent: { host: 'elsewhere.example', baseUrl: 'https://abs.example.com', user: 'admin', password: '********', database: 'booklore' },
+    },
+  ])('createSource never sends a saved credential along when it moves the $moved', async ({ type, saved, sent }) => {
+    const { service, adapter, repo } = createService({
+      listSources: vi.fn(() => Promise.resolve([buildSource({ type, connectionConfig: saved })])),
+    });
+
+    await expect(service.createSource({ type, name: 'Moved', connectionConfig: sent }, 42)).rejects.toMatchObject({
+      response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+    });
+
+    expect(adapter.validate).not.toHaveBeenCalled();
+    expect(repo.updateSource).not.toHaveBeenCalled();
+  });
+
+  it('createSource moves a source whose credential is entered again', async () => {
+    const { service, adapter } = createService();
+
+    await service.createSource(
+      {
+        type: 'audiobookshelf',
+        name: 'Moved',
+        connectionConfig: { mode: 'api', baseUrl: 'https://elsewhere.example', apiToken: 'entered-again' },
+      },
+      42,
+    );
+
+    expect(adapter.validate).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: 'https://elsewhere.example', apiToken: 'entered-again' }));
+  });
+
+  it('createSource keeps the credential when the address is only written differently', async () => {
+    const { service, repo } = createService();
+
+    await service.createSource(
+      {
+        type: 'booklore',
+        name: 'Same',
+        connectionConfig: { host: ' DB.example.com ', port: 3306, user: 'admin', password: '********', database: 'booklore' },
+      },
+      42,
+    );
+
+    expect(repo.updateSource).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ connectionConfig: expect.objectContaining({ password: 'real-secret-password' }) }),
+    );
+  });
+
   it('createSource inserts a new source when no existing source exists', async () => {
     const createSource = vi.fn((values: Record<string, unknown>) => Promise.resolve({ ...buildSource({ id: 11 }), ...values }));
     const { service, repo } = createService({

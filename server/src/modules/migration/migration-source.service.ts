@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 
+import { assertSecretStaysOnHost, assertSecretStaysOnServer } from '../../common/secrets/stored-secret-address';
 import type { MigrationSource } from '../../db/schema';
 import { CreateMigrationSourceDto } from './dto/create-migration-source.dto';
 import { TestMigrationSourceDto } from './dto/test-migration-source.dto';
@@ -10,6 +11,7 @@ import { MigrationRepository } from './migration.repository';
 import { SourceAdapterRegistry } from './adapters/source-adapter.registry';
 
 const ACTIVE_LIVE_STATES = new Set(['running']);
+const DEFAULT_DATABASE_PORT = 3306;
 
 @Injectable()
 export class MigrationSourceService {
@@ -143,6 +145,7 @@ export function resolveConnectionConfig(
 
   const existingConfig = encryption.decryptConfig(existingSource.connectionConfig);
   const resolved = { ...incoming };
+  if (Object.values(incoming).includes(PASSWORD_REDACTED_SENTINEL)) assertSameSourceServer(existingConfig, incoming);
 
   for (const [key, value] of Object.entries(resolved)) {
     if (typeof value === 'string' && value === PASSWORD_REDACTED_SENTINEL) {
@@ -151,6 +154,21 @@ export function resolveConnectionConfig(
   }
 
   return resolved;
+}
+
+function assertSameSourceServer(saved: Record<string, unknown>, incoming: Record<string, unknown>): void {
+  if (saved.baseUrl !== undefined || incoming.baseUrl !== undefined) {
+    assertSecretStaysOnServer(textOf(saved.baseUrl), textOf(incoming.baseUrl));
+  }
+  assertSecretStaysOnHost(databaseServer(saved), databaseServer(incoming));
+}
+
+function databaseServer(config: Record<string, unknown>): string {
+  return `${textOf(config.host).trim()}:${typeof config.port === 'number' ? config.port : DEFAULT_DATABASE_PORT}`;
+}
+
+function textOf(value: unknown): string {
+  return typeof value === 'string' ? value : '';
 }
 
 function buildUniqueSourceName(

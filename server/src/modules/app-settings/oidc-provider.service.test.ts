@@ -122,6 +122,28 @@ describe('OidcProviderService', () => {
       expect(repo.update).toHaveBeenCalledWith(1, { displayName: 'Keycloak Updated' });
     });
 
+    it('keeps the client secret from following the provider to another address', async () => {
+      const saved = { id: 1, slug: 'keycloak', issuerUri: 'https://sso.example.com/realms/books', clientSecret: 'stored' };
+      repo.findBySlug.mockResolvedValue(saved as never);
+
+      await expect(service.update('keycloak', { issuerUri: 'https://elsewhere.example/realms/books' })).rejects.toMatchObject({
+        response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+      });
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it('moves a provider on the same server, with its secret entered again, or without one', async () => {
+      const saved = { id: 1, slug: 'keycloak', issuerUri: 'https://sso.example.com/realms/books', clientSecret: 'stored' };
+      repo.findBySlug.mockResolvedValue(saved as never);
+      await service.update('keycloak', { issuerUri: 'https://sso.example.com/realms/library' });
+      await service.update('keycloak', { issuerUri: 'https://elsewhere.example/realms/books', clientSecret: 'entered-again' });
+
+      repo.findBySlug.mockResolvedValue({ ...saved, clientSecret: null } as never);
+      await service.update('keycloak', { issuerUri: 'https://elsewhere.example/realms/books' });
+
+      expect(repo.update).toHaveBeenCalledTimes(3);
+    });
+
     it('throws when provider not found', async () => {
       repo.findBySlug.mockResolvedValue(null as never);
       await expect(service.update('missing', { displayName: 'X' })).rejects.toThrow(NotFoundException);
