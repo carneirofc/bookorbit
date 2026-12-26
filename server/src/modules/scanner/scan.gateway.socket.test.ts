@@ -15,6 +15,7 @@ import { AuditInterceptor } from '../../common/interceptors/audit.interceptor';
 import { PermissionService } from '../../common/services/permission.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
+import { SocketSessionWatch } from '../../common/utils/ws-session-watch';
 import { appConfig, authConfig } from '../../config/config';
 import { DB } from '../../db';
 import { AchievementEventsService } from '../achievement/achievement-events.service';
@@ -50,6 +51,7 @@ describe('scan gateway over socket.io behind the global guards', () => {
   let token: string;
   const authService = { validateSessionUser: vi.fn<(...args: unknown[]) => Promise<RequestUser | null>>() };
   const scopeRepo = {
+    findGrantedLevels: vi.fn(() => Promise.resolve([{ id: READABLE_LIBRARY, accessLevel: 'viewer' }])),
     findGrantedLevel: vi.fn((_userId: number, libraryId: number) => Promise.resolve(libraryId === READABLE_LIBRARY ? 'viewer' : null)),
   };
   const clients: ClientSocket[] = [];
@@ -65,7 +67,7 @@ describe('scan gateway over socket.io behind the global guards', () => {
         { provide: JwtService, useValue: new JwtService({ secret: 'scan-gateway-socket-test' }) },
         { provide: AuthService, useValue: authService },
         AuthenticatorService,
-        { provide: ApiKeyAuthenticator, useValue: { authenticate: vi.fn() } },
+        { provide: ApiKeyAuthenticator, useValue: { authenticate: vi.fn(), actorForStoredKey: vi.fn() } },
         { provide: ScannerRepository, useValue: {} },
         { provide: LibraryScopeService, useValue: new LibraryScopeService(scopeRepo as never) },
         { provide: authConfig.KEY, useValue: { publicDemo: false } },
@@ -184,6 +186,45 @@ describe('scan gateway over socket.io behind the global guards', () => {
 
     client.close();
     await vi.waitFor(() => expect(gateway.hasLibraryListeners(READABLE_LIBRARY)).toBe(false));
+  });
+
+  describe('while a socket stays open', () => {
+    beforeEach(() => {
+      Object.assign(app.get(AuthenticatorService), { socketSessions: new SocketSessionWatch(50) });
+      authService.validateSessionUser.mockResolvedValue(reader);
+    });
+
+    async function subscribed(): Promise<ClientSocket> {
+      const client = connect();
+      await nextEvent(client, 'connect');
+      client.emit('subscribe:library', READABLE_LIBRARY);
+      await vi.waitFor(() => expect(gateway.server.adapter.rooms.get(`library:${READABLE_LIBRARY}`)?.has(client.id!)).toBe(true));
+      return client;
+    }
+
+    it.each([
+      ['its session is revoked', () => authService.validateSessionUser.mockResolvedValue(null)],
+      ['the library is taken away', () => scopeRepo.findGrantedLevels.mockResolvedValueOnce([])],
+    ])('closes it for a fresh sign-in when %s', async (_why, change) => {
+      const client = await subscribed();
+      const unauthorized = collect(client, 'unauthorized');
+      const closed = nextEvent(client, 'disconnect');
+
+      change();
+
+      await expect(closed).resolves.toBe('io server disconnect');
+      expect(unauthorized).toEqual([{ reason: 'invalid_token' }]);
+      expect(gateway.hasLibraryListeners(READABLE_LIBRARY)).toBe(false);
+    });
+
+    it('leaves it alone while nothing changed', async () => {
+      const client = await subscribed();
+      authService.validateSessionUser.mockClear();
+
+      await vi.waitFor(() => expect(authService.validateSessionUser.mock.calls.length).toBeGreaterThan(2));
+
+      expect(client.connected).toBe(true);
+    });
   });
 
   it('drops a subscribe that arrives mid-handshake from a session that turns out to be revoked', async () => {
