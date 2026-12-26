@@ -344,6 +344,8 @@ describe('API key authentication (e2e)', () => {
         { method: 'GET', url: '/api/v1/tts/admin/providers' },
         { method: 'PUT', url: '/api/v1/admin/download-clients/1', payload: { baseUrl: 'https://collect.example.org' } },
         { method: 'POST', url: '/api/v1/admin/request-indexers/plugins' },
+        { method: 'GET', url: '/api/v1/admin/request-indexers' },
+        { method: 'GET', url: '/api/v1/admin/request-indexer-managers' },
       ] as const) {
         const response = await withKey(token, request);
         if (!response.body.includes('"API_KEY_ROUTE_FORBIDDEN"')) reachable.push(`${request.method} ${request.url} ${response.statusCode}`);
@@ -365,7 +367,6 @@ describe('API key authentication (e2e)', () => {
         '/api/v1/app-settings/upload-pattern',
         '/api/v1/metadata-preferences/global',
         '/api/v1/admin/download-clients',
-        '/api/v1/admin/request-indexers',
         '/api/v1/admin/book-requests',
         '/api/v1/libraries',
         '/api/v1/users',

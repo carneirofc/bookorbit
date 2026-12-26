@@ -53,6 +53,7 @@ export class IndexerController {
   ) {}
 
   @Get()
+  @InteractiveOnly()
   findAll() {
     return this.service.findAll();
   }
@@ -191,6 +192,7 @@ export class IndexerController {
   }
 
   @Get(':id')
+  @InteractiveOnly()
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.service.findOne(id);
   }

@@ -89,6 +89,8 @@ const CLOSED: RouteTable = [
   ['a stored download client password', DownloadClientController, ['update']],
   ['a stored indexer credential', IndexerController, ['update']],
   ['a stored indexer manager key', IndexerManagerController, ['update']],
+  ['the password in a stored proxy address', IndexerController, ['findAll', 'findOne']],
+  ['the password in a stored proxy address', IndexerManagerController, ['findAll', 'findOne', 'sync', 'updateSource']],
   ['a stored metadata provider authorization', MetadataHttpProviderController, ['update']],
   ['a stored migration database password', MigrationController, ['createSource']],
   [
@@ -105,7 +107,7 @@ const OPEN: RouteTable = [
   ['KOReader sync data', KoreaderController, ['getCredentials', 'getSyncStatus', 'getDevices']],
   ['Kobo devices and settings', KoboUserController, ['listDevices', 'getSettings', 'updateSettings']],
   ['listing people', UserController, ['findAll', 'findById', 'getLibraries']],
-  ['running the request sources', IndexerController, ['findAll', 'create', 'test', 'listPluginUpdates']],
+  ['running the request sources', IndexerController, ['create', 'test', 'listPluginUpdates']],
   ['running the download clients', DownloadClientController, ['findAll', 'create', 'test', 'reconcile']],
 ];
 

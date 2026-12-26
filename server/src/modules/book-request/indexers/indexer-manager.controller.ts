@@ -12,11 +12,13 @@ export class IndexerManagerController {
   constructor(private readonly service: IndexerManagerService) {}
 
   @Get()
+  @InteractiveOnly()
   findAll() {
     return this.service.findAll();
   }
 
   @Get(':id')
+  @InteractiveOnly()
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.service.findOne(id);
   }
@@ -45,12 +47,14 @@ export class IndexerManagerController {
   }
 
   @Post(':id/sync')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   sync(@Param('id', ParseIntPipe) id: number) {
     return this.service.sync(id);
   }
 
   @Put(':id/sources/:sourceId')
+  @InteractiveOnly()
   updateSource(@Param('id', ParseIntPipe) id: number, @Param('sourceId', ParseIntPipe) sourceId: number, @Body() dto: UpdateManagedIndexerSourceDto) {
     return this.service.updateSource(id, sourceId, dto);
   }
