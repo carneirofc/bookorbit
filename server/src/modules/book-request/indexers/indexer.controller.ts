@@ -78,6 +78,7 @@ export class IndexerController {
    * code; without this, running it stops short of one.
    */
   @Post('plugins/inspect')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @Auditable({
     action: AuditAction.RequestIndexerPluginInspect,
@@ -93,6 +94,7 @@ export class IndexerController {
    * it means the file that was checked and the file that lands are the same bytes by construction.
    */
   @Post('plugins')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.CREATED)
   @Auditable({
     action: AuditAction.RequestIndexerPluginInstall,
@@ -125,6 +127,7 @@ export class IndexerController {
   }
 
   @Post('plugins/:type/update/inspect')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   async inspectPluginUpdate(@CurrentUser() user: RequestUser, @Param('type') type: string): Promise<PluginUpdateReview> {
     assertSuperuser(user);
@@ -132,6 +135,7 @@ export class IndexerController {
   }
 
   @Post('plugins/:type/update')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @Auditable({
     action: AuditAction.RequestIndexerPluginInstall,
@@ -149,6 +153,7 @@ export class IndexerController {
   }
 
   @Post('plugins/:type/update/latest')
+  @InteractiveOnly()
   @HttpCode(HttpStatus.OK)
   @Auditable({
     action: AuditAction.RequestIndexerPluginInstall,
@@ -162,6 +167,7 @@ export class IndexerController {
   }
 
   @Put('plugins/:type/auto-update')
+  @InteractiveOnly()
   async setPluginAutomaticUpdate(
     @CurrentUser() user: RequestUser,
     @Param('type') type: string,

@@ -91,6 +91,11 @@ const CLOSED: RouteTable = [
   ['a stored indexer manager key', IndexerManagerController, ['update']],
   ['a stored metadata provider authorization', MetadataHttpProviderController, ['update']],
   ['a stored migration database password', MigrationController, ['createSource']],
+  [
+    'plugins that run inside the server',
+    IndexerController,
+    ['inspectPlugin', 'installPlugin', 'inspectPluginUpdate', 'installPluginUpdate', 'installLatestPluginUpdate', 'setPluginAutomaticUpdate'],
+  ],
 ];
 
 const OPEN: RouteTable = [
