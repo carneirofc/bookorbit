@@ -21,7 +21,7 @@ async function imageFromHtmlCoverPage(zip: unzipper.CentralDirectory, htmlItem: 
   const htmlFile = findInZip(zip, htmlHref, opfDir);
   if (!htmlFile) return null;
   const html = (await readZipMarkup(htmlFile, CONTENT_DOCUMENT_MAX_BYTES)).toString('utf-8');
-  const srcMatch = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+  const srcMatch = html.match(/<img[^<>]+src=["']([^"']+)["']/i);
   if (!srcMatch) return null;
   const imgSrc = srcMatch[1];
   // Resolve img src relative to the HTML file's directory

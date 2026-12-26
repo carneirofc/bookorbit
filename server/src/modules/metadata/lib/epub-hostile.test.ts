@@ -47,6 +47,16 @@ describe('EPUB entries that expand past their limit', () => {
     await expect(extractEpubCover(bookPath)).resolves.toBeNull();
   });
 
+  it('gives up quickly on a cover page made of image tags that never end', { timeout: 3_000 }, async () => {
+    await writeZipFixture(bookPath, {
+      'META-INF/container.xml': CONTAINER,
+      'OPS/content.opf': OPF.replace('cover.jpg', 'cover.xhtml').replace('image/jpeg" properties="cover-image', 'application/xhtml+xml'),
+      'OPS/cover.xhtml': '<img '.repeat(60_000),
+    });
+
+    await expect(extractEpubCover(bookPath)).resolves.toBeNull();
+  });
+
   it('takes no cover from an image entry that declares more than the limit', async () => {
     await writeZipFixture(bookPath, {
       'META-INF/container.xml': CONTAINER,
