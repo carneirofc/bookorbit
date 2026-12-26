@@ -10,7 +10,19 @@ vi.mock('bcryptjs', () => ({
 
 import { compare } from 'bcryptjs';
 
+import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from '../../common/utils/password-check.utils';
 import { AuthService } from './auth.service';
+
+function fillPasswordQueue() {
+  let finishFirst!: (valid: boolean) => void;
+  const compareAsync: (password: string, passwordHash: string) => Promise<boolean> = compare;
+  vi.mocked(compareAsync).mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+  const accepted = Array.from({ length: 1 + MAX_WAITING_PASSWORD_CHECKS }, () => checkPassword('guess', 'mock-hash:other'));
+  return async () => {
+    finishFirst(false);
+    await Promise.all(accepted);
+  };
+}
 
 function updateResult(rowCount: number, returned: unknown[] = []) {
   return Object.assign(Promise.resolve({ rowCount }), { returning: vi.fn().mockResolvedValue(returned) });
@@ -558,6 +570,34 @@ describe('AuthService', () => {
       expect(attempts[0]).toEqual(attempts[1]);
       expect(attempts[0].response).toEqual(new UnauthorizedException('Invalid credentials').getResponse());
       expect(vi.mocked(compare)).toHaveBeenCalledWith('pass', 'mock-hash:pass');
+    });
+
+    it('refuses alike for every kind of account while the queue is full, and counts nothing against it', async () => {
+      const account = { id: 1, username: 'jdoe', active: true, passwordHash: 'mock-hash:pass', tokenVersion: 1, failedLoginAttempts: 0 };
+      const accounts = [
+        null,
+        { ...account, lockedUntil: null },
+        { ...account, lockedUntil: new Date(Date.now() + 5 * 60_000) },
+        { ...account, active: false, lockedUntil: null },
+      ];
+      const emptyQueue = fillPasswordQueue();
+
+      for (const user of accounts) {
+        for (const password of ['pass', 'wrong']) {
+          const { service, db, userService, sessions, auditEvents } = makeService();
+          userService.findByUsernameIgnoreCase.mockResolvedValue(user);
+
+          await expect(service.login({ username: 'jdoe', password }, makeReply())).rejects.toMatchObject({
+            status: 503,
+            response: { errorCode: 'PASSWORD_CHECKS_BUSY', retryAfterSeconds: 5 },
+          });
+          expect(db.update).not.toHaveBeenCalled();
+          expect(auditEvents.emit).not.toHaveBeenCalled();
+          expect(sessions.issue).not.toHaveBeenCalled();
+        }
+      }
+
+      await emptyQueue();
     });
 
     it('reports the lock that a failed attempt sets to the audit log only', async () => {

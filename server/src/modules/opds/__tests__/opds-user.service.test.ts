@@ -8,6 +8,7 @@ vi.mock('bcryptjs', () => ({
 
 import { compare } from 'bcryptjs';
 
+import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from '../../../common/utils/password-check.utils';
 import { DB } from '../../../db';
 import { OpdsUserService } from '../opds-user.service';
 
@@ -207,6 +208,24 @@ describe('OpdsUserService', () => {
       expect(result).not.toBeNull();
       expect(result!.opdsUser).toEqual(opdsUser);
       expect(result!.parentUser).toEqual(parentUser);
+    });
+
+    it('refuses known and unknown names alike while too many password checks wait', async () => {
+      const compareAsync: (plain: string, hashed: string) => Promise<boolean> = compare;
+      let finishFirst!: (valid: boolean) => void;
+      vi.mocked(compareAsync).mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+      const accepted = Array.from({ length: 1 + MAX_WAITING_PASSWORD_CHECKS }, () => checkPassword('guess', 'mock-hash:other'));
+
+      for (const opdsUser of [undefined, { id: 1, userId: 5, passwordHash: 'mock-hash:pass' }]) {
+        db.query.opdsUsers.findFirst.mockResolvedValueOnce(opdsUser);
+        await expect(service.validateCredentials('reader', 'pass')).rejects.toMatchObject({
+          status: 503,
+          response: { errorCode: 'PASSWORD_CHECKS_BUSY' },
+        });
+      }
+
+      finishFirst(false);
+      await Promise.all(accepted);
     });
 
     it('checks one password at a time across known and unknown names', async () => {

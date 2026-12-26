@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { EMPTY_CONTENT_FILTER_RULES, Permission } from '@bookorbit/types';
 import type { RequestUser } from '../../common/types/request-user';
+import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from '../../common/utils/password-check.utils';
 import {
   KOREADER_AUTH_FAILURE_WINDOW_MS,
   KOREADER_AUTH_MAX_IP_FAILURES,
@@ -425,6 +426,24 @@ describe('KoreaderAuthGuard', () => {
     await expect(signIn('bob', DEFAULT_PASSWORD)).rejects.toMatchObject({ status: HttpStatus.TOO_MANY_REQUESTS });
 
     await expect(signIn('alice', DEFAULT_PASSWORD)).resolves.toBe(true);
+  });
+
+  it('does not count a sign-in that was refused because too many password checks wait', async () => {
+    let finishFirst!: (valid: boolean) => void;
+    const compareAsync: (incoming: string, hashed: string) => Promise<boolean> = compare;
+    vi.mocked(compareAsync).mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+    const accepted = Array.from({ length: 1 + MAX_WAITING_PASSWORD_CHECKS }, () => checkPassword('guess', 'other-hash'));
+    mockRequest.headers = { 'x-auth-user': 'alice', 'x-auth-key': DEFAULT_PASSWORD };
+    mockRepo.findKoreaderUserByUsername.mockResolvedValue(makeKoreaderUser({ passwordMd5: null }));
+
+    for (let i = 0; i <= KOREADER_AUTH_MAX_PAIR_FAILURES; i++) {
+      await expect(guard.canActivate(mockContext as ExecutionContext)).rejects.toMatchObject({ status: HttpStatus.SERVICE_UNAVAILABLE });
+    }
+
+    finishFirst(false);
+    await Promise.all(accepted);
+    vi.mocked(compareAsync).mockResolvedValue(true);
+    await expect(guard.canActivate(mockContext as ExecutionContext)).resolves.toBe(true);
   });
 
   it('returns 429 with Retry-After after 5 failed attempts for a (clientIp, username) pair and skips DB work', async () => {

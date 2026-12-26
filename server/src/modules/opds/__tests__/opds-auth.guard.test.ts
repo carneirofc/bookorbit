@@ -1,4 +1,4 @@
-import { ExecutionContext, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { ExecutionContext, ForbiddenException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { Permission } from '@bookorbit/types';
 
@@ -237,6 +237,17 @@ describe('OpdsAuthGuard', () => {
     svc.validateCredentials.mockRejectedValueOnce(new Error('database unavailable'));
     const results = await Promise.allSettled(Array.from({ length: 30 }, () => guard.canActivate(mockContext(basicHeader('reader', 'pass')).context)));
     expect(results.map((result) => result.status)).toEqual(['rejected', ...Array.from({ length: 29 }, () => 'fulfilled')]);
+  });
+
+  it('does not count a sign-in that was refused because too many password checks wait', async () => {
+    const guard = makeGuard();
+    const svc = (guard as unknown as { opdsUserService: { validateCredentials: vi.Mock } }).opdsUserService;
+    const signIn = () => guard.canActivate(mockContext(basicHeader('reader', 'pass')).context);
+    svc.validateCredentials.mockRejectedValue(new ServiceUnavailableException());
+    for (let i = 0; i <= OPDS_AUTH_MAX_PAIR_FAILURES; i++) await expect(signIn()).rejects.toMatchObject({ status: 503 });
+
+    svc.validateCredentials.mockResolvedValue({ opdsUser: OPDS_USER, parentUser: PARENT_USER });
+    await expect(signIn()).resolves.toBe(true);
   });
 
   it('never blocks a reader that keeps sending valid credentials', async () => {

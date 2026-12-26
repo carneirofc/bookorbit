@@ -7,7 +7,8 @@ import { GlobalExceptionFilter } from './http-exception.filter';
 function makeHost(options: { sent?: boolean } = {}) {
   const send = vi.fn();
   const status = vi.fn().mockReturnValue({ send });
-  const reply = { status, sent: options.sent ?? false };
+  const header = vi.fn();
+  const reply = { status, header, sent: options.sent ?? false };
   const raw = {};
   const request = { url: '/api/books/1', id: 'req-123', raw };
 
@@ -18,7 +19,7 @@ function makeHost(options: { sent?: boolean } = {}) {
     }),
   } as unknown as ArgumentsHost;
 
-  return { host, raw, status, send };
+  return { host, raw, status, header, send };
 }
 
 describe('GlobalExceptionFilter', () => {
@@ -115,6 +116,19 @@ describe('GlobalExceptionFilter', () => {
         message: 'Internal server error',
       }),
     );
+  });
+
+  it('tells the client when to retry, and does not log a refusal it expects as an error', () => {
+    const logged = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const filter = new GlobalExceptionFilter();
+    const { host, status, header, send } = makeHost();
+
+    filter.catch(new HttpException({ message: 'busy', retryAfterSeconds: 5 }, HttpStatus.SERVICE_UNAVAILABLE), host);
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
+    expect(header).toHaveBeenCalledWith('Retry-After', '5');
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ message: 'busy', retryAfterSeconds: 5 }));
+    expect(logged).not.toHaveBeenCalled();
   });
 
   it('logs server errors and returns 500 for unknown exceptions', () => {
