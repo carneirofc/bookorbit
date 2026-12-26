@@ -44,7 +44,18 @@ describe('IndexerController plugin routes', () => {
     setAutomatic: vi.fn(),
   };
 
-  const controller = new IndexerController(service as never, registry as never, plugins as never, pluginInstaller as never, pluginUpdates as never);
+  function controllerWhere(pluginUploadEnabled: boolean): IndexerController {
+    return new IndexerController(
+      service as never,
+      registry as never,
+      plugins as never,
+      pluginInstaller as never,
+      pluginUpdates as never,
+      { pluginUploadEnabled } as never,
+    );
+  }
+
+  const controller = controllerWhere(true);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -131,6 +142,19 @@ describe('IndexerController plugin routes', () => {
       await controller.removePlugin(admin, 'demo');
 
       expect(pluginInstaller.remove).toHaveBeenCalledWith('demo', 'operator@example.com');
+    });
+
+    it('runs no uploaded code, not even to read it, while uploads are switched off', async () => {
+      const locked = controllerWhere(false);
+      const admin = makeUser({ isSuperuser: true });
+      const upload = makeUpload();
+
+      await expect(locked.inspectPlugin(admin, upload)).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(locked.installPlugin(admin, upload)).rejects.toBeInstanceOf(ForbiddenException);
+
+      expect(upload.file).not.toHaveBeenCalled();
+      expect(pluginInstaller.inspect).not.toHaveBeenCalled();
+      expect(pluginInstaller.install).not.toHaveBeenCalled();
     });
 
     it('checks one plugin without installing it', async () => {

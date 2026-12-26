@@ -145,6 +145,7 @@ const envSchema = z.object({
   OIDC_ALLOW_LOCAL_ISSUERS: booleanEnvFlag('OIDC_ALLOW_LOCAL_ISSUERS'),
   CSP_ALLOW_CLOUDFLARE_INSIGHTS: booleanEnvFlag('CSP_ALLOW_CLOUDFLARE_INSIGHTS'),
   SWAGGER_ENABLED: booleanEnvFlag('SWAGGER_ENABLED'),
+  DISABLE_PLUGIN_UPLOAD: booleanEnvFlag('DISABLE_PLUGIN_UPLOAD'),
   KOBO_CLOUDSCRAPER_PYTHON: z
     .string()
     .transform((val) => val.trim())

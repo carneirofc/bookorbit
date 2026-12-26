@@ -7,12 +7,14 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   ParseIntPipe,
   Post,
   Put,
   Req,
 } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
 import { AuditAction, AuditResource, Permission } from '@bookorbit/types';
 import type {
   IndexerAdapterListResult,
@@ -26,6 +28,7 @@ import type {
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Auditable } from '../../../common/decorators/auditable.decorator';
 import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
+import { appConfig } from '../../../config/config';
 import { IndexerConfigService } from './indexer-config.service';
 import { IndexerRegistry } from './indexer-registry';
 import { PluginLoaderService } from './plugins/plugin-loader.service';
@@ -49,6 +52,7 @@ export class IndexerController {
     private readonly plugins: PluginLoaderService,
     private readonly pluginInstaller: PluginInstallService,
     private readonly pluginUpdates: PluginUpdateService,
+    @Inject(appConfig.KEY) private readonly app: ConfigType<typeof appConfig>,
   ) {}
 
   @Get()
@@ -84,7 +88,7 @@ export class IndexerController {
     description: (_req, res: unknown) => `Inspected indexer plugin '${(res as PluginInspection)?.type ?? 'unknown'}'`,
   })
   async inspectPlugin(@CurrentUser() user: RequestUser, @Req() req: MultipartRequest): Promise<PluginInspection> {
-    return this.pluginInstaller.inspect(await readPluginUpload(user, req));
+    return this.pluginInstaller.inspect(await this.readPluginUpload(user, req));
   }
 
   /**
@@ -100,7 +104,7 @@ export class IndexerController {
       `${(res as PluginInspection)?.replaces ? 'Replaced' : 'Installed'} indexer plugin '${(res as PluginInspection)?.type ?? 'unknown'}'`,
   })
   async installPlugin(@CurrentUser() user: RequestUser, @Req() req: MultipartRequest): Promise<PluginInstallResult> {
-    return this.pluginInstaller.install(await readPluginUpload(user, req), user.email ?? `user:${user.id}`);
+    return this.pluginInstaller.install(await this.readPluginUpload(user, req), user.email ?? `user:${user.id}`);
   }
 
   @Get('plugins/updates')
@@ -233,6 +237,12 @@ export class IndexerController {
   account(@Param('id', ParseIntPipe) id: number) {
     return this.service.account(id);
   }
+
+  private async readPluginUpload(user: RequestUser, req: MultipartRequest): Promise<string> {
+    assertSuperuser(user);
+    if (!this.app.pluginUploadEnabled) throw new ForbiddenException('Uploading indexer plugins is switched off on this server');
+    return readPluginFile(req);
+  }
 }
 
 /**
@@ -245,9 +255,7 @@ function assertSuperuser(user: RequestUser): void {
   if (!user.isSuperuser) throw new ForbiddenException('Only administrators can install indexer plugins');
 }
 
-async function readPluginUpload(user: RequestUser, req: MultipartRequest): Promise<string> {
-  assertSuperuser(user);
-
+async function readPluginFile(req: MultipartRequest): Promise<string> {
   const upload = await req.file({ limits: { fileSize: MAX_PLUGIN_BYTES } });
   if (!upload) throw new BadRequestException('No file provided');
   if (!upload.filename.endsWith('.mjs')) throw new BadRequestException('A plugin is a single .mjs file');

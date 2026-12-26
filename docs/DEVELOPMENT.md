@@ -246,6 +246,8 @@ These are the variables you are most likely to need during development. See `ser
 | `DISABLE_LOCAL_AUTH`  | Disable password authentication      | `false`                                                   |
 | `AI_ENCRYPTION_KEY`   | Encrypts AI provider keys            | unset; see [AI_PROVIDERS.md](AI_PROVIDERS.md)             |
 
+An uploaded indexer plugin runs inside the server, so whoever takes over an administrator's session can run code there. On a server that is reachable from the internet, set `DISABLE_PLUGIN_UPLOAD=true` (default `false`) once the plugins you need are installed. Installed plugins and their signed updates keep working.
+
 For a native server accessible only on this machine, set `HOST=127.0.0.1` in `server/.env`. `HOST` accepts an IPv4 or IPv6 address without a port or brackets, such as `::1` for IPv6 loopback. An unset or blank value keeps the existing `0.0.0.0` default. `PORT` continues to select the listen port.
 
 With Docker bridge networking, keep `HOST` unset and set `APP_PORT=127.0.0.1:3000` in the deployment `.env` to publish only on host loopback. `HOST` controls the container's listener, while `APP_PORT` controls host port publishing. Binding to loopback inside the container prevents normal port forwarding and access from other containers. A reverse proxy in another container can instead use the shared Docker network with the app's published port removed. With host networking, `HOST` controls the host's listener directly.
