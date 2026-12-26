@@ -60,7 +60,7 @@ describe('TtsAdminService', () => {
     it('should create and return provider', async () => {
       repo.insertProvider.mockResolvedValue(DB_PROVIDER);
       const result = await service.addProvider({ name: 'Kokoro', baseUrl: 'http://localhost:8880/v1' });
-      expect(result).toEqual(DB_PROVIDER);
+      expect(result).toEqual({ ...DB_PROVIDER, hasApiKey: false });
       expect(repo.insertProvider).toHaveBeenCalled();
     });
 
@@ -140,8 +140,39 @@ describe('TtsAdminService', () => {
       const updated = { ...DB_PROVIDER, name: 'Updated' };
       repo.updateProvider.mockResolvedValue(updated);
       const result = await service.updateProvider(1, { name: 'Updated' });
-      expect(result).toEqual(updated);
+      expect(result).toEqual({ ...updated, hasApiKey: false });
       expect(factory.invalidateCache).toHaveBeenCalledWith(1);
+    });
+
+    it('drops the stored key when the provider moves to another host without a new one', async () => {
+      repo.findProviderById.mockResolvedValue({ ...DB_PROVIDER, apiKey: 'stored-key' });
+      repo.updateProvider.mockResolvedValue(DB_PROVIDER);
+
+      await service.updateProvider(1, { baseUrl: 'http://elsewhere.example:8880/v1' });
+      await service.updateProvider(1, { baseUrl: 'http://localhost:8880/v2', name: 'Same host' });
+      await service.updateProvider(1, { baseUrl: 'http://elsewhere.example:8880/v1', apiKey: 'typed-key' });
+
+      expect(repo.updateProvider.mock.calls.map(([, values]) => values)).toEqual([
+        { baseUrl: 'http://elsewhere.example:8880/v1', apiKey: null },
+        { baseUrl: 'http://localhost:8880/v2', name: 'Same host' },
+        { baseUrl: 'http://elsewhere.example:8880/v1', apiKey: 'typed-key' },
+      ]);
+    });
+
+    it('never returns the stored key, only that there is one', async () => {
+      const stored = { ...DB_PROVIDER, apiKey: 'stored-key' };
+      repo.findProviderById.mockResolvedValue(stored);
+      repo.updateProvider.mockResolvedValue(stored);
+      repo.insertProvider.mockResolvedValue(stored);
+      repo.findAllProviders.mockResolvedValue([stored]);
+
+      const responses = [
+        await service.updateProvider(1, { name: 'Kokoro' }),
+        await service.addProvider({ name: 'Kokoro', baseUrl: 'http://localhost:8880/v1', apiKey: 'stored-key' }),
+        ...(await service.getAllProviders()),
+      ];
+
+      for (const response of responses) expect(response).toMatchObject({ apiKey: null, hasApiKey: true });
     });
 
     it('should invalidate the provider cache only after the write commits', async () => {

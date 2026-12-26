@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Loader2 } from '@lucide/vue'
 import { toast } from 'vue-sonner'
+import { isSameUrlOrigin } from '@bookorbit/types'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -24,6 +25,8 @@ const apiKey = ref('')
 const defaultModel = ref(props.provider?.defaultModel ?? '')
 const supportsVoiceDiscovery = ref(props.provider?.supportsVoiceDiscovery ?? true)
 const saving = ref(false)
+
+const dropsStoredKey = computed(() => props.provider?.hasApiKey === true && !isSameUrlOrigin(baseUrl.value.trim(), props.provider.baseUrl))
 
 async function handleSubmit() {
   if (!name.value.trim() || !baseUrl.value.trim()) {
@@ -82,7 +85,9 @@ function handleCancel() {
           class="input-secret"
           :placeholder="t('settings.admin.tts.formApiKeyPlaceholder')"
         />
-        <p v-if="isEdit" class="text-xs text-muted-foreground">{{ t('settings.admin.tts.formApiKeyKeep') }}</p>
+        <p v-if="isEdit" class="text-xs text-muted-foreground">
+          {{ dropsStoredKey ? t('settings.admin.tts.formApiKeyDropped') : t('settings.admin.tts.formApiKeyKeep') }}
+        </p>
       </div>
       <div class="space-y-1.5">
         <label class="text-xs font-medium text-muted-foreground" for="tts-provider-model">{{ t('settings.admin.tts.formModel') }}</label>

@@ -54,7 +54,7 @@ const status = computed(() => {
 
 const voiceSummary = computed(() => t('settings.admin.tts.voiceCount', { count: props.provider.voices.length }))
 
-const apiKeyLabel = computed(() => (props.provider.apiKey ? t('settings.admin.tts.apiKeySet') : t('settings.admin.tts.apiKeyNotSet')))
+const apiKeyLabel = computed(() => (props.provider.hasApiKey ? t('settings.admin.tts.apiKeySet') : t('settings.admin.tts.apiKeyNotSet')))
 
 const discoveryLabel = computed(() =>
   props.provider.supportsVoiceDiscovery ? t('settings.admin.tts.discoverySupported') : t('settings.admin.tts.discoveryUnsupported'),

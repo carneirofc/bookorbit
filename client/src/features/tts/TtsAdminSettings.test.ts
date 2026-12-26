@@ -4,6 +4,7 @@ import * as apiClient from '@/lib/api'
 import TtsAdminSettings from './TtsAdminSettings.vue'
 import TtsOpenAiVoiceCuration from './TtsOpenAiVoiceCuration.vue'
 import TtsAdminProviderCard from './components/TtsAdminProviderCard.vue'
+import TtsAdminProviderForm from './components/TtsAdminProviderForm.vue'
 import TtsAdminVoiceChips from './components/TtsAdminVoiceChips.vue'
 import * as ttsApi from './api/tts.api'
 import type { StaticVoiceConfig, TtsDbProvider } from './api/tts.api'
@@ -20,7 +21,7 @@ const KOKORO: TtsDbProvider = {
   type: 'openai-compatible',
   enabled: true,
   baseUrl: 'http://localhost:8880/v1',
-  apiKey: null,
+  hasApiKey: false,
   defaultModel: 'kokoro',
   displayOrder: 1,
   staticVoices: KOKORO_VOICES,
@@ -223,7 +224,7 @@ describe('TtsAdminProviderCard', () => {
           id: 1,
           name: 'Kokoro',
           baseUrl: 'http://localhost:8880/v1',
-          apiKey: null,
+          hasApiKey: false,
           defaultModel: 'kokoro',
           enabled: true,
           supportsVoiceDiscovery: true,
@@ -255,6 +256,28 @@ describe('TtsAdminProviderCard', () => {
     const wrapper = mountCard()
     expect(wrapper.text()).toContain('Not checked')
     expect(wrapper.text()).toContain('1 voice')
+  })
+
+  it('says whether a key is stored without ever being given the key', async () => {
+    const shown = async (hasApiKey: boolean) => {
+      const card = mountCard({ hasApiKey })
+      await card.setProps({ expanded: true })
+      return card.findAll('dd').map((entry) => entry.text())
+    }
+
+    expect(await shown(true)).toContain('Set')
+    expect(await shown(false)).toContain('Not set')
+  })
+
+  it('warns that a stored key is dropped once the address points at another host', async () => {
+    const form = mount(TtsAdminProviderForm, { props: { provider: { ...KOKORO, hasApiKey: true } } })
+    expect(form.text()).toContain('Leave blank to keep the current key')
+
+    await form.find('#tts-provider-url').setValue('http://localhost:8880/v2')
+    expect(form.text()).toContain('Leave blank to keep the current key')
+
+    await form.find('#tts-provider-url').setValue('http://192.168.1.50:8880/v1')
+    expect(form.text()).toContain('The stored key is removed when you save, because the address points to another server')
   })
 
   it('drops the health phrase entirely when the provider is disabled', () => {
