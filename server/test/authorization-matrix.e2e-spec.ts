@@ -1395,6 +1395,26 @@ describe('Authorization matrix (e2e)', () => {
       expectError(updateOwnPermissions, 409, 'You cannot modify your own permissions');
     });
 
+    it('keeps provider credentials out of the general settings routes', async () => {
+      const settingsAdmin = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });
+      const headers = authHeader(settingsAdmin.accessToken);
+      const storedConfig = JSON.stringify({ hardcover: { enabled: false, apiKey: 'e2e-stored-provider-key' } });
+      await ctx.db
+        .insert(schema.appSettings)
+        .values({ key: 'metadata_provider_config', value: storedConfig })
+        .onConflictDoUpdate({ target: schema.appSettings.key, set: { value: storedConfig } });
+
+      const listed = await ctx.app.inject({ method: 'GET', url: '/api/v1/app-settings', headers });
+      expect(listed.statusCode).toBe(200);
+      expect((listed.json() as Array<{ key: string }>).length).toBeGreaterThan(0);
+      expect(listed.body).not.toContain('e2e-stored-provider-key');
+
+      for (const key of ['metadata_provider_config', 'oidc_config', 'default_library_access']) {
+        const written = await ctx.app.inject({ method: 'PATCH', url: `/api/v1/app-settings/${key}`, headers, payload: { value: '{}' } });
+        expectError(written, 400, 'managed by its own endpoint');
+      }
+    });
+
     it('keeps a user manager from gaining access through the accounts they manage', async () => {
       const manager = await createUserAndLogin(ctx, { permissions: [Permission.ManageUsers, Permission.ManageLibraries] });
       const privileged = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });

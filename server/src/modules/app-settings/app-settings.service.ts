@@ -34,6 +34,7 @@ import {
   API_KEY_MANAGED_SETTING_KEYS,
   APP_SETTING_KEYS,
   BOOK_DOCK_MANAGED_SETTING_KEYS,
+  CREDENTIAL_SETTING_KEYS,
   DEFAULT_LIBRARY_ACCESS_CONFIG,
   DEFAULT_OIDC_CONFIG,
   MAX_API_KEY_LIFETIME_CAP_DAYS,
@@ -141,6 +142,9 @@ export class AppSettingsService {
     }
     if (key === APP_SETTING_KEYS.STARTING_PERMISSIONS) {
       throw new BadRequestException('Use the starting permissions endpoint to update this setting');
+    }
+    if (key === APP_SETTING_KEYS.DEFAULT_LIBRARY_ACCESS || CREDENTIAL_SETTING_KEYS.includes(key)) {
+      throw new BadRequestException(`Setting '${key}' is managed by its own endpoint and cannot be written here`);
     }
     if (BOOK_DOCK_MANAGED_SETTING_KEYS.includes(key)) {
       throw new BadRequestException(`Setting '${key}' is managed by the Library Dock endpoints and cannot be written here`);

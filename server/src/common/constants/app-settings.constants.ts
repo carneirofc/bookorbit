@@ -28,6 +28,7 @@ export const APP_SETTING_KEYS = {
   DOWNLOAD_FILE_PATTERN: 'download_file_pattern',
   CROSS_PLATFORM_PATH_SANITIZATION_ENABLED: 'cross_platform_path_sanitization_enabled',
   METADATA_SCORE_WEIGHTS: 'metadata_score_weights',
+  METADATA_PROVIDER_CONFIG: 'metadata_provider_config',
   AUDIT_RETENTION_DAYS: 'audit_retention_days',
   AUDIT_TARGET_LABELS_BACKFILLED: 'audit_target_labels_backfilled',
   EPUB_OVERLAY_AUDIO_RECHECK_BEFORE: 'epub_overlay_audio_recheck_before',
@@ -42,6 +43,9 @@ export const APP_SETTING_KEYS = {
   API_KEYS_ENABLED: 'api_keys_enabled',
   API_KEYS_MAX_LIFETIME_DAYS: 'api_keys_max_lifetime_days',
 } as const;
+
+/** Hold provider keys and client secrets, so the general settings list never includes them. */
+export const CREDENTIAL_SETTING_KEYS: readonly string[] = [APP_SETTING_KEYS.OIDC_CONFIG, APP_SETTING_KEYS.METADATA_PROVIDER_CONFIG];
 
 /** Written only through the API key settings endpoint, which validates them together. */
 export const API_KEY_MANAGED_SETTING_KEYS: readonly string[] = [APP_SETTING_KEYS.API_KEYS_ENABLED, APP_SETTING_KEYS.API_KEYS_MAX_LIFETIME_DAYS];

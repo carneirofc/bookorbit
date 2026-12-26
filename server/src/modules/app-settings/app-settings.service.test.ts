@@ -362,6 +362,14 @@ describe('AppSettingsService', () => {
       ]);
     });
 
+    it.each(['oidc_config', 'metadata_provider_config', 'default_library_access'])(
+      'refuses to write %s, which has its own checked endpoint, through the generic one',
+      async (key) => {
+        await expect(service.update(key, '{}')).rejects.toThrow(BadRequestException);
+        expect(repo.updateByKey).not.toHaveBeenCalled();
+      },
+    );
+
     it('rejects unknown default library IDs', async () => {
       repo.findExistingLibraryIds.mockResolvedValue([2]);
 
