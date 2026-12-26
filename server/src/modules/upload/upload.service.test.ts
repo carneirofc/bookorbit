@@ -10,6 +10,7 @@ vi.mock('../metadata/lib/epub', () => ({ extractEpubMetadata: vi.fn() }));
 vi.mock('../metadata/lib/cbz-metadata', () => ({ extractCbzMetadata: vi.fn(), extractCbrMetadata: vi.fn(), extractCb7Metadata: vi.fn() }));
 vi.mock('../metadata/lib/mobi-parser', () => ({ parseMobiFile: vi.fn() }));
 vi.mock('../metadata/lib/pdf-parser', () => ({ parsePdfFile: vi.fn() }));
+vi.mock('../metadata/extractors/audio.extractor', () => ({ extractAudioMetadata: vi.fn() }));
 
 import { access as fsAccess, lstat, readdir, stat } from 'fs/promises';
 import { BadRequestException, ConflictException, ForbiddenException, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
@@ -24,6 +25,7 @@ import { extractEpubMetadata } from '../metadata/lib/epub';
 import { extractCbzMetadata } from '../metadata/lib/cbz-metadata';
 import { parseMobiFile } from '../metadata/lib/mobi-parser';
 import { parsePdfFile } from '../metadata/lib/pdf-parser';
+import { extractAudioMetadata } from '../metadata/extractors/audio.extractor';
 import { RegexMetadataService } from '../metadata/regex/regex-metadata.service';
 import { computeFileHash } from '../scanner/lib/hash';
 import { realignAudioTrackOrder } from '../../db/audio-track-order';
@@ -822,6 +824,20 @@ describe('UploadService', () => {
     await service.upload(1, 2, 'raw.pdf', {} as any, user);
 
     expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', `/library/${expected}`);
+  });
+
+  it('names an audiobook from its tags without loading the embedded cover', async () => {
+    validator.validateFormat.mockReturnValue('mp3');
+    validator.sanitizeFilename.mockReturnValue('track.mp3');
+    vi.mocked(extractAudioMetadata).mockResolvedValue({ title: 'Dune', authors: [] } as any);
+    db.select
+      .mockReturnValueOnce(selectChain([{ id: 1, allowedFormats: ['mp3'], fileNamingPattern: '{title}' }]))
+      .mockReturnValueOnce(selectChain([{ id: 2, libraryId: 1, path: '/library' }]));
+
+    await service.upload(1, 2, 'raw.mp3', {} as any, user);
+
+    expect(extractAudioMetadata).toHaveBeenCalledWith('/tmp/upload.bin', { cover: false });
+    expect(storage.moveToPath).toHaveBeenCalledWith('/tmp/upload.bin', '/library/Dune.mp3');
   });
 
   it('unsupported format returns base tokens only', async () => {

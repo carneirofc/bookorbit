@@ -15,6 +15,7 @@ const FFMPEG_PATH = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
 // would surface as a failed read of a perfectly good file.
 const FFPROBE_OUTPUT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const MAX_EMBEDDED_COVER_BYTES = 32 * 1_024 * 1_024;
+const MAX_EMBEDDED_PICTURES_BYTES = 2 * MAX_EMBEDDED_COVER_BYTES;
 
 const FF_TIMEOUT_MS = 60_000;
 // Restrict the decoder to local file access. A crafted media file that embeds an
@@ -225,7 +226,12 @@ async function ffprobeLengthSeconds(absolutePath: string): Promise<number | unde
 
 async function parseAudioFileInProcess(absolutePath: string, options: IOptions): Promise<IAudioMetadata | null> {
   let timer: NodeJS.Timeout | undefined;
+  let tooManyPictures = false;
   const reading = new AbortController();
+  const refuseTooManyPictures: IOptions['observer'] = ({ metadata }) => {
+    tooManyPictures ||= embeddedPictureBytes(metadata) > MAX_EMBEDDED_PICTURES_BYTES;
+    if (tooManyPictures) reading.abort();
+  };
   try {
     const { parseFile } = await loadMusicMetadata();
     const timedOut = new Promise<null>((resolve) => {
@@ -234,12 +240,20 @@ async function parseAudioFileInProcess(absolutePath: string, options: IOptions):
         resolve(null);
       }, IN_PROCESS_READ_TIMEOUT_MS);
     });
-    return await Promise.race([parseFile(absolutePath, { ...options, signal: reading.signal }), timedOut]);
+    return await Promise.race([
+      parseFile(absolutePath, { ...options, ...(options.skipCovers ? {} : { observer: refuseTooManyPictures }), signal: reading.signal }),
+      timedOut,
+    ]);
   } catch {
-    return null;
+    if (!tooManyPictures) return null;
   } finally {
     clearTimeout(timer);
   }
+  return parseAudioFileInProcess(absolutePath, { ...options, skipCovers: true });
+}
+
+function embeddedPictureBytes({ common }: IAudioMetadata): number {
+  return (common.picture ?? []).reduce((total, picture) => total + picture.data.byteLength, 0);
 }
 
 /**

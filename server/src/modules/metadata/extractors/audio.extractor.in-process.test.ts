@@ -589,6 +589,25 @@ describe('real audio metadata', () => {
     expect((await probeAudioFile(file, 'builtin'))?.chapters).toEqual(chapters);
   });
 
+  it('lets go of the pictures of a file that embeds more of them than the server may hold', async () => {
+    const file = join(dir, 'pictures.flac');
+    const flac = await readFile(fixture('person-tags-repeated.flac'));
+    const streamInfoEnd = 8 + flac.readUIntBE(5, 3);
+    const mime = Buffer.from('image/jpeg');
+    const picture = Buffer.alloc(4 + 32 + mime.length + 15 * 1024 * 1024);
+    picture[0] = 6;
+    picture.writeUIntBE(picture.length - 4, 1, 3);
+    picture.writeUInt32BE(mime.length, 8);
+    mime.copy(picture, 12);
+    picture.writeUInt32BE(15 * 1024 * 1024, 32 + mime.length);
+    await writeFile(file, Buffer.concat([flac.subarray(0, streamInfoEnd), ...Array<Buffer>(5).fill(picture), flac.subarray(streamInfoEnd)]));
+    mockParseFile.mockClear();
+
+    expect(await extractAudioMetadata(file)).toMatchObject({ authors: [{ name: 'First Author' }, { name: 'Second Author' }], coverBytes: null });
+    const reads = await Promise.allSettled(mockParseFile.mock.results.map(({ value }) => value));
+    expect(reads.map((read) => (read.status === 'fulfilled' ? (read.value.common.picture ?? []).length : read.status))).toEqual(['rejected', 0]);
+  });
+
   it('reads ID3v2 chapter starts in seconds and names untitled chapters after their element ID', async () => {
     expect((await extractAudioMetadata(fixture('id3v2.3-untitled-chapters.mp3')))?.chapters).toEqual([
       { title: 'bare', startMs: 0 },
