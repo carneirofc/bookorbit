@@ -29,7 +29,8 @@ import { ScannerRepository } from './scanner.repository';
 
 const READABLE_LIBRARY = 7;
 const UNREADABLE_LIBRARY = 9;
-const reader = { id: 42, username: 'reader', isSuperuser: false, permissions: [] } as unknown as RequestUser;
+const noFilters = { includeTagIds: [], excludeTagIds: [], includeGenreIds: [], excludeGenreIds: [] };
+const reader = { id: 42, username: 'reader', isSuperuser: false, permissions: [], contentFilters: noFilters } as unknown as RequestUser;
 
 function progress(libraryId: number): ScanProgressEvent {
   return { jobId: 1, libraryId, status: 'running', processed: 1, total: 2, added: 0, updated: 0, missing: 0 };
@@ -186,6 +187,30 @@ describe('scan gateway over socket.io behind the global guards', () => {
 
     client.close();
     await vi.waitFor(() => expect(gateway.hasLibraryListeners(READABLE_LIBRARY)).toBe(false));
+  });
+
+  it('sends the cards of added books only to viewers no content filter hides books from', async () => {
+    const open = async (user: object) => {
+      authService.validateSessionUser.mockResolvedValue({ ...reader, ...user } as RequestUser);
+      const client = connect();
+      await nextEvent(client, 'connect');
+      client.emit('subscribe:library', READABLE_LIBRARY);
+      await vi.waitFor(() => expect(gateway.server.adapter.rooms.get(`library:${READABLE_LIBRARY}`)?.has(client.id!)).toBe(true));
+      return { cards: collect(client, 'scan:books:added'), changed: nextEvent(client, 'books:changed') };
+    };
+    const unfiltered = await open({});
+    const filtered = await open({ contentFilters: { ...noFilters, excludeTagIds: [4] } });
+    const including = await open({ contentFilters: { ...noFilters, includeGenreIds: [2] } });
+    const administrator = await open({ isSuperuser: true, contentFilters: { ...noFilters, excludeTagIds: [4] } });
+
+    gateway.emitBooksAdded({ libraryId: READABLE_LIBRARY, books: [] });
+    gateway.emitBooksChanged({ libraryIds: [READABLE_LIBRARY], userIds: [] });
+    await Promise.all([unfiltered, filtered, including, administrator].map(({ changed }) => changed));
+
+    expect(unfiltered.cards).toHaveLength(1);
+    expect(administrator.cards).toHaveLength(1);
+    expect(filtered.cards).toEqual([]);
+    expect(including.cards).toEqual([]);
   });
 
   describe('while a socket stays open', () => {

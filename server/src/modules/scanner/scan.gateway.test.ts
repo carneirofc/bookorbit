@@ -27,7 +27,8 @@ function makeGateway() {
   return { gateway, jwtService, authService, scanJobStore, scopeRepo, achievementEvents, bookChanges };
 }
 
-const reader = { id: 42, username: 'reader', isSuperuser: false };
+const contentFilters = { includeTagIds: [], excludeTagIds: [], includeGenreIds: [], excludeGenreIds: [] };
+const reader = { id: 42, username: 'reader', isSuperuser: false, contentFilters };
 const admin = { id: 1, username: 'admin', isSuperuser: true };
 
 function subscriber(user?: object) {
@@ -38,7 +39,8 @@ const runningScan = { jobId: 9, processed: 50, total: 200, added: 10, updated: 5
 
 function mockServer() {
   const emit = vi.fn();
-  const to = vi.fn().mockReturnValue({ emit });
+  const except = vi.fn().mockReturnValue({ emit });
+  const to = vi.fn().mockReturnValue({ emit, except });
   return { server: { to, emit }, to, emit };
 }
 
@@ -188,7 +190,7 @@ describe('handleConnection', () => {
   it('stores validated user on the socket when token is valid', async () => {
     const { gateway, jwtService, authService } = makeGateway();
     jwtService.verify.mockReturnValue({ sub: 42, ver: 3 });
-    authService.validateSessionUser.mockResolvedValue({ id: 42, username: 'reader' });
+    authService.validateSessionUser.mockResolvedValue(reader);
     const disconnect = vi.fn();
     const join = vi.fn().mockResolvedValue(undefined);
     const client = {
