@@ -1,11 +1,13 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, or, sql } from 'drizzle-orm';
+import { and, eq, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import type { EntityType } from '@bookorbit/types';
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { dismissedDuplicatePairs, dismissedInlineDuplicatePairs } from '../../db/schema';
+import { entityVisibleInScope } from './strategies/entity-book-scope';
+import type { EntityBookScope } from './strategies/entity-strategy.interface';
 
 type Db = NodePgDatabase<typeof schema>;
 
@@ -44,6 +46,7 @@ export class EntityManagerRepository {
 
   async findDismissedPairs(
     entityType: EntityType,
+    scope?: EntityBookScope,
   ): Promise<{ id: number; entityIdA: number; entityIdB: number; reason: string | null; dismissedAt: Date }[]> {
     return this.db
       .select({
@@ -54,7 +57,12 @@ export class EntityManagerRepository {
         dismissedAt: dismissedDuplicatePairs.dismissedAt,
       })
       .from(dismissedDuplicatePairs)
-      .where(eq(dismissedDuplicatePairs.entityType, entityType));
+      .where(
+        and(
+          eq(dismissedDuplicatePairs.entityType, entityType),
+          ...this.bothVisible(entityType, dismissedDuplicatePairs.entityIdA, dismissedDuplicatePairs.entityIdB, scope),
+        ),
+      );
   }
 
   async getDismissedPairSet(entityType: EntityType): Promise<Set<string>> {
@@ -109,6 +117,7 @@ export class EntityManagerRepository {
 
   async findInlineDismissedPairs(
     entityType: EntityType,
+    scope?: EntityBookScope,
   ): Promise<{ id: number; valueA: string; valueB: string; reason: string | null; dismissedAt: Date }[]> {
     return this.db
       .select({
@@ -119,7 +128,12 @@ export class EntityManagerRepository {
         dismissedAt: dismissedInlineDuplicatePairs.dismissedAt,
       })
       .from(dismissedInlineDuplicatePairs)
-      .where(eq(dismissedInlineDuplicatePairs.entityType, entityType));
+      .where(
+        and(
+          eq(dismissedInlineDuplicatePairs.entityType, entityType),
+          ...this.bothVisible(entityType, dismissedInlineDuplicatePairs.valueA, dismissedInlineDuplicatePairs.valueB, scope),
+        ),
+      );
   }
 
   async getInlineDismissedPairSet(entityType: EntityType): Promise<Set<string>> {
@@ -130,5 +144,9 @@ export class EntityManagerRepository {
       set.add(`${pair.valueB}:${pair.valueA}`);
     }
     return set;
+  }
+
+  private bothVisible(entityType: EntityType, sideA: AnyColumn, sideB: AnyColumn, scope?: EntityBookScope): SQL[] {
+    return scope ? [sideA, sideB].map((side) => entityVisibleInScope(this.db, entityType, side, scope)) : [];
   }
 }

@@ -1403,6 +1403,50 @@ describe('Authorization matrix (e2e)', () => {
       expectError(updateOwnPermissions, 409, 'You cannot modify your own permissions');
     });
 
+    it('keeps duplicate dismissals within the libraries the user edits', async () => {
+      const inA = `Dismissal A ${randomUUID()}`;
+      const inB = `Dismissal B ${randomUUID()}`;
+      const [authorA, authorB, unusedAuthor] = await ctx.db
+        .insert(schema.authors)
+        .values([{ name: inA }, { name: inB }, { name: `Dismissal unused ${randomUUID()}` }])
+        .returning({ id: schema.authors.id });
+      await ctx.db.insert(schema.bookAuthors).values([
+        { bookId: bookA.bookId, authorId: authorA!.id, displayOrder: 50 },
+        { bookId: bookB.bookId, authorId: authorB!.id, displayOrder: 50 },
+      ]);
+      await ctx.db.update(schema.bookMetadata).set({ publisher: inA }).where(eq(schema.bookMetadata.bookId, bookA.bookId));
+      await ctx.db.update(schema.bookMetadata).set({ publisher: inB }).where(eq(schema.bookMetadata.bookId, bookB.bookId));
+
+      const editor = await createUserAndLogin(ctx, { permissions: [Permission.LibraryEditMetadata] });
+      await grantLibraryAccess(ctx, editor.userId, libraryA.libraryId, 'editor');
+      const call = (headers: Record<string, string>, type: string, action: string, payload?: Record<string, unknown>) =>
+        ctx.app.inject({ method: payload ? 'POST' : 'GET', url: `/api/v1/entity-manager/${type}/duplicates/${action}`, headers, payload });
+      const asEditor = authHeader(editor.accessToken);
+      const asAdmin = authHeader(ctx.adminToken);
+      const hiddenPairs = [
+        ['author', { entityIdA: authorA!.id, entityIdB: authorB!.id }],
+        ['publisher', { valueA: inA, valueB: inB }],
+      ] as const;
+
+      for (const [type, pair] of hiddenPairs) {
+        expect((await call(asEditor, type, 'dismiss', pair)).statusCode).toBe(404);
+        expect((await call(asAdmin, type, 'dismiss', pair)).statusCode).toBeLessThan(300);
+        expect((await call(asEditor, type, 'undismiss', pair)).statusCode).toBe(404);
+        expect((await call(asEditor, type, 'dismissed')).body).not.toContain(inB);
+        expect((await call(asAdmin, type, 'dismissed')).body).toContain(inB);
+      }
+
+      const visiblePair = { entityIdA: authorA!.id, entityIdB: unusedAuthor!.id };
+      expect((await call(asEditor, 'author', 'dismiss', visiblePair)).statusCode).toBeLessThan(300);
+      expect((await call(asEditor, 'author', 'dismissed')).body).toContain(inA);
+
+      await grantLibraryAccess(ctx, editor.userId, libraryB.libraryId, 'viewer');
+      for (const [type, pair] of hiddenPairs) {
+        expect((await call(asEditor, type, 'dismissed')).body).toContain(inB);
+        expect((await call(asEditor, type, 'undismiss', pair)).statusCode).toBe(404);
+      }
+    });
+
     it('keeps provider credentials out of the general settings routes', async () => {
       const settingsAdmin = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });
       const headers = authHeader(settingsAdmin.accessToken);
