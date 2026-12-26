@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
-import type { BookDockFinalizeResult } from '@bookorbit/types'
+import { Permission, type BookDockFinalizeResult } from '@bookorbit/types'
 import BookDockFinalizeDialog from '../BookDockFinalizeDialog.vue'
 import { i18n } from '@/i18n'
 import { makeLibrary } from '@/features/library/test/fixtures'
@@ -38,6 +38,13 @@ vi.mock('@/features/library/composables/useLibraries', () => ({
     error: librariesError,
     fetchLibraries: fetchLibrariesMock,
     refreshLibraries: refreshLibrariesMock,
+  }),
+}))
+
+vi.mock('@/features/auth/composables/usePermissions', () => ({
+  usePermissions: () => ({
+    hasPermission: (permission: string) => permission === Permission.LibraryUpload,
+    isSuperuser: ref(false),
   }),
 }))
 
@@ -81,7 +88,9 @@ function mountDialog() {
 describe('BookDockFinalizeDialog', () => {
   beforeEach(() => {
     i18n.global.locale.value = 'en'
-    libraryOptions.value = [makeLibrary({ id: 2, name: 'Main', folders: [{ id: 3, path: '/books', createdAt: '2026-01-01T00:00:00.000Z' }] })]
+    libraryOptions.value = [
+      makeLibrary({ id: 2, name: 'Main', accessLevel: 'editor', folders: [{ id: 3, path: '/books', createdAt: '2026-01-01T00:00:00.000Z' }] }),
+    ]
     selectionSummary.value = { total: 2, withDestination: 0, withoutDestination: 2 }
     librariesLoaded.value = true
     librariesLoading.value = false
@@ -213,6 +222,23 @@ describe('BookDockFinalizeDialog', () => {
     expect(finalizeMock).toHaveBeenCalledExactlyOnceWith({ fileIds: [10, 11], defaultLibraryId: 2, defaultFolderId: 3 })
   })
 
+  it('offers only libraries the account can edit as a default destination', async () => {
+    libraryOptions.value.unshift(
+      makeLibrary({
+        id: 1,
+        name: 'Read Only Shelf',
+        accessLevel: 'viewer',
+        folders: [{ id: 9, path: '/shelf', createdAt: '2026-01-01T00:00:00.000Z' }],
+      }),
+    )
+    const wrapper = mountDialog()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('Read Only Shelf')
+    const previewCall = apiMock.mock.calls.find(([url]) => url === '/api/v1/book-dock/finalize/preview')!
+    expect(JSON.parse((previewCall[1] as RequestInit).body as string)).toMatchObject({ defaultLibraryId: 2, defaultFolderId: 3 })
+  })
+
   it('keeps multiple folders selectable and uses the chosen folder in preview and finalization', async () => {
     libraryOptions.value[0]!.folders.push({ ...libraryOptions.value[0]!.folders[0]!, id: 4, path: '/books/second' })
     const wrapper = mountDialog()
@@ -228,7 +254,7 @@ describe('BookDockFinalizeDialog', () => {
   })
 
   it('preserves the first-library default with multiple choices', async () => {
-    libraryOptions.value.push(makeLibrary({ id: 5, name: 'Comics' }))
+    libraryOptions.value.push(makeLibrary({ id: 5, name: 'Comics', accessLevel: 'editor' }))
     const wrapper = mountDialog()
     await flushPromises()
     expect(wrapper.get<HTMLSelectElement>('select').element.value).toBe('2')

@@ -56,7 +56,7 @@ function makeService() {
     findLibraryNames: vi.fn((ids: number[]) => Promise.resolve(new Map(ids.map((id) => [id, `Library ${id}`])))),
   };
   const libraryService = {
-    verifyAccess: vi.fn().mockResolvedValue(undefined),
+    verifyAccessLevel: vi.fn().mockResolvedValue(undefined),
   };
   const appSettings = {
     getAutoFinalizeSettings: vi.fn(),
@@ -759,9 +759,9 @@ describe('BookDockFinalizeService', () => {
         expect(repo.update).toHaveBeenCalledWith(1, { holdReason: 'waiting_for_manager', holdDetail: fiction });
       });
 
-      it('waits for a manager when the uploader cannot see the library', async () => {
+      it('waits for a manager when the uploader cannot edit the library', async () => {
         const { service, repo, libraryService, file } = setup();
-        libraryService.verifyAccess.mockRejectedValue(new ForbiddenException());
+        libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException());
 
         await service.triggerAutoFinalize(1);
 
@@ -796,7 +796,7 @@ describe('BookDockFinalizeService', () => {
         await service.triggerAutoFinalize(1);
 
         expect(users.findByIdWithPermissions).not.toHaveBeenCalled();
-        expect(libraryService.verifyAccess).not.toHaveBeenCalled();
+        expect(libraryService.verifyAccessLevel).not.toHaveBeenCalled();
         expect(file).toHaveBeenCalledTimes(1);
       });
     });

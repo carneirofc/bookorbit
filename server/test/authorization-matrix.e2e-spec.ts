@@ -286,7 +286,8 @@ describe('Authorization matrix (e2e)', () => {
       grantLibraryAccess(ctx, personas.allPermsUser.userId, libraryA.libraryId, 'owner'),
       grantLibraryAccess(ctx, personas.allPermsUser.userId, libraryB.libraryId, 'owner'),
       grantLibraryAccess(ctx, personas.metadataEditor.userId, libraryA.libraryId, 'viewer'),
-      grantLibraryAccess(ctx, personas.bookDockUser.userId, libraryA.libraryId, 'viewer'),
+      grantLibraryAccess(ctx, personas.bookDockUser.userId, libraryA.libraryId, 'editor'),
+      grantLibraryAccess(ctx, personas.bookDockUser.userId, libraryC.libraryId, 'viewer'),
       grantLibraryAccess(ctx, personas.readAloudUser.userId, libraryA.libraryId, 'viewer'),
       grantLibraryAccess(ctx, personas.downloadOnlyUser.userId, libraryA.libraryId, 'viewer'),
       grantLibraryAccess(ctx, personas.ownerUser.userId, libraryA.libraryId, 'viewer'),
@@ -1811,13 +1812,21 @@ describe('Authorization matrix (e2e)', () => {
         status: 'ready',
         uploadedBy: personas.bookDockUser.userId,
       });
+      const viewOnlyRow = await createBookDockRow(ctx, {
+        fileName: `authz-finalize-view-only-${randomUUID()}.fb2`,
+        targetLibraryId: libraryC.libraryId,
+        targetFolderId: libraryC.libraryFolderId,
+        status: 'ready',
+        uploadedBy: personas.bookDockUser.userId,
+      });
+      const viewOnlyFolderBefore = await readdir(libraryC.folderPath);
 
       const response = await ctx.app.inject({
         method: 'POST',
         url: '/api/v1/book-dock/finalize',
         headers: authHeader(personas.bookDockUser.accessToken),
         payload: {
-          fileIds: [accessibleRow.id, inaccessibleRow.id],
+          fileIds: [accessibleRow.id, inaccessibleRow.id, viewOnlyRow.id],
         },
       });
 
@@ -1828,14 +1837,29 @@ describe('Authorization matrix (e2e)', () => {
         failed: number;
         results: Array<{ fileId: number; success: boolean; message?: string }>;
       };
-      expect(body.total).toBe(2);
+      expect(body.total).toBe(3);
       expect(body.succeeded).toBe(1);
-      expect(body.failed).toBe(1);
+      expect(body.failed).toBe(2);
 
       const deniedItem = body.results.find((item) => item.fileId === inaccessibleRow.id);
       expect(deniedItem).toBeTruthy();
       expect(deniedItem?.success).toBe(false);
       expect(deniedItem?.message ?? '').toContain('No access to this library');
+
+      const viewOnlyItem = body.results.find((item) => item.fileId === viewOnlyRow.id);
+      expect(viewOnlyItem?.success).toBe(false);
+      expect(viewOnlyItem?.message ?? '').toContain('Insufficient library access level');
+      expect(await readdir(libraryC.folderPath)).toEqual(viewOnlyFolderBefore);
+    });
+
+    it('requires Editor access for starting a read-aloud job', async () => {
+      const response = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/v1/books/${bookA.bookId}/read-aloud-jobs`,
+        headers: authHeader(personas.readAloudUser.accessToken),
+        payload: {},
+      });
+      expectError(response, 403, 'Insufficient library access level');
     });
 
     it('requires both upload permission and library access for uploads', async () => {
