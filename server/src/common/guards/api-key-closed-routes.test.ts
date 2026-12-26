@@ -1,6 +1,7 @@
 import type { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 
+import { AppSettingsController } from '../../modules/app-settings/app-settings.controller';
 import { EmailProviderController } from '../../modules/email/email-provider.controller';
 import type { ApiKeyCredential } from '../types/request-user';
 import { ApiKeyPolicyGuard } from './api-key-policy.guard';
@@ -24,9 +25,34 @@ const CLOSED: RouteTable = [
     EmailProviderController,
     ['create', 'update', 'remove', 'toggleShared', 'testConnection', 'setSystemProvider', 'clearSystemProvider'],
   ],
+  [
+    'single sign-on',
+    AppSettingsController,
+    [
+      'listOidcProviders',
+      'getOidcProvider',
+      'createOidcProvider',
+      'updateOidcProvider',
+      'deleteOidcProvider',
+      'testOidcProviderConnection',
+      'reorderOidcProviders',
+      'listProviderGroupMappings',
+      'createProviderGroupMapping',
+      'updateProviderGroupMapping',
+      'deleteProviderGroupMapping',
+    ],
+  ],
+  [
+    'settings that open the server to others or hold secrets',
+    AppSettingsController,
+    ['listSettings', 'update', 'updateApiKeySettings', 'setInvitationLifetime', 'setStartingPermissions', 'setDefaultLibraryAccess'],
+  ],
 ];
 
-const OPEN: RouteTable = [['choosing a mail server to send a book with', EmailProviderController, ['findAll', 'findOne', 'setDefault']]];
+const OPEN: RouteTable = [
+  ['choosing a mail server to send a book with', EmailProviderController, ['findAll', 'findOne', 'setDefault']],
+  ['file naming settings', AppSettingsController, ['getUploadPattern', 'setUploadPattern', 'getDownloadPattern', 'setDownloadPattern']],
+];
 
 const byRoute = (table: RouteTable) =>
   table.flatMap(([reason, controller, handlers]) =>
