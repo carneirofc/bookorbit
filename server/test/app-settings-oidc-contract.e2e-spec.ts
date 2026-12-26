@@ -602,6 +602,7 @@ describe('App settings OIDC contract (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, (
       ctx.oidcTokenClientMock.exchangeCode.mockResolvedValueOnce({
         accessToken: 'oidc-access-provisioned',
         idToken: 'oidc-id-provisioned',
+        refreshToken: 'oidc-refresh-provisioned',
       });
       ctx.oidcTokenValidatorMock.validateIdToken.mockResolvedValueOnce({
         sub: `oidc-provisioned-subject-${suffix}`,
@@ -682,7 +683,8 @@ describe('App settings OIDC contract (e2e)', { timeout: SCENARIO_TIMEOUT_MS }, (
         oidcSubject: `oidc-provisioned-subject-${suffix}`,
         oidcIssuer: DEFAULT_ISSUER,
         oidcSessionId: `oidc-provisioned-sid-${suffix}`,
-        idTokenHint: 'oidc-id-provisioned',
+        idTokenHint: null,
+        idpRefreshToken: null,
         revoked: false,
       });
 

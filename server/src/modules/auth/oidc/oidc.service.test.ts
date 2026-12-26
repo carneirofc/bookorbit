@@ -206,6 +206,22 @@ describe('OidcService', () => {
       expect(result).toMatchObject({ mode: 'login', accessToken: 'at' });
     });
 
+    it('does not keep the tokens of the identity provider with the session', async () => {
+      const { service, identityRepo, tokenClient, userService, authService } = makeService();
+      tokenClient.exchangeCode.mockResolvedValue({ idToken: 'id-token', accessToken: 'access-token', refreshToken: 'idp-refresh-token' });
+      identityRepo.findByProviderAndSubject.mockResolvedValue({ userId: 5 });
+      userService.findById.mockResolvedValue({ id: 5, username: 'u1', active: true, permissions: [] });
+
+      await service.handleCallback(BASE_CALLBACK, {} as never);
+
+      expect(authService.issueTokensForUser.mock.calls[0]?.[4]).toEqual({
+        providerId: 1,
+        oidcSubject: 'sub-1',
+        oidcIssuer: 'https://issuer.example',
+        oidcSessionId: undefined,
+      });
+    });
+
     it('rejects a private-use scheme that is not the configured native redirect URI', async () => {
       const { service } = makeService();
       await expect(service.handleCallback({ ...BASE_CALLBACK, redirectUri: 'evil://oauth2-callback' }, {} as never)).rejects.toThrow(

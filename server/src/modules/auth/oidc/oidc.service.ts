@@ -256,8 +256,6 @@ export class OidcService {
       oidcSubject: claims.subject,
       oidcIssuer: disc.issuer,
       oidcSessionId: sid,
-      idTokenHint: tokens.idToken,
-      idpRefreshToken: tokens.refreshToken ?? null,
     });
 
     this.auditEvents.emit(AUDIT_EVENT, {
