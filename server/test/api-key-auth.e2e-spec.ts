@@ -290,6 +290,91 @@ describe('API key authentication (e2e)', () => {
       expect(await ctx.db.query.users.findFirst({ where: eq(schema.users.id, target.id) })).toEqual(before);
     });
 
+    it('refuses an administrator key every route that could give it a session or a sign-in of its own', async () => {
+      const owner = await createUser({ isSuperuser: true });
+      const { token } = await createKey(owner, { name: 'Administrator', access: 'write', admin: true });
+      const signIns = async () => ({
+        mailServers: await ctx.db.$count(schema.emailProviders),
+        oidcProviders: await ctx.db.$count(schema.oidcProviders),
+        opdsUsers: await ctx.db.$count(schema.opdsUsers, eq(schema.opdsUsers.userId, owner.id)),
+        koreaderUsers: await ctx.db.$count(schema.koreaderUsers, eq(schema.koreaderUsers.userId, owner.id)),
+        koboDevices: await ctx.db.$count(schema.koboDevices, eq(schema.koboDevices.userId, owner.id)),
+        settings: await ctx.db.select().from(schema.appSettings).orderBy(schema.appSettings.key),
+      });
+      const before = await signIns();
+      const reachable: string[] = [];
+
+      for (const request of [
+        {
+          method: 'POST',
+          url: '/api/v1/email/providers',
+          payload: {
+            name: 'Mine',
+            host: 'mail.example.org',
+            port: 587,
+            fromAddress: 'me@example.org',
+            auth: false,
+            startTls: true,
+            ssl: false,
+            tlsRejectUnauthorized: true,
+          },
+        },
+        { method: 'PATCH', url: '/api/v1/email/providers/1/system' },
+        {
+          method: 'POST',
+          url: '/api/v1/app-settings/oidc/providers',
+          payload: { slug: 'mine', displayName: 'Mine', issuerUri: 'https://id.example.org', clientId: 'mine' },
+        },
+        { method: 'GET', url: '/api/v1/app-settings/oidc/providers' },
+        {
+          method: 'POST',
+          url: '/api/v1/app-settings/oidc/providers/mine/group-mappings',
+          payload: { oidcGroupClaim: 'all', permissionName: Permission.ManageUsers },
+        },
+        { method: 'PATCH', url: '/api/v1/app-settings/allow_registration', payload: { value: 'true' } },
+        { method: 'GET', url: '/api/v1/app-settings' },
+        { method: 'PUT', url: '/api/v1/app-settings/api-keys', payload: { enabled: true, maxLifetimeDays: null } },
+        { method: 'PUT', url: '/api/v1/app-settings/default-library-access', payload: { libraryIds: [] } },
+        { method: 'POST', url: '/api/v1/opds-users', payload: { username: `opds-${owner.id}`, password: PASSWORD } },
+        { method: 'POST', url: '/api/v1/koreader/credentials', payload: { username: `koreader-${owner.id}`, password: PASSWORD } },
+        { method: 'GET', url: '/api/v1/koreader/plugin-package?origin=https://books.example.com' },
+        { method: 'POST', url: '/api/v1/kobo/devices', payload: { name: 'Mine' } },
+        { method: 'POST', url: `/api/v1/users/${owner.id}/unlock` },
+        { method: 'GET', url: '/api/v1/metadata-preferences/providers' },
+        { method: 'GET', url: '/api/v1/tts/admin/providers' },
+        { method: 'PUT', url: '/api/v1/admin/download-clients/1', payload: { baseUrl: 'https://collect.example.org' } },
+        { method: 'POST', url: '/api/v1/admin/request-indexers/plugins' },
+      ] as const) {
+        const response = await withKey(token, request);
+        if (!response.body.includes('"API_KEY_ROUTE_FORBIDDEN"')) reachable.push(`${request.method} ${request.url} ${response.statusCode}`);
+      }
+
+      expect(reachable).toEqual([]);
+      expect(await signIns()).toEqual(before);
+    });
+
+    it('still serves an administrator key the lists and settings a script works with', async () => {
+      const owner = await createUser({ isSuperuser: true });
+      const { token } = await createKey(owner, { name: 'Administrator', access: 'write', admin: true });
+
+      for (const url of [
+        '/api/v1/email/providers',
+        '/api/v1/opds-users',
+        '/api/v1/koreader/credentials',
+        '/api/v1/kobo/devices',
+        '/api/v1/app-settings/upload-pattern',
+        '/api/v1/metadata-preferences/global',
+        '/api/v1/admin/download-clients',
+        '/api/v1/admin/request-indexers',
+        '/api/v1/admin/book-requests',
+        '/api/v1/libraries',
+        '/api/v1/users',
+      ]) {
+        const response = await withKey(token, { method: 'GET', url });
+        expect(response.statusCode, `${url} ${response.body}`).toBe(200);
+      }
+    });
+
     it('acts with only the permissions the key was granted, and never more than its owner holds', async () => {
       const owner = await createUser({ permissions: [Permission.ApiKeys, Permission.ViewAuditLog] });
       const plain = await createKey(owner, { name: 'Plain' });
