@@ -1,5 +1,7 @@
 import type { EpubTocItem } from '@bookorbit/types';
-import { load, type CheerioAPI } from 'cheerio';
+import type { CheerioAPI } from 'cheerio';
+
+import { loadXmlMarkup } from './xml-markup.utils';
 
 const RUBY_ANNOTATION_ELEMENTS = new Set(['rt', 'rp', 'rtc']);
 const RUBY_ANNOTATION_SELECTOR = [...RUBY_ANNOTATION_ELEMENTS].join(', ');
@@ -9,7 +11,7 @@ export function isRubyAnnotationElement(name: string): boolean {
 }
 
 export function parseEpubNavigation(xhtml: Buffer, resolveHref: (href: string) => string | undefined): EpubTocItem[] | null {
-  const $ = load(xhtml.toString('utf8'), { xml: true });
+  const $ = loadXmlMarkup(xhtml.toString('utf8'));
   const navs = $('body nav');
   const toc = navs
     .filter((_index, nav) => {
