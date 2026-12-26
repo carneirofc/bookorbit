@@ -314,6 +314,22 @@ export class BookRequestService {
     throw new ForbiddenException('You cannot fulfil this book request');
   }
 
+  /**
+   * Who may send files towards the library a request lands in. A self-fulfiller chooses the bytes
+   * with nobody reviewing them, so it takes the access a direct upload to that library takes. A
+   * moderator files wherever the request was approved for.
+   */
+  async assertCanFile(requestId: number, user: RequestUser): Promise<void> {
+    const { request } = await this.assertCanFulfil(requestId, user);
+    if (this.canManageAll(user)) return;
+
+    const joinedBook = request.targetBookId === null ? undefined : await this.repo.findBookPlacement(request.targetBookId);
+    const destinations = new Set([request.targetLibraryId, joinedBook?.libraryId ?? null]);
+    for (const libraryId of destinations) {
+      if (libraryId !== null) await this.libraryService.verifyAccessLevel(user, libraryId, 'editor');
+    }
+  }
+
   async submit(dto: CreateBookRequestDto, actor: RequestUser): Promise<BookRequestSubmitResult> {
     // Who this request is *for*, which is the caller unless an integration named somebody else.
     // Everything below asks about the subject and never about the actor: their permissions, their
@@ -328,7 +344,7 @@ export class BookRequestService {
       preferredFormats: dto.preferredFormats ?? [],
       narrator: dto.narrator ?? null,
       coverUrl: dto.coverUrl ?? null,
-      targetBook: dto.targetBookId === undefined ? null : await this.resolveTargetBook(dto.targetBookId, dto.mediaKind, subject),
+      targetBook: dto.targetBookId === undefined ? null : await this.resolveTargetBook(dto.targetBookId, dto.mediaKind, subject, selfServe),
     };
 
     const plan = await this.planSubmission(dto, half, subject, actor, selfServe);
@@ -495,11 +511,12 @@ export class BookRequestService {
    * The book a missing format was asked for from, checked the way any other reference to a book is:
    * it has to be somewhere the requester can reach, and it has to actually be missing that format.
    */
-  private async resolveTargetBook(bookId: number, mediaKind: BookRequestMediaKind, subject: RequestUser): Promise<BookPlacement> {
+  private async resolveTargetBook(bookId: number, mediaKind: BookRequestMediaKind, subject: RequestUser, selfServe: boolean): Promise<BookPlacement> {
     const [placement, reachable] = await Promise.all([this.repo.findBookPlacement(bookId), this.reachableLibraryIds(subject)]);
     if (!placement || placement.status !== 'present' || (reachable !== null && !reachable.includes(placement.libraryId))) {
       throw submitRefusal('SUBMIT_TARGET_BOOK_NOT_FOUND', 'That book is not in a library you can reach');
     }
+    if (selfServe) await this.resolveRequestedLibrary(placement.libraryId, subject, selfServe);
     if ((await this.repo.findBookMediaKinds(bookId)).has(mediaKind)) {
       throw submitRefusal('SUBMIT_TARGET_BOOK_HAS_MEDIUM', `That book already has a ${mediaKind}`, { mediaKind });
     }
@@ -558,7 +575,7 @@ export class BookRequestService {
       targetLibraryId = joinsBook.libraryId;
       targetFolderId = joinsBook.libraryFolderId;
     } else if (existingBookId === null) {
-      targetLibraryId = await this.resolveRequestedLibrary(half.targetLibraryId, subject);
+      targetLibraryId = await this.resolveRequestedLibrary(half.targetLibraryId, subject, selfServe);
       targetFolderId = await this.resolveDestinationFolder(half.targetFolderId, targetLibraryId);
 
       // Naming the library the operator set as this medium's default, but no folder in it, still
@@ -578,14 +595,14 @@ export class BookRequestService {
         const fallback = await this.automationSettings.resolveDestinationFor(half.mediaKind);
 
         // The one exception to "the operator chose it for the instance". A self-server is the person
-        // filing the book, with nobody reviewing where it lands, so an unreachable default would let
-        // them write into a library they cannot even read. They are asked to name one instead.
+        // filing the book, with nobody reviewing where it lands, so a default they cannot edit would
+        // let them write into a library they may only read. They are asked to name one instead.
         if (selfServe && fallback.libraryId !== null) {
-          const reachable = await this.libraryService.findAccessibleLibraryIds(subject);
-          if (!reachable.includes(fallback.libraryId)) {
+          const editable = await this.libraryService.findEditableLibraryIds(subject);
+          if (!editable.includes(fallback.libraryId)) {
             throw submitRefusal(
               'SUBMIT_DEFAULT_LIBRARY_UNREACHABLE',
-              'Pick a destination library you can reach: the instance default for this medium is not one of yours',
+              'Pick a destination library you can edit: the instance default for this medium is not one of yours',
             );
           }
         }
@@ -760,8 +777,8 @@ export class BookRequestService {
    * have had, minus the second grab of the same torrent.
    *
    * Taking one on is deliberately narrow. A request somebody has already grabbed a release for is
-   * work in progress, and a destination this caller cannot reach would let them file a book into
-   * a library they cannot even read - the same rule a fresh self-serve submission is held to.
+   * work in progress, and a destination this caller cannot edit would let them file a book into
+   * a library they may only read - the same rule a fresh self-serve submission is held to.
    * Either way they are subscribed, which is honest: somebody else is driving it.
    */
   private async tryTakeOn(existing: BookRequestRow, user: RequestUser): Promise<void> {
@@ -795,8 +812,8 @@ export class BookRequestService {
     if ((await this.downloads.findLatestForRequests([existing.id])).size > 0) return false;
     if (existing.targetLibraryId === null) return false;
 
-    const reachable = await this.libraryService.findAccessibleLibraryIds(user);
-    return reachable.includes(existing.targetLibraryId);
+    const editable = await this.libraryService.findEditableLibraryIds(user);
+    return editable.includes(existing.targetLibraryId);
   }
 
   /** Puts the caller's name against a request that already exists rather than making a second one. */
@@ -839,12 +856,14 @@ export class BookRequestService {
 
   /**
    * The requester picks from libraries they can actually reach. An unreachable id is rejected
-   * rather than quietly dropped, so a request never lands somewhere the requester cannot see.
+   * rather than quietly dropped, so a request never lands somewhere the requester cannot see. A
+   * self-server files the book as well as asking for it, so they need to be able to edit it.
    */
-  private async resolveRequestedLibrary(targetLibraryId: number | null, user: RequestUser): Promise<number | null> {
+  private async resolveRequestedLibrary(targetLibraryId: number | null, user: RequestUser, selfServe: boolean): Promise<number | null> {
     if (targetLibraryId === null) return null;
     try {
-      await this.libraryService.verifyAccess(user, targetLibraryId);
+      if (selfServe) await this.libraryService.verifyAccessLevel(user, targetLibraryId, 'editor');
+      else await this.libraryService.verifyAccess(user, targetLibraryId);
     } catch (error) {
       // The rule belongs to the library service; only the sentence is ours, and the form has to be
       // able to translate this the way it translates every other reason a submission is refused.

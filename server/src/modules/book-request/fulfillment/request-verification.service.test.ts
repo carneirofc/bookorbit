@@ -601,7 +601,7 @@ describe('RequestVerificationService review surface', () => {
       defaultFolderIn: vi.fn().mockResolvedValue(overrides.defaultFolderId ?? null),
     };
     const companions = { resolveJoin: vi.fn().mockResolvedValue(null), handOn: vi.fn().mockResolvedValue(false) };
-    const libraryService = { findUserIdsWithAccess: vi.fn().mockResolvedValue(new Set()) };
+    const libraryService = { findUserIdsWithEditorAccess: vi.fn().mockResolvedValue(new Set()) };
 
     const service = new RequestVerificationService(
       { on: vi.fn() } as never,
@@ -938,7 +938,7 @@ describe('RequestVerificationService review surface', () => {
 
     it.each([
       { name: 'the default also excludes MP3', defaultFormats: ['m4b'], selfServe: false },
-      { name: 'the self-fulfiller cannot reach the default', defaultFormats: ['mp3'], selfServe: true },
+      { name: 'the self-fulfiller cannot edit the default', defaultFormats: ['mp3'], selfServe: true },
     ])('keeps the original filing error when $name', async ({ defaultFormats, selfServe }) => {
       const { service, dockRepo, finalizeService, libraryService, requests } = pinnedImport({ selfServe, userId: 4, fulfillerUserId: 12 });
       dockRepo.findLibraryFormats.mockImplementation((id: number) =>
@@ -950,7 +950,7 @@ describe('RequestVerificationService review surface', () => {
 
       expect(finalizeService.finalizeManagedFile).toHaveBeenCalledWith(100, { libraryId: 2, folderId: 3 });
       expect(requests.updateIf).not.toHaveBeenCalled();
-      if (selfServe) expect(libraryService.findUserIdsWithAccess).toHaveBeenCalledWith(8, [12]);
+      if (selfServe) expect(libraryService.findUserIdsWithEditorAccess).toHaveBeenCalledWith(8, [12]);
     });
   });
 

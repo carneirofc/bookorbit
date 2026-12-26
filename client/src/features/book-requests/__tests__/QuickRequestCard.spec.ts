@@ -34,7 +34,7 @@ vi.mock('@/features/auth/composables/useAuth', async () => {
 vi.mock('@/features/auth/composables/usePermissions', async () => {
   const { ref } = await import('vue')
   state.permissions = ref([])
-  return { usePermissions: () => ({ hasPermission: (permission: string) => state.permissions.value.includes(permission) }) }
+  return { usePermissions: () => ({ hasPermission: (permission: string) => state.permissions.value.includes(permission), isSuperuser: ref(true) }) }
 })
 vi.mock('@/features/library/composables/useLibraries', async () => {
   const { ref } = await import('vue')

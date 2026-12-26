@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, ref, type Ref } from 'vue'
-import { Permission, type BookRequestLibrarySetup, type BookRequestMediaKind } from '@bookorbit/types'
+import { Permission, type AccessLevel, type BookRequestLibrarySetup, type BookRequestMediaKind } from '@bookorbit/types'
 
 interface TestLibrary {
   id: number
@@ -9,6 +9,7 @@ interface TestLibrary {
   folders: { id: number; path: string }[]
   allowedFormats?: string[]
   readOnly?: boolean
+  accessLevel?: AccessLevel
 }
 
 const state = vi.hoisted(
@@ -36,7 +37,7 @@ const state = vi.hoisted(
 vi.mock('@/lib/api', () => ({ api: state.api }))
 vi.mock('vue-sonner', () => ({ toast: { success: vi.fn<() => void>(), error: state.toastError } }))
 vi.mock('@/features/auth/composables/usePermissions', () => ({
-  usePermissions: () => ({ hasPermission: (permission: string) => state.permissions.includes(permission) }),
+  usePermissions: () => ({ hasPermission: (permission: string) => state.permissions.includes(permission), isSuperuser: { value: false } }),
 }))
 vi.mock('@/features/library/composables/useLibraries', async () => {
   const { ref: make } = await import('vue')
@@ -52,6 +53,7 @@ const library = (id: number, name: string, extra: Partial<TestLibrary> = {}): Te
   id,
   name,
   folders: [{ id: id * 10, path: `/${name}` }],
+  accessLevel: 'editor',
   ...extra,
 })
 const COOKBOOKS = library(1, 'Cookbooks')
@@ -90,6 +92,46 @@ beforeEach(() => {
     state.setups = (JSON.parse(String(options.body)) as { settings: { librarySetups: BookRequestLibrarySetup[] } }).settings.librarySetups
     state.saves.push(state.setups)
     return { ok: true }
+  })
+})
+
+describe('fulfilling your own request', () => {
+  beforeEach(() => {
+    state.permissions = [Permission.BookRequestAccess, Permission.BookRequestSelfFulfill]
+    state.libraries.value = [COOKBOOKS, library(5, 'Shared', { accessLevel: 'viewer' })]
+  })
+
+  it('is offered for a library the account can edit and leaves a view-only one to an approver', async () => {
+    const form = await open()
+    form.chooseLibrary(1)
+    expect(form.choosesRelease.value).toBe(true)
+
+    form.chooseLibrary(5)
+    expect(form.choosesRelease.value).toBe(false)
+    expect(form.settlesOnCreate.value).toBe(false)
+  })
+
+  it('needs both libraries of a pair to be editable', async () => {
+    const form = await open()
+    form.chooseLibrary(1)
+    form.chooseFormat('pair')
+    expect(form.choosesRelease.value).toBe(true)
+
+    form.chooseAudioLibrary(5)
+    expect(form.choosesRelease.value).toBe(false)
+  })
+
+  it('leaves an unpicked request to an approver when the default library is view-only', async () => {
+    state.defaults = { ebook: { libraryId: 5, libraryName: 'Shared', folderId: null } }
+    const form = await open()
+    form.start({ choice: 'ebook' })
+    expect([form.targetLibraryId.value, form.choosesRelease.value]).toEqual([null, false])
+  })
+
+  it('still asks somebody with an editable library to name one when nothing is picked', async () => {
+    const form = await open()
+    form.start({ choice: 'ebook' })
+    expect([form.choosesRelease.value, form.destinationMissing.value]).toEqual([true, true])
   })
 })
 

@@ -240,13 +240,17 @@ export class LibraryRepository {
    * read alongside the grants: filtering on grants alone would report an administrator as having
    * access to nothing.
    */
-  findUserIdsWithAccess(libraryId: number, userIds: number[]) {
+  findUserIdsWithAccess(libraryId: number, userIds: number[], accessLevels?: readonly AccessLevel[]) {
     return this.db
       .select({ id: schema.users.id })
       .from(schema.users)
       .leftJoin(
         schema.userLibraryAccess,
-        and(eq(schema.userLibraryAccess.userId, schema.users.id), eq(schema.userLibraryAccess.libraryId, libraryId)),
+        and(
+          eq(schema.userLibraryAccess.userId, schema.users.id),
+          eq(schema.userLibraryAccess.libraryId, libraryId),
+          accessLevels ? inArray(schema.userLibraryAccess.accessLevel, [...accessLevels]) : undefined,
+        ),
       )
       .where(and(inArray(schema.users.id, userIds), or(eq(schema.users.isSuperuser, true), isNotNull(schema.userLibraryAccess.userId))));
   }

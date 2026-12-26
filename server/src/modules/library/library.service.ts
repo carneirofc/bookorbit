@@ -20,7 +20,7 @@ import type {
 import { LibraryOperationGate } from '../../common/services/library-operation-gate.service';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { normalizeIconValue } from '../../common/utils/icon-value.utils';
-import { LibraryScopeService, type LibraryScopeSubject } from '../../common/library-scope/library-scope.service';
+import { EDITOR_LEVELS, LibraryScopeService, type LibraryScopeSubject } from '../../common/library-scope/library-scope.service';
 import { apiKeyCredentialOf, type RequestUser } from '../../common/types/request-user';
 import type { LibraryFolder } from '../../db/schema/libraries';
 import { AchievementEventsService, ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED } from '../achievement/achievement-events.service';
@@ -116,6 +116,13 @@ export class LibraryService {
   async findUserIdsWithAccess(libraryId: number, userIds: number[]): Promise<Set<number>> {
     if (userIds.length === 0) return new Set();
     const rows = await this.libraryRepo.findUserIdsWithAccess(libraryId, userIds);
+    return new Set(rows.map(({ id }) => id));
+  }
+
+  /** Which of these users can add books to this library. */
+  async findUserIdsWithEditorAccess(libraryId: number, userIds: number[]): Promise<Set<number>> {
+    if (userIds.length === 0) return new Set();
+    const rows = await this.libraryRepo.findUserIdsWithAccess(libraryId, userIds, EDITOR_LEVELS);
     return new Set(rows.map(({ id }) => id));
   }
 

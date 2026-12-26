@@ -11,6 +11,7 @@ import {
 } from '@bookorbit/types'
 import { usePermissions } from '@/features/auth/composables/usePermissions'
 import { useLibraries } from '@/features/library/composables/useLibraries'
+import { useLibraryPermissions } from '@/features/library/composables/useLibraryPermissions'
 import { formatLanguageName } from '@/i18n/formatters'
 import { choiceKinds, sameSetup, setupChoice, setupFrom, type RequestChoice } from '../requestSetup'
 import {
@@ -31,6 +32,7 @@ export const REQUEST_CHOICES: readonly RequestChoice[] = [...BOOK_REQUEST_MEDIA_
 export function useRequestForm({ mediaKind, pairMode }: { mediaKind: Ref<BookRequestMediaKind>; pairMode: Ref<boolean> }) {
   const { t, locale } = useI18n()
   const { hasPermission } = usePermissions()
+  const { hasLibraryPermission, hasPermissionInAnyLibrary } = useLibraryPermissions()
   const { libraries: allLibraries, fetchLibraries } = useLibraries()
   const libraries = computed(() => allLibraries.value.filter((library) => !library.readOnly))
   const { load: loadDefaultDestination, defaultFor: instanceDefaultFor, resolveDestination } = useRequestDestinationDefault()
@@ -109,8 +111,22 @@ export function useRequestForm({ mediaKind, pairMode }: { mediaKind: Ref<BookReq
 
   // Nobody approves these requests afterwards, so this is the only chance to say where the book goes.
   const autoApproves = computed(() => hasPermission(Permission.BookRequestAutoApprove))
-  /** May download it now rather than asking for it, and pick the release by hand on the next screen. */
-  const selfFulfils = computed(() => hasPermission(Permission.BookRequestSelfFulfill))
+  /**
+   * May download it now rather than asking for it, and pick the release by hand on the next screen.
+   * Only towards a library this person can edit: the server refuses any other, so there the request
+   * is made the ordinary way.
+   */
+  const selfFulfils = computed(() => formatKinds.value.every((kind) => maySelfFulfil(landingLibraryId(kind))))
+
+  function maySelfFulfil(libraryId: number | null): boolean {
+    if (libraryId === null) return hasPermissionInAnyLibrary(Permission.BookRequestSelfFulfill, 'editor')
+    return hasLibraryPermission(Permission.BookRequestSelfFulfill, libraryId, 'editor')
+  }
+
+  function landingLibraryId(kind: BookRequestMediaKind): number | null {
+    return pairMode.value ? pairLibraryId(kind) : (targetLibraryId.value ?? instanceDefaultFor(kind).libraryId)
+  }
+
   const fulfillmentMode = ref<'automatic' | 'choose_release'>('automatic')
   function setFulfillment(mode: 'automatic' | 'choose_release') {
     fulfillmentMode.value = mode

@@ -309,8 +309,8 @@ export class RequestVerificationService implements OnModuleInit {
 
     if (request.selfServe) {
       const fulfiller = request.fulfillerUserId ?? request.userId;
-      const reachable = await this.libraryService.findUserIdsWithAccess(fallback.libraryId, [fulfiller]);
-      if (!reachable.has(fulfiller)) return null;
+      const editors = await this.libraryService.findUserIdsWithEditorAccess(fallback.libraryId, [fulfiller]);
+      if (!editors.has(fulfiller)) return null;
     }
     return fallback;
   }
