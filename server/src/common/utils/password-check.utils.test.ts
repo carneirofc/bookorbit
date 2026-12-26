@@ -1,7 +1,7 @@
-const { compare } = vi.hoisted(() => ({ compare: vi.fn() }));
-vi.mock('bcryptjs', () => ({ compare }));
+const { compare, hash } = vi.hoisted(() => ({ compare: vi.fn(), hash: vi.fn() }));
+vi.mock('bcryptjs', () => ({ compare, hash }));
 
-import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from './password-check.utils';
+import { checkPassword, hashPassword, MAX_WAITING_PASSWORD_CHECKS } from './password-check.utils';
 
 describe('checkPassword', () => {
   it('runs one check at a time, however many arrive together', async () => {
@@ -48,5 +48,21 @@ describe('checkPassword', () => {
     await expect(Promise.all(accepted)).resolves.toHaveLength(1 + MAX_WAITING_PASSWORD_CHECKS);
     compare.mockResolvedValue(true);
     await expect(checkPassword('secret', 'hash')).resolves.toBe(true);
+  });
+
+  it('hashes a new password only when no check is running', async () => {
+    let finishCheck!: (valid: boolean) => void;
+    compare.mockReturnValueOnce(new Promise((resolve) => (finishCheck = resolve)));
+    hash.mockResolvedValue('new-hash');
+
+    const check = checkPassword('guess', 'hash');
+    const hashed = hashPassword('new-password');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(hash).not.toHaveBeenCalled();
+
+    finishCheck(false);
+    await check;
+    await expect(hashed).resolves.toBe('new-hash');
+    expect(hash).toHaveBeenCalledWith('new-password', 12);
   });
 });

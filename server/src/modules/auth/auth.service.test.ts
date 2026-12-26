@@ -8,7 +8,7 @@ vi.mock('bcryptjs', () => ({
   compare: vi.fn((plain: string, hashed: string) => Promise.resolve(hashed === `mock-hash:${plain}`)),
 }));
 
-import { compare } from 'bcryptjs';
+import { compare, hash } from 'bcryptjs';
 
 import { checkPassword, MAX_WAITING_PASSWORD_CHECKS } from '../../common/utils/password-check.utils';
 import { AuthService } from './auth.service';
@@ -377,6 +377,21 @@ describe('AuthService', () => {
 
       const result = await service.register({ username: 'jdoe', name: 'John Doe', password: 'P@ssw0rd!', email: 'jdoe@example.com' } as never);
       expect(result).toEqual({ id: 1, username: 'jdoe', name: 'John Doe' });
+    });
+
+    it('waits for its turn to hash, and is refused before the account is looked up when too many wait', async () => {
+      const { service, db, appSettings } = makeService();
+      appSettings.getValue.mockResolvedValue('true');
+      const emptyQueue = fillPasswordQueue();
+      vi.mocked(hash).mockClear();
+
+      await expect(
+        service.register({ username: 'jdoe', name: 'John Doe', password: 'P@ssw0rd!', email: 'jdoe@example.com' } as never),
+      ).rejects.toMatchObject({ status: 503, response: { errorCode: 'PASSWORD_CHECKS_BUSY' } });
+      expect(hash).not.toHaveBeenCalled();
+      expect((db as unknown as { transaction: vi.Mock }).transaction).not.toHaveBeenCalled();
+
+      await emptyQueue();
     });
 
     it('reports a conflict when a concurrent signup wins the unique index race', async () => {
@@ -1104,6 +1119,25 @@ describe('AuthService', () => {
       });
 
       await expect(service.resetPassword({ token: 'used', newPassword: 'NewPassword1' })).rejects.toThrow(BadRequestException);
+    });
+
+    it('leaves the reset link usable when too many password checks wait', async () => {
+      const { service, db } = makeService();
+      const query = db.query as never as Record<string, Record<string, vi.Mock>>;
+      query.passwordResetTokens.findFirst.mockResolvedValue({ id: 1, userId: 1, expiresAt: new Date(Date.now() + 10_000), usedAt: null });
+      query.users.findFirst.mockResolvedValue({ id: 1, username: 'jdoe', active: true, provisioningMethod: 'local' });
+      const emptyQueue = fillPasswordQueue();
+      vi.mocked(hash).mockClear();
+
+      await expect(service.resetPassword({ token: 'valid', newPassword: 'NewPassword1' })).rejects.toMatchObject({
+        status: 503,
+        response: { errorCode: 'PASSWORD_CHECKS_BUSY' },
+      });
+      expect(hash).not.toHaveBeenCalled();
+      expect(db.update).not.toHaveBeenCalled();
+
+      await emptyQueue();
+      await expect(service.resetPassword({ token: 'valid', newPassword: 'NewPassword1' })).resolves.toBeUndefined();
     });
 
     it('throws BadRequestException for inactive user', async () => {
