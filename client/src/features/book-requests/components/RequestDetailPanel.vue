@@ -1389,7 +1389,7 @@ async function handleFileAnyway() {
       </template>
 
       <template v-else-if="footerStage === 'review' && review">
-        <Button :disabled="!review.canFile || busy" @click="handleFileAnyway">
+        <Button :disabled="!review.canFile || !canFileThis || busy" @click="handleFileAnyway">
           <Loader2 v-if="busy" class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
           {{ fileIsOverride ? t('bookRequests.review.fileAnyway') : t('bookRequests.review.fileIt') }}
         </Button>
