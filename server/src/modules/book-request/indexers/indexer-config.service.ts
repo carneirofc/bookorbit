@@ -14,6 +14,7 @@ import type {
   IndexerTestResult,
 } from '@bookorbit/types';
 
+import { assertSecretStaysOnServer } from '../../../common/secrets/stored-secret-address';
 import { isUniqueViolation } from '../../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { PrivateAddressException, ensureSafeUrl } from '../../../common/utils/ssrf.utils';
@@ -116,6 +117,7 @@ export class IndexerConfigService {
     const changesAdapter = adapterType !== existing.adapterType;
     const keepsCredential = dto.credential === undefined ? !changesAdapter && existing.credentialsEnc !== null : Boolean(dto.credential.trim());
     this.assertCredentialPresent(adapterType, keepsCredential);
+    if (dto.credential === undefined && keepsCredential) assertSecretStaysOnServer(existing.baseUrl, baseUrl);
     const seedsBack = this.registry.seedsBack(adapterType);
     this.assertSeedPolicyCompatible(seedsBack, dto);
 

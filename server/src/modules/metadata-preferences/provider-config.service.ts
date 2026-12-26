@@ -11,6 +11,7 @@ import {
   ProviderStatus,
 } from '@bookorbit/types';
 
+import { APP_SETTING_KEYS } from '../../common/constants/app-settings.constants';
 import { stripBearerPrefix, toBearerAuthorization } from '../../common/utils/bearer-token.utils';
 import { amazonRequestHeaders, isAmazonBotChallenge } from '../../common/utils/amazon-http.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
@@ -25,7 +26,7 @@ type ProviderConfigPatch = {
   [K in keyof ProviderConfigurations]?: Partial<ProviderConfigurations[K]>;
 };
 
-const PROVIDER_CONFIG_KEY = 'metadata_provider_config';
+const PROVIDER_CONFIG_KEY = APP_SETTING_KEYS.METADATA_PROVIDER_CONFIG;
 const PROVIDER_TEST_EVENT = 'metadata_provider_config.test_provider';
 const HARDCOVER_GRAPHQL_URL = 'https://api.hardcover.app/v1/graphql';
 const HARDCOVER_TEST_QUERY = 'query { me { username } }';

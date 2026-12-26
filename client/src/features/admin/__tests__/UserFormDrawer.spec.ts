@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { Permission, type UserLibraryGrant } from '@bookorbit/types'
+import { Permission, PERMISSION_LABELS, type UserLibraryGrant } from '@bookorbit/types'
 import UserFormDrawer from '../UserFormDrawer.vue'
 import { grantingPermissions } from '../lib/permission-presets'
 
@@ -9,6 +9,12 @@ const { apiMock } = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/api', () => ({ api: apiMock }))
+
+const viewer = vi.hoisted(() => ({ isSuperuser: true, permissions: [] as string[] }))
+
+vi.mock('@/features/auth/composables/useAuth', () => ({
+  useAuth: () => ({ user: { value: viewer } }),
+}))
 
 // The sheet portals its content out of the wrapper, which puts every assertion behind
 // `document`. Stubbing it keeps the markup under test where Test Utils can see it.
@@ -90,6 +96,8 @@ function checkboxFor(wrapper: Drawer, label: string) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  viewer.isSuperuser = true
+  viewer.permissions = []
   stubViewport(true)
   stubApi()
 })
@@ -161,6 +169,38 @@ describe('UserFormDrawer permissions', () => {
     const custom = wrapper.findAll('button').find((button) => button.text() === 'Custom')
     expect(custom?.attributes('aria-pressed')).toBe('true')
     expect(custom?.attributes('disabled')).toBeDefined()
+  })
+
+  it('locks the permissions a manager does not hold, except those the account already has', async () => {
+    viewer.isSuperuser = false
+    viewer.permissions = [Permission.ManageUsers, Permission.LibraryDownload]
+    const wrapper = await mountDrawer({ user: { ...USER, permissions: [Permission.KoboSync] } })
+    await openSection(wrapper, 'Permissions')
+
+    const locked = (permission: Permission) => checkboxFor(wrapper, PERMISSION_LABELS[permission]!)!.element.disabled
+    expect(locked(Permission.LibraryDownload)).toBe(false)
+    expect(locked(Permission.KoboSync)).toBe(false)
+    expect(locked(Permission.ManageAppSettings)).toBe(true)
+    expect(wrapper.text()).toContain('You can only grant permissions you hold yourself')
+    const preset = wrapper.findAll('button').find((button) => button.text() === 'Admin')!
+    expect(preset.attributes('disabled')).toBeDefined()
+  })
+
+  it('keeps the library, filter and email fields the server refuses read-only', async () => {
+    viewer.isSuperuser = false
+    viewer.permissions = [Permission.ManageUsers]
+    const own = await mountDrawer({ user: { ...USER, permissions: [Permission.ManageUsers] }, currentUserId: USER.id })
+    expect(own.find<HTMLInputElement>('#user-form-email').element.readOnly).toBe(false)
+    await openSection(own, 'Libraries')
+    expect(own.find('fieldset').attributes('disabled')).toBeDefined()
+    expect(own.text()).toContain('Only an administrator can change your own library access')
+    await openSection(own, 'Restrictions')
+    expect(own.find('fieldset').attributes('disabled')).toBeDefined()
+
+    const privileged = await mountDrawer({ user: { ...USER, permissions: [Permission.ManageAppSettings] }, currentUserId: 1 })
+    expect(privileged.find<HTMLInputElement>('#user-form-email').element.readOnly).toBe(true)
+    await openSection(privileged, 'Libraries')
+    expect(privileged.find('fieldset').attributes('disabled')).toBeUndefined()
   })
 
   it('keeps a demo restriction when a preset is applied', async () => {

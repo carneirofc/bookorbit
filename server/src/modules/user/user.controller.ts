@@ -200,8 +200,8 @@ export class UserController {
     getResourceId: (_, res: unknown) => (res as { id?: number })?.id,
     description: (_, res: unknown) => `Created user '${(res as { username?: string })?.username ?? 'unknown'}'`,
   })
-  createUser(@Body() dto: CreateUserDto) {
-    return this.userService.createUser(dto);
+  createUser(@Body() dto: CreateUserDto, @CurrentUser() requestingUser: RequestUser) {
+    return this.userService.createUser(dto, requestingUser);
   }
 
   @Post('shared')

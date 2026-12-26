@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed } from 'vue'
 import { flushPromises, mount, shallowMount } from '@vue/test-utils'
+import { Permission } from '@bookorbit/types'
 import UsersPage from '../UsersPage.vue'
 import UserRosterTable from '../components/UserRosterTable.vue'
 
@@ -24,6 +25,7 @@ vi.mock('@/components/ui/sheet', () => ({
 vi.mock('@/features/auth/composables/usePermissions', () => ({
   usePermissions: () => ({
     isSuperuser: computed(() => permState.isSuperuser),
+    userPermissions: computed(() => Object.values(Permission).filter((name) => !permState.denied.includes(name))),
     hasPermission: vi.fn<(name: string) => boolean>((name) => !permState.denied.includes(name)),
   }),
 }))

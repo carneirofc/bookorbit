@@ -56,7 +56,7 @@ describe('resolveReadAloudEntry', () => {
   })
 
   it('hides for reasons only an admin can change', () => {
-    for (const reason of ['worker_not_configured', 'single_file_library', 'no_audiobook'] as const) {
+    for (const reason of ['worker_not_configured', 'library_not_editable', 'single_file_library', 'no_audiobook'] as const) {
       expect(resolveReadAloudEntry({ ...base, capability: makeCapability({ eligible: false, reason }) }).kind).toBe('hidden')
     }
   })

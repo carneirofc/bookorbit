@@ -214,6 +214,18 @@ describe('AiConnectionDialog', () => {
     expect(dialog().textContent).toContain('Authorization is set by the API type')
   })
 
+  it('asks for the key again once the address points at another server', async () => {
+    mountDialog({ connection: SAVED })
+    await flushPromises()
+
+    await type(field('Base URL'), 'http://localhost:11434/other/v1')
+    expect(dialog().textContent).toContain('Saved key ••••3f9a')
+
+    await type(field('Base URL'), 'http://192.168.1.50:11434/v1')
+    expect(dialog().textContent).not.toContain('Saved key ••••3f9a')
+    expect(dialog().textContent).toContain('The saved key stays with the saved address')
+  })
+
   it('opens an edit on the details, and removes the saved key only when asked', async () => {
     vi.spyOn(aiApi, 'testDraftConnection').mockResolvedValue(PASSED)
     const update = vi.spyOn(aiApi, 'updateConnection').mockResolvedValue(SAVED)

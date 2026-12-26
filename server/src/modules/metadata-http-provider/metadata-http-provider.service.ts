@@ -15,6 +15,7 @@ import {
 } from '@bookorbit/types';
 
 import type { MetadataHttpProviderRow, NewMetadataHttpProviderRow } from '../../db/schema';
+import { assertSecretStaysOnServer } from '../../common/secrets/stored-secret-address';
 import { PrivateAddressException, RemoteHostResolutionException } from '../../common/utils/ssrf.utils';
 import { isUniqueViolation } from '../../common/utils/db-error.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
@@ -126,6 +127,7 @@ export class MetadataHttpProviderService implements OnModuleInit {
     const baseUrl = dto.baseUrl !== undefined ? normalizeBaseUrl(dto.baseUrl) : row.baseUrl;
     const allowPrivateAddress = dto.allowPrivateAddress ?? row.allowPrivateAddress;
     const timeoutMs = dto.timeoutMs ?? row.timeoutMs;
+    if (dto.authorization === undefined && row.authorizationEnc) assertSecretStaysOnServer(row.baseUrl, baseUrl);
     const authorization = dto.authorization !== undefined ? normalizeAuthorization(dto.authorization) : this.storedAuthorization(row);
 
     const patch: Partial<NewMetadataHttpProviderRow> = { baseUrl, allowPrivateAddress, timeoutMs };

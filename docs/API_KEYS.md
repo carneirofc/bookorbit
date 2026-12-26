@@ -4,7 +4,7 @@ An API key lets a script, a home automation, or another tool call the BookOrbit 
 
 ## Who can create keys
 
-Creating a key needs the **Create API keys** permission (`api_keys`). People with it manage their own keys under **Settings > You > API keys**. Administrators with **Manage users** can see, issue, and revoke keys for someone else from that person's page under **Settings > Users**.
+Creating a key needs the **Create API keys** permission (`api_keys`). People with it manage their own keys under **Settings > You > API keys**. Administrators with **Manage users** can see, issue, and revoke keys for someone else from that person's page under **Settings > Users**. A key can only be issued for an account whose permissions the issuer also holds, unless the issuer is an administrator.
 
 A key stops working as soon as its owner loses the `api_keys` permission, is suspended, or is deleted. Restoring the permission or the account brings the key back, unless it was revoked or expired in the meantime.
 

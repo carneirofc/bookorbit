@@ -48,7 +48,7 @@ export class BookRequestGateway implements OnGatewayConnection, OnGatewayDisconn
       (client.data as Record<string, unknown>).user = user;
       await client.join(userRoom(user.id));
       // Read once at connect, like the permission check above it: a permission taken away mid
-      // session is caught by the token version, which drops the socket rather than re-roles it.
+      // session is caught by the authenticator's re-check, which drops the socket rather than re-roles it.
       if (user.isSuperuser || user.permissions.includes(Permission.ManageBookRequests)) await client.join(MANAGERS_ROOM);
       this.logger.debug(`WS connected: user=${user.id} socket=${client.id}`);
     } catch (err) {

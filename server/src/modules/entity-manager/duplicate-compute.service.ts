@@ -2,25 +2,18 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { eq, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
-import type { EntityType, FirstClassEntityType } from '@bookorbit/types';
+import type { EntityType } from '@bookorbit/types';
 import { INLINE_ENTITY_TYPES } from '@bookorbit/types';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import { books, entityDuplicateCandidates, entityDuplicateScanStatus } from '../../db/schema';
+import { ENTITY_BOOK_RELATIONS } from './strategies/entity-book-scope';
 import type { EntityBookScope, EntityStrategy } from './strategies/entity-strategy.interface';
 
 type Db = NodePgDatabase<typeof schema>;
 
 const BATCH_SIZE = 1000;
-
-const ENTITY_BOOK_RELATIONS: Record<FirstClassEntityType, { table: string; entityIdColumn: string }> = {
-  author: { table: 'book_authors', entityIdColumn: 'author_id' },
-  genre: { table: 'book_genres', entityIdColumn: 'genre_id' },
-  tag: { table: 'book_tags', entityIdColumn: 'tag_id' },
-  narrator: { table: 'book_narrators', entityIdColumn: 'narrator_id' },
-  series: { table: 'book_series_memberships', entityIdColumn: 'series_id' },
-};
 
 @Injectable()
 export class DuplicateComputeService {
@@ -74,7 +67,7 @@ export class DuplicateComputeService {
   > {
     if (scope.libraryIds.length === 0 || this.isInline(entityType)) return [];
 
-    const relation = ENTITY_BOOK_RELATIONS[entityType as FirstClassEntityType];
+    const relation = ENTITY_BOOK_RELATIONS[entityType];
     const relationTable = sql.raw(relation.table);
     const relationEntityId = sql.raw(`scoped_relation.${relation.entityIdColumn}`);
     const relationBookId = sql.raw('scoped_relation.book_id');

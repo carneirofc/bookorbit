@@ -144,7 +144,9 @@ function makeService(
   };
   const libraryService = {
     verifyAccess: vi.fn().mockResolvedValue(undefined),
+    verifyAccessLevel: vi.fn().mockResolvedValue(undefined),
     findAccessibleLibraryIds: vi.fn().mockResolvedValue([1]),
+    findEditableLibraryIds: vi.fn().mockResolvedValue([1]),
     findUserIdsWithAccess: vi.fn().mockResolvedValue(new Set([1])),
     ...overrides.libraryService,
   };
@@ -416,9 +418,10 @@ describe('BookRequestService.submit', () => {
      * files a book, so an unreachable destination would let them write into a library they cannot
      * even read.
      */
-    it('leaves a request alone whose destination the caller cannot reach', async () => {
+    it('leaves a request alone whose destination the caller cannot edit', async () => {
       const { service, repo, libraryService } = collidingWith({ status: 'pending', targetLibraryId: 9 });
-      libraryService.findAccessibleLibraryIds.mockResolvedValue([1]);
+      libraryService.findAccessibleLibraryIds.mockResolvedValue([1, 9]);
+      libraryService.findEditableLibraryIds.mockResolvedValue([1]);
 
       await service.submit({ ...dto, selfServe: true }, fulfiller());
 
@@ -497,22 +500,23 @@ describe('BookRequestService.submit', () => {
    * approver checks it for them. A self-server has no approver, so it has to be somewhere they can
    * actually reach or they would be writing into a library they cannot read.
    */
-  it('refuses a self-serve request whose only destination is an instance default the caller cannot reach', async () => {
+  it('refuses a self-serve request whose only destination is an instance default the caller cannot edit', async () => {
     const { service, repo, libraryService } = makeService({
       automationSettings: { resolveDestinationFor: vi.fn().mockResolvedValue({ libraryId: 9, folderId: null }) },
     });
-    libraryService.findAccessibleLibraryIds.mockResolvedValue([1, 2]);
+    libraryService.findAccessibleLibraryIds.mockResolvedValue([1, 2, 9]);
+    libraryService.findEditableLibraryIds.mockResolvedValue([1, 2]);
 
     const fulfiller = user({ permissions: [Permission.BookRequestAccess, Permission.BookRequestSelfFulfill] });
     await expect(service.submit({ ...dto, selfServe: true }, fulfiller)).rejects.toThrow(BadRequestException);
     expect(repo.create).not.toHaveBeenCalled();
   });
 
-  it('takes a self-serve request when the instance default is one the caller can reach', async () => {
+  it('takes a self-serve request when the instance default is one the caller can edit', async () => {
     const { service, repo, libraryService } = makeService({
       automationSettings: { resolveDestinationFor: vi.fn().mockResolvedValue({ libraryId: 9, folderId: null }) },
     });
-    libraryService.findAccessibleLibraryIds.mockResolvedValue([9]);
+    libraryService.findEditableLibraryIds.mockResolvedValue([9]);
 
     const fulfiller = user({ permissions: [Permission.BookRequestAccess, Permission.BookRequestSelfFulfill] });
     await service.submit({ ...dto, selfServe: true }, fulfiller);
@@ -1590,6 +1594,33 @@ describe('BookRequestService.submit refusal codes', () => {
     expect(body.errorCode).toBe('SUBMIT_LIBRARY_FORBIDDEN');
   });
 
+  it('codes a self-served destination library the caller can only view', async () => {
+    const { service, repo, libraryService } = makeService();
+    libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+
+    const body = await refusal(service.submit({ ...dto, selfServe: true, targetLibraryId: 9 }, selfFulfiller));
+
+    expect(body.errorCode).toBe('SUBMIT_LIBRARY_FORBIDDEN');
+    expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(selfFulfiller, 9, 'editor');
+    expect(repo.createWithinSelfServeCap).not.toHaveBeenCalled();
+  });
+
+  it('codes a self-served format for a book in a library the caller can only view', async () => {
+    const { service, repo, libraryService } = makeService({
+      repo: {
+        findBookPlacement: vi
+          .fn()
+          .mockResolvedValue({ bookId: 5, libraryId: 1, status: 'present', organizationMode: 'book_per_file', allowedFormats: [] }),
+      },
+    });
+    libraryService.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+
+    const body = await refusal(service.submit({ ...dto, selfServe: true, targetBookId: 5 }, selfFulfiller));
+
+    expect(body.errorCode).toBe('SUBMIT_LIBRARY_FORBIDDEN');
+    expect(repo.createWithinSelfServeCap).not.toHaveBeenCalled();
+  });
+
   it('codes a folder named with no library to sit in', async () => {
     const { service } = makeService();
     const body = await refusal(service.submit({ ...dto, targetFolderId: 4 }, user()));
@@ -1602,11 +1633,11 @@ describe('BookRequestService.submit refusal codes', () => {
     expect(body.errorCode).toBe('SUBMIT_FOLDER_NOT_IN_LIBRARY');
   });
 
-  it('codes an instance default a self-server cannot reach', async () => {
+  it('codes an instance default a self-server cannot edit', async () => {
     const { service, libraryService } = makeService({
       automationSettings: { resolveDestinationFor: vi.fn().mockResolvedValue({ libraryId: 9, folderId: null }) },
     });
-    libraryService.findAccessibleLibraryIds.mockResolvedValue([1, 2]);
+    libraryService.findAccessibleLibraryIds.mockResolvedValue([1, 2, 9]);
 
     const body = await refusal(service.submit({ ...dto, selfServe: true }, selfFulfiller));
     expect(body.errorCode).toBe('SUBMIT_DEFAULT_LIBRARY_UNREACHABLE');
@@ -2369,6 +2400,56 @@ describe('BookRequestService.assertCanFulfil', () => {
     repo.findById.mockResolvedValue(undefined);
 
     await expect(service.assertCanFulfil(10, owner())).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('BookRequestService.assertCanFile', () => {
+  const selfServer = user({ id: 1, permissions: [Permission.BookRequestAccess, Permission.BookRequestSelfFulfill] });
+  const refuseLibrary = (refusedId: number) =>
+    vi.fn((_user: RequestUser, libraryId: number) =>
+      libraryId === refusedId ? Promise.reject(new ForbiddenException('Insufficient library access level')) : Promise.resolve(),
+    );
+
+  it('refuses a self-server whose request lands in a library they can only view', async () => {
+    const { service, repo } = makeService({ libraryService: { verifyAccessLevel: refuseLibrary(9) } });
+    repo.findById.mockResolvedValue(joined({ userId: 1, status: 'approved', targetLibraryId: 9 }));
+
+    await expect(service.assertCanFile(10, selfServer)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('refuses a self-server whose request joins a book in a library they can only view', async () => {
+    const { service, repo } = makeService({
+      libraryService: { verifyAccessLevel: refuseLibrary(9) },
+      repo: { findBookPlacement: vi.fn().mockResolvedValue({ bookId: 5, libraryId: 9, status: 'present' }) },
+    });
+    repo.findById.mockResolvedValue(joined({ userId: 1, status: 'approved', targetLibraryId: 1, targetBookId: 5 }));
+
+    await expect(service.assertCanFile(10, selfServer)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('lets a self-server file into a library they can edit', async () => {
+    const { service, repo, libraryService } = makeService({ libraryService: { verifyAccessLevel: refuseLibrary(9) } });
+    repo.findById.mockResolvedValue(joined({ userId: 1, status: 'approved', targetLibraryId: 1 }));
+
+    await expect(service.assertCanFile(10, selfServer)).resolves.toBeUndefined();
+    expect(libraryService.verifyAccessLevel).toHaveBeenCalledWith(selfServer, 1, 'editor');
+  });
+
+  it('leaves a moderator to file wherever a request was approved for', async () => {
+    const { service, repo } = makeService({ libraryService: { verifyAccessLevel: refuseLibrary(9) } });
+    repo.findById.mockResolvedValue(joined({ userId: 99, status: 'approved', targetLibraryId: 9 }));
+
+    await expect(
+      service.assertCanFile(10, user({ id: 2, permissions: [Permission.BookRequestAccess, Permission.ManageBookRequests] })),
+    ).resolves.toBeUndefined();
+  });
+
+  it('refuses a request that is not theirs before looking at its library', async () => {
+    const { service, repo, libraryService } = makeService();
+    repo.findById.mockResolvedValue(joined({ userId: 99, targetLibraryId: 1 }));
+
+    await expect(service.assertCanFile(10, selfServer)).rejects.toThrow(ForbiddenException);
+    expect(libraryService.verifyAccessLevel).not.toHaveBeenCalled();
   });
 });
 

@@ -16,7 +16,7 @@ export interface TtsDbProvider {
   type: string
   enabled: boolean
   baseUrl: string | null
-  apiKey: string | null
+  hasApiKey: boolean
   defaultModel: string | null
   displayOrder: number
   staticVoices: StaticVoiceConfig[] | null

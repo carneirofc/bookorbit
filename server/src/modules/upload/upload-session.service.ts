@@ -28,6 +28,7 @@ import {
   UPLOAD_SESSION_TTL_MS,
 } from '../../common/constants/upload.constants';
 import { AppSettingsService } from '../app-settings/app-settings.service';
+import { BookService } from '../book/book.service';
 import { LibraryService } from '../library/library.service';
 import { BookDockIngestService } from '../book-dock/book-dock-ingest.service';
 import { LibraryDockService } from '../book-dock/library-dock.service';
@@ -59,6 +60,7 @@ export class UploadSessionService implements OnApplicationBootstrap {
     private readonly uploadService: UploadService,
     private readonly processor: UploadProcessorService,
     private readonly moduleRef: ModuleRef,
+    private readonly bookService: BookService,
   ) {
     this.stagingDirectory = join(storage.appDataPath, 'upload-sessions');
   }
@@ -253,9 +255,8 @@ export class UploadSessionService implements OnApplicationBootstrap {
   private async assertLibraryTargetAccess(row: UploadSessionRow, user: RequestUser): Promise<void> {
     if (row.targetKind !== 'library' && row.targetKind !== 'existing_book') return;
     this.assertLibraryUploadPermission(user);
-    const libraryId =
-      row.targetKind === 'library' ? row.targetLibraryId : row.targetBookId && (await this.repo.findBookTarget(row.targetBookId))?.libraryId;
-    if (libraryId) await this.libraryService.verifyAccessLevel(user, libraryId, 'editor');
+    if (row.targetLibraryId) await this.libraryService.verifyAccessLevel(user, row.targetLibraryId, 'editor');
+    if (row.targetBookId) await this.bookService.verifyBookAccess(row.targetBookId, user, 'editor');
   }
 
   private async assertChecksum(row: UploadSessionRow): Promise<void> {
@@ -434,9 +435,9 @@ export class UploadSessionService implements OnApplicationBootstrap {
       this.validator.validateFormat(filename, library.allowedFormats);
       return;
     }
+    await this.bookService.verifyBookAccess(target.bookId, user, 'editor');
     const book = await this.repo.findBookTarget(target.bookId);
     if (!book) throw uploadError.invalidTarget('Book not found');
-    await this.libraryService.verifyAccessLevel(user, book.libraryId, 'editor');
     libraryFilePolicy.assertWritable(book.libraryId, book.readOnly);
     if (book.organizationMode === 'book_per_file') throw uploadError.invalidTarget('This library does not allow multiple files per book');
     await this.assertBookFolderIsADirectory(book.folderPath);

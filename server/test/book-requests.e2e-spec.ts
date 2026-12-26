@@ -87,11 +87,8 @@ describe('Book requests (e2e)', () => {
     settingsAdmin = await createUserAndLogin(ctx, { permissions: [Permission.ManageAppSettings] });
     superuser = await createUserAndLogin(ctx, { isSuperuser: true });
 
-    await Promise.all(
-      [requester, secondRequester, moderator, selfFulfiller, otherSelfFulfiller].map((user) =>
-        grantLibraryAccess(ctx, user.userId, library.libraryId, 'viewer'),
-      ),
-    );
+    await Promise.all([requester, secondRequester, moderator].map((user) => grantLibraryAccess(ctx, user.userId, library.libraryId, 'viewer')));
+    await Promise.all([selfFulfiller, otherSelfFulfiller].map((user) => grantLibraryAccess(ctx, user.userId, library.libraryId, 'editor')));
     // Deliberately reachable by the moderator only, so a reroute onto it is a real reroute.
     await grantLibraryAccess(ctx, moderator.userId, otherLibrary.libraryId, 'viewer');
   }, 240_000);
@@ -351,6 +348,41 @@ describe('Book requests (e2e)', () => {
     );
 
     it(
+      'refuses to let a self-fulfiller file into a library they can only view',
+      async () => {
+        const viewer = await createUserAndLogin(ctx, { permissions: [...SELF_FULFIL_PERMISSIONS, Permission.BookRequestAutoApprove] });
+        await grantLibraryAccess(ctx, viewer.userId, library.libraryId, 'viewer');
+
+        const selfServed = await submit(viewer, { selfServe: true });
+        expect(selfServed.statusCode).toBe(403);
+        expect(selfServed.json()).toMatchObject({ errorCode: 'SUBMIT_LIBRARY_FORBIDDEN' });
+
+        const automatic = await submitOk(viewer);
+        expect(automatic.request.status).toBe('approved');
+        const files = [{ path: 'planted.epub', sizeBytes: 10 }];
+        const refused = await Promise.all([
+          inject('POST', `/book-request-fulfilment/${automatic.request.id}/upload/plan`, viewer, { files }),
+          inject('POST', `/book-request-fulfilment/${automatic.request.id}/upload`, viewer, { files }),
+          inject('POST', `/book-request-fulfilment/${automatic.request.id}/grab`, viewer, {
+            magnet: 'magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056',
+          }),
+          inject('POST', `/book-request-fulfilment/${automatic.request.id}/force-file`, viewer),
+          inject('POST', `/book-request-fulfilment/${automatic.request.id}/downloads/1/select-unit`, viewer, { unitIndex: 0 }),
+        ]);
+
+        expect(refused.map((response) => response.statusCode)).toEqual([403, 403, 403, 403, 403]);
+        expect(await statusOf(automatic.request.id)).toBe('approved');
+        expect(
+          await ctx.db
+            .select({ id: schema.bookRequestDownloads.id })
+            .from(schema.bookRequestDownloads)
+            .where(eq(schema.bookRequestDownloads.requestId, automatic.request.id)),
+        ).toEqual([]);
+      },
+      SCENARIO_TIMEOUT_MS,
+    );
+
+    it(
       'answers 404 for a fulfilment attempt against a download that belongs to another request',
       async () => {
         const mine = await submitOk(selfFulfiller, { selfServe: true });
@@ -392,7 +424,7 @@ describe('Book requests (e2e)', () => {
       'caps how many self-serve requests one person may have in flight, and says what the cap is',
       async () => {
         const capped = await createUserAndLogin(ctx, { permissions: SELF_FULFIL_PERMISSIONS });
-        await grantLibraryAccess(ctx, capped.userId, library.libraryId, 'viewer');
+        await grantLibraryAccess(ctx, capped.userId, library.libraryId, 'editor');
 
         // Sequential rather than concurrent: the cap is claimed under an advisory lock, and the
         // point here is the refusal rather than the race, which has its own unit coverage.

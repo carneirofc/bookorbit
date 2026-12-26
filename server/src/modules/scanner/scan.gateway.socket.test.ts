@@ -15,6 +15,7 @@ import { PermissionService } from '../../common/services/permission.service';
 import type { RequestUser } from '../../common/types/request-user';
 import { LibraryScopeService } from '../../common/library-scope/library-scope.service';
 import { NamespacedIoAdapter } from '../../common/utils/namespaced-io.adapter';
+import { SocketSessionWatch } from '../../common/utils/ws-session-watch';
 import { appConfig, authConfig } from '../../config/config';
 import { DB } from '../../db';
 import { AchievementEventsService } from '../achievement/achievement-events.service';
@@ -28,7 +29,8 @@ import { ScannerRepository } from './scanner.repository';
 
 const READABLE_LIBRARY = 7;
 const UNREADABLE_LIBRARY = 9;
-const reader = { id: 42, username: 'reader', isSuperuser: false, permissions: [] } as unknown as RequestUser;
+const noFilters = { includeTagIds: [], excludeTagIds: [], includeGenreIds: [], excludeGenreIds: [] };
+const reader = { id: 42, username: 'reader', isSuperuser: false, permissions: [], contentFilters: noFilters } as unknown as RequestUser;
 
 function progress(libraryId: number): ScanProgressEvent {
   return { jobId: 1, libraryId, status: 'running', processed: 1, total: 2, added: 0, updated: 0, missing: 0 };
@@ -50,6 +52,7 @@ describe('scan gateway over socket.io behind the global guards', () => {
   let token: string;
   const authService = { validateSessionUser: vi.fn<(...args: unknown[]) => Promise<RequestUser | null>>() };
   const scopeRepo = {
+    findGrantedLevels: vi.fn(() => Promise.resolve([{ id: READABLE_LIBRARY, accessLevel: 'viewer' }])),
     findGrantedLevel: vi.fn((_userId: number, libraryId: number) => Promise.resolve(libraryId === READABLE_LIBRARY ? 'viewer' : null)),
   };
   const clients: ClientSocket[] = [];
@@ -65,7 +68,7 @@ describe('scan gateway over socket.io behind the global guards', () => {
         { provide: JwtService, useValue: new JwtService({ secret: 'scan-gateway-socket-test' }) },
         { provide: AuthService, useValue: authService },
         AuthenticatorService,
-        { provide: ApiKeyAuthenticator, useValue: { authenticate: vi.fn() } },
+        { provide: ApiKeyAuthenticator, useValue: { authenticate: vi.fn(), actorForStoredKey: vi.fn() } },
         { provide: ScannerRepository, useValue: {} },
         { provide: LibraryScopeService, useValue: new LibraryScopeService(scopeRepo as never) },
         { provide: authConfig.KEY, useValue: { publicDemo: false } },
@@ -184,6 +187,69 @@ describe('scan gateway over socket.io behind the global guards', () => {
 
     client.close();
     await vi.waitFor(() => expect(gateway.hasLibraryListeners(READABLE_LIBRARY)).toBe(false));
+  });
+
+  it('sends the cards of added books only to viewers no content filter hides books from', async () => {
+    const open = async (user: object) => {
+      authService.validateSessionUser.mockResolvedValue({ ...reader, ...user } as RequestUser);
+      const client = connect();
+      await nextEvent(client, 'connect');
+      client.emit('subscribe:library', READABLE_LIBRARY);
+      await vi.waitFor(() => expect(gateway.server.adapter.rooms.get(`library:${READABLE_LIBRARY}`)?.has(client.id!)).toBe(true));
+      return { cards: collect(client, 'scan:books:added'), changed: nextEvent(client, 'books:changed') };
+    };
+    const unfiltered = await open({});
+    const filtered = await open({ contentFilters: { ...noFilters, excludeTagIds: [4] } });
+    const including = await open({ contentFilters: { ...noFilters, includeGenreIds: [2] } });
+    const administrator = await open({ isSuperuser: true, contentFilters: { ...noFilters, excludeTagIds: [4] } });
+
+    gateway.emitBooksAdded({ libraryId: READABLE_LIBRARY, books: [] });
+    gateway.emitBooksChanged({ libraryIds: [READABLE_LIBRARY], userIds: [] });
+    await Promise.all([unfiltered, filtered, including, administrator].map(({ changed }) => changed));
+
+    expect(unfiltered.cards).toHaveLength(1);
+    expect(administrator.cards).toHaveLength(1);
+    expect(filtered.cards).toEqual([]);
+    expect(including.cards).toEqual([]);
+  });
+
+  describe('while a socket stays open', () => {
+    beforeEach(() => {
+      Object.assign(app.get(AuthenticatorService), { socketSessions: new SocketSessionWatch(50) });
+      authService.validateSessionUser.mockResolvedValue(reader);
+    });
+
+    async function subscribed(): Promise<ClientSocket> {
+      const client = connect();
+      await nextEvent(client, 'connect');
+      client.emit('subscribe:library', READABLE_LIBRARY);
+      await vi.waitFor(() => expect(gateway.server.adapter.rooms.get(`library:${READABLE_LIBRARY}`)?.has(client.id!)).toBe(true));
+      return client;
+    }
+
+    it.each([
+      ['its session is revoked', () => authService.validateSessionUser.mockResolvedValue(null)],
+      ['the library is taken away', () => scopeRepo.findGrantedLevels.mockResolvedValueOnce([])],
+    ])('closes it for a fresh sign-in when %s', async (_why, change) => {
+      const client = await subscribed();
+      const unauthorized = collect(client, 'unauthorized');
+      const closed = nextEvent(client, 'disconnect');
+
+      change();
+
+      await expect(closed).resolves.toBe('io server disconnect');
+      expect(unauthorized).toEqual([{ reason: 'invalid_token' }]);
+      expect(gateway.hasLibraryListeners(READABLE_LIBRARY)).toBe(false);
+    });
+
+    it('leaves it alone while nothing changed', async () => {
+      const client = await subscribed();
+      authService.validateSessionUser.mockClear();
+
+      await vi.waitFor(() => expect(authService.validateSessionUser.mock.calls.length).toBeGreaterThan(2));
+
+      expect(client.connected).toBe(true);
+    });
   });
 
   it('drops a subscribe that arrives mid-handshake from a session that turns out to be revoked', async () => {

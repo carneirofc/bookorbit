@@ -262,6 +262,30 @@ describe('DownloadClientConfigService', () => {
     expect(repo.update).toHaveBeenCalledWith(4, { name: 'renamed' });
   });
 
+  it('never sends the stored password to another server than the one it was saved for', async () => {
+    const { service, repo } = makeService();
+    const elsewhere = 'http://203.0.113.99:8080';
+
+    await expect(service.update(4, { baseUrl: elsewhere })).rejects.toMatchObject({
+      response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+    });
+    expect(repo.update).not.toHaveBeenCalled();
+
+    await service.update(4, { baseUrl: 'http://203.0.113.10:8080/qbit' });
+    await service.update(4, { baseUrl: elsewhere, password: 'typed again' });
+    await service.update(4, { baseUrl: elsewhere, password: '' });
+    expect(repo.update).toHaveBeenCalledTimes(3);
+  });
+
+  it('moves a client without a stored password freely', async () => {
+    const { service, repo } = makeService({
+      repo: { findById: vi.fn().mockResolvedValue({ client: clientRow({ credentialsEnc: null }), pathMappings: [] }) },
+    });
+
+    await service.update(4, { baseUrl: 'http://203.0.113.99:8080' });
+    expect(repo.update).toHaveBeenCalledWith(4, { baseUrl: 'http://203.0.113.99:8080' });
+  });
+
   it('clears the password when the update sends an empty one', async () => {
     const { service, repo } = makeService();
     await service.update(4, { password: '' });

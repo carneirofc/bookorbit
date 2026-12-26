@@ -15,7 +15,7 @@ import { libraryFilePolicy } from '../../common/services/library-file-policy';
 import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { FileLockService, bookOperationLockKey } from '../file-write/file-lock.service';
-import { LibraryService } from '../library/library.service';
+import { BookService } from '../book/book.service';
 import { PathPolicyService } from '../path/path-policy.service';
 import { PathService } from '../path/path.service';
 import { inspectEpubMediaOverlayFields } from '../reader/epub/epub-media-overlay-capability';
@@ -51,7 +51,7 @@ export class BookFileReplaceService {
 
   constructor(
     @Inject(DB) private readonly db: Db,
-    private readonly libraryService: LibraryService,
+    private readonly bookService: BookService,
     private readonly validator: UploadValidatorService,
     private readonly storage: UploadStorageService,
     private readonly processor: UploadProcessorService,
@@ -67,8 +67,8 @@ export class BookFileReplaceService {
       `[${event}] [start] bookId=${bookId} fileId=${fileId} userId=${user.id} rawFilename="${sanitizeLogValue(rawFilename)}" - replace book file started`,
     );
 
+    await this.bookService.verifyBookAccess(bookId, user, 'editor');
     const target = await this.findTarget(bookId, fileId);
-    await this.libraryService.verifyAccess(user, target.libraryId);
     using _write = libraryFilePolicy.beginWrite(target.libraryId, target.readOnly);
 
     if (target.role !== 'content') {
@@ -94,7 +94,7 @@ export class BookFileReplaceService {
       const fileHash = await computeFileHash(tempPath);
 
       replaced = await this.lockService.withLock(bookOperationLockKey(bookId), () =>
-        this.replaceLocked(bookId, fileId, tempPath, format, fileHash, sizeBytes),
+        this.replaceLocked(bookId, fileId, user, tempPath, format, fileHash, sizeBytes),
       );
     } catch (err) {
       const errorClass = err instanceof Error ? err.name : 'Error';
@@ -123,11 +123,13 @@ export class BookFileReplaceService {
   private async replaceLocked(
     bookId: number,
     fileId: number,
+    user: RequestUser,
     tempPath: string,
     format: string,
     fileHash: string,
     sizeBytes: number,
   ): Promise<{ absolutePath: string; isPrimary: boolean }> {
+    await this.bookService.verifyBookAccess(bookId, user, 'editor');
     const target = await this.findTarget(bookId, fileId);
     using _paths = await this.paths.beginFileWrites([target.absolutePath], [target.libraryId]);
     await this.pathPolicy.assertWithinRoot(target.absolutePath, target.libraryFolderPath);

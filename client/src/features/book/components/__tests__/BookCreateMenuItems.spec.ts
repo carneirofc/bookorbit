@@ -42,6 +42,7 @@ vi.mock('@/features/library/composables/useLibraries', () => ({
     libraries: ref([
       { id: 1, accessLevel: 'editor', readOnly: false },
       { id: 2, accessLevel: 'editor', readOnly: true },
+      { id: 3, accessLevel: 'viewer', readOnly: false },
     ]),
   }),
 }))
@@ -138,6 +139,11 @@ describe('BookCreateMenuItems', () => {
   it('leaves the read-aloud out of a read-only library, which could not take the new file', () => {
     appInfo.storyGuides = { building: false, served: false }
     expect(labels(mountItems({ ...EPUB_AND_AUDIO, libraryId: 2 }))).toEqual([])
+  })
+
+  it('leaves the read-aloud out of a library the account may only read', () => {
+    appInfo.storyGuides = { building: false, served: false }
+    expect(labels(mountItems({ ...EPUB_AND_AUDIO, libraryId: 3 }))).toEqual([])
   })
 
   it('asks for the story guide dialog for this book', async () => {

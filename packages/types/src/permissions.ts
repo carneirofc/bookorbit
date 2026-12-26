@@ -116,3 +116,12 @@ export function withRequiredPermissions(permissions: readonly Permission[]): Per
   }
   return [...resolved];
 }
+
+export function permissionsBeyond(
+  holder: { isSuperuser: boolean; permissions: readonly Permission[] },
+  permissions: readonly Permission[],
+): Permission[] {
+  if (holder.isSuperuser) return [];
+  const held = new Set([...withRequiredPermissions(holder.permissions), ...RESTRICTIVE_PERMISSIONS]);
+  return withRequiredPermissions(permissions).filter((permission) => !held.has(permission));
+}

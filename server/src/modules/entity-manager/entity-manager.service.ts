@@ -41,6 +41,10 @@ function logErrorFields(err: unknown): { errorClass: string; error: string } {
   return { errorClass: error.name, error: sanitizeLogValue(error.message) };
 }
 
+function isUsedOnlyOutsideScope(globalBookCount: number, scopedBookCount: number): boolean {
+  return globalBookCount > 0 && scopedBookCount === 0;
+}
+
 @Injectable()
 export class EntityManagerService {
   private readonly logger = new Logger(EntityManagerService.name);
@@ -437,6 +441,7 @@ export class EntityManagerService {
 
   async dismissPair(entityType: EntityType, user: RequestUser, idA: number | string, idB: number | string, reason?: string): Promise<void> {
     const strategy = this.getStrategy(entityType);
+    await this.assertCanEditPair(strategy, user, idA, idB);
     if (strategy.isInline) {
       await this.repo.insertInlineDismissedPair(entityType, idA as string, idB as string, reason, user.id);
     } else {
@@ -444,8 +449,9 @@ export class EntityManagerService {
     }
   }
 
-  async undismissPair(entityType: EntityType, _user: RequestUser, idA: number | string, idB: number | string): Promise<void> {
+  async undismissPair(entityType: EntityType, user: RequestUser, idA: number | string, idB: number | string): Promise<void> {
     const strategy = this.getStrategy(entityType);
+    await this.assertCanEditPair(strategy, user, idA, idB);
     if (strategy.isInline) {
       await this.repo.deleteInlineDismissedPair(entityType, idA as string, idB as string);
     } else {
@@ -453,12 +459,14 @@ export class EntityManagerService {
     }
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async getDismissedPairs(entityType: EntityType, _user: RequestUser): Promise<DismissedPairInfo[]> {
+  async getDismissedPairs(entityType: EntityType, user: RequestUser): Promise<DismissedPairInfo[]> {
     const strategy = this.getStrategy(entityType);
+    const scope: EntityBookScope | undefined = user.isSuperuser
+      ? undefined
+      : { libraryIds: await this.libraryService.findAccessibleLibraryIds(user), contentFilters: user.contentFilters };
 
     if (strategy.isInline) {
-      const pairs = await this.repo.findInlineDismissedPairs(entityType);
+      const pairs = await this.repo.findInlineDismissedPairs(entityType, scope);
       return pairs.map((p) => ({
         id: p.id,
         entityType,
@@ -471,7 +479,7 @@ export class EntityManagerService {
       }));
     }
 
-    const pairs = await this.repo.findDismissedPairs(entityType);
+    const pairs = await this.repo.findDismissedPairs(entityType, scope);
     const uniqueIds = new Set<number | string>();
     for (const p of pairs) {
       uniqueIds.add(p.entityIdA);
@@ -524,9 +532,22 @@ export class EntityManagerService {
       strategy.getBookCount(entityId, bookScope),
       strategy.getBookTitles(entityId, BOOK_TITLES_LIMIT, bookScope),
     ]);
-    if (globalBookCount > 0 && bookCount === 0) throw new NotFoundException(`${entityType} not found`);
+    if (isUsedOnlyOutsideScope(globalBookCount, bookCount)) throw new NotFoundException(`${entityType} not found`);
 
     return { id: entity.id, name: entity.name, bookCount, bookTitles };
+  }
+
+  private async assertCanEditPair(strategy: EntityStrategy, user: RequestUser, idA: number | string, idB: number | string): Promise<void> {
+    if (user.isSuperuser) return;
+    const scope: EntityBookScope = { libraryIds: await this.libraryService.findEditableLibraryIds(user), contentFilters: user.contentFilters };
+    const reachable = await Promise.all([idA, idB].map((id) => this.isWithinScope(strategy, id, scope)));
+    if (reachable.includes(false)) throw new NotFoundException(`${strategy.entityType} not found`);
+  }
+
+  private async isWithinScope(strategy: EntityStrategy, entityId: number | string, scope: EntityBookScope): Promise<boolean> {
+    if (!(await strategy.findEntityById(entityId))) return false;
+    const [globalBookCount, bookCount] = await Promise.all([strategy.getBookCount(entityId), strategy.getBookCount(entityId, scope)]);
+    return !isUsedOnlyOutsideScope(globalBookCount, bookCount);
   }
 
   // Union-find clustering

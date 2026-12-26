@@ -16,6 +16,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { Permission } from '@bookorbit/types';
 import type { ContentFilterRules } from '@bookorbit/types';
 import { PermissionService } from '../../common/services/permission.service';
+import type { RequestUser } from '../../common/types/request-user';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { OpdsAuthFailureLimiter } from './opds-auth-failure-limiter';
 import { OpdsUserService } from './opds-user.service';
@@ -32,9 +33,14 @@ export interface OpdsRequestUser {
   contentFilters: ContentFilterRules;
 }
 
-export function createCoverToken(userId: number, secret: string): string {
-  const sig = createHmac('sha256', secret).update(String(userId)).digest('hex').slice(0, 32);
-  return `${userId}.${sig}`;
+type CoverTokenOwner = Pick<RequestUser, 'id' | 'tokenVersion'>;
+
+const COVER_TOKEN_PATTERN = /^(\d{1,10})\.[0-9a-f]{32}$/;
+const MAX_USER_ID = 2_147_483_647;
+
+export function createCoverToken({ id, tokenVersion }: CoverTokenOwner, secret: string): string {
+  const sig = createHmac('sha256', secret).update(`${id}.${tokenVersion}`).digest('hex').slice(0, 32);
+  return `${id}.${sig}`;
 }
 
 function stripQuery(url: string): string {
@@ -47,18 +53,15 @@ function isTokenImagePath(requestPath: string): boolean {
   return /(?:^|\/)(?:api\/v1\/)?opds\/\d+\/(cover|thumbnail)$/.test(requestPath.replace(/^\//, ''));
 }
 
-function parseCoverToken(token: string, secret: string): number | null {
-  const dot = token.indexOf('.');
-  if (dot === -1) return null;
-  const userId = parseInt(token.slice(0, dot), 10);
-  if (isNaN(userId) || userId <= 0) return null;
-  const expected = createCoverToken(userId, secret);
+function claimedUserId(token: string): number | null {
+  const userId = Number(COVER_TOKEN_PATTERN.exec(token)?.[1] ?? 0);
+  return userId > 0 && userId <= MAX_USER_ID ? userId : null;
+}
+
+function isCoverTokenOf(owner: CoverTokenOwner, token: string, secret: string): boolean {
   const tokenBuffer = Buffer.from(token);
-  const expectedBuffer = Buffer.from(expected);
-  if (tokenBuffer.length !== expectedBuffer.length || !timingSafeEqual(tokenBuffer, expectedBuffer)) {
-    return null;
-  }
-  return userId;
+  const expectedBuffer = Buffer.from(createCoverToken(owner, secret));
+  return tokenBuffer.length === expectedBuffer.length && timingSafeEqual(tokenBuffer, expectedBuffer);
 }
 
 @Injectable()
@@ -87,11 +90,9 @@ export class OpdsAuthGuard implements CanActivate {
       }
 
       const secret = this.config.get<string>('auth.jwtSecret')!;
-      const userId = parseCoverToken(tokenParam, secret);
-      if (!userId) throw new UnauthorizedException('Invalid token');
-
-      const fullUser = await this.authService.findActingUser(userId);
-      if (!fullUser) throw new UnauthorizedException('Account not found or disabled');
+      const userId = claimedUserId(tokenParam);
+      const fullUser = userId === null ? null : await this.authService.findActingUser(userId);
+      if (!fullUser || !isCoverTokenOf(fullUser, tokenParam, secret)) throw new UnauthorizedException('Invalid token');
       if (!this.permissionService.userHas(fullUser, Permission.OpdsAccess)) throw new ForbiddenException('OPDS access revoked');
 
       (request as unknown as Record<string, unknown>).opdsUser = {
@@ -161,7 +162,7 @@ export class OpdsAuthGuard implements CanActivate {
       sortOrder: result.opdsUser.sortOrder,
       readAloudDelivery: result.opdsUser.readAloudDelivery,
       isSuperuser: fullUser.isSuperuser,
-      coverToken: createCoverToken(result.parentUser.id, secret),
+      coverToken: createCoverToken(fullUser, secret),
       contentFilters: fullUser.contentFilters,
     } satisfies OpdsRequestUser;
 

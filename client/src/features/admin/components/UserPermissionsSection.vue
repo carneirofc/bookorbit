@@ -8,6 +8,7 @@ import {
   PERMISSION_GROUPS,
   detectPermissionSelection,
   permissionsInGroup,
+  presetPermissions,
   type PermissionPreset,
   type PermissionSelection,
 } from '../lib/permission-presets'
@@ -19,6 +20,7 @@ const props = defineProps<{
   granted: number
   /** Context a permission needs beyond its checkbox, such as where it actually takes effect. */
   notes?: Partial<Record<string, { text: string; warning: boolean }>>
+  locked?: ReadonlySet<string>
 }>()
 
 const emit = defineEmits<{
@@ -38,20 +40,26 @@ interface PresetOption {
   id: PermissionSelection
   label: string
   preset?: PermissionPreset
+  locked?: boolean
 }
 
 const presetOptions = computed<PresetOption[]>(() => [
   { id: 'clear', label: t('adminFeature.userForm.presets.none'), preset: 'clear' },
-  { id: 'standard', label: t('adminFeature.userForm.presets.standard'), preset: 'standard' },
+  { id: 'standard', label: t('adminFeature.userForm.presets.standard'), preset: 'standard', locked: isPresetLocked('standard') },
   { id: 'custom', label: t('adminFeature.userForm.presets.custom') },
-  { id: 'admin', label: t('adminFeature.userForm.presets.admin'), preset: 'admin' },
+  { id: 'admin', label: t('adminFeature.userForm.presets.admin'), preset: 'admin', locked: isPresetLocked('admin') },
 ])
+
+function isPresetLocked(preset: PermissionPreset): boolean {
+  return presetPermissions(preset).some((permission) => props.locked?.has(permission))
+}
 
 interface PermissionRow {
   name: Permission
   label: string
   manage: boolean
   checked: boolean
+  locked: boolean
   note?: { id: string; text: string; warning: boolean }
 }
 
@@ -84,6 +92,7 @@ const groups = computed<RenderedGroup[]>(() => {
           label: permissionLabel(permission, t),
           manage: group.manage.includes(permission),
           checked: props.selected.has(permission),
+          locked: !props.selected.has(permission) && props.locked?.has(permission) === true,
           note: note && { ...note, id: `${noteIdPrefix}-${permission}` },
         }
       })
@@ -108,7 +117,7 @@ const groups = computed<RenderedGroup[]>(() => {
 const isFiltering = computed(() => filter.value.trim().length > 0 || grantedOnly.value)
 
 function applyPreset(option: PresetOption) {
-  if (!option.preset) return
+  if (!option.preset || option.locked) return
   emit('preset', option.preset)
 }
 
@@ -145,13 +154,13 @@ function clearFilters() {
           :key="option.id"
           type="button"
           :aria-pressed="selection === option.id"
-          :disabled="!option.preset"
+          :disabled="!option.preset || option.locked"
           :title="option.preset ? undefined : t('adminFeature.userForm.presets.customHint')"
           class="rounded-[7px] px-2.5 py-1 text-xs transition-colors disabled:cursor-default"
           :class="
             selection === option.id
               ? 'bg-card font-semibold text-foreground shadow-xs'
-              : option.preset
+              : option.preset && !option.locked
                 ? 'text-muted-foreground hover:text-foreground'
                 : 'text-muted-foreground'
           "
@@ -214,10 +223,14 @@ function clearFilters() {
         </div>
         <div :class="group.wide ? 'grid gap-x-4 @md:grid-cols-2 @xl:grid-cols-3' : ''">
           <div v-for="row in group.rows" :key="row.name">
-            <label class="flex cursor-pointer items-start gap-2 rounded-xs py-1 focus-within:ring-2 focus-within:ring-ring">
+            <label
+              class="flex items-start gap-2 rounded-xs py-1 focus-within:ring-2 focus-within:ring-ring"
+              :class="row.locked ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'"
+            >
               <input
                 type="checkbox"
                 :checked="row.checked"
+                :disabled="row.locked"
                 :aria-describedby="row.note?.id"
                 class="mt-0.5 size-4 shrink-0 rounded-xs border-input accent-primary"
                 @change="togglePermission(row.name)"
@@ -244,6 +257,7 @@ function clearFilters() {
       </fieldset>
     </div>
 
+    <p v-if="locked?.size" class="text-xs text-muted-foreground">{{ t('adminFeature.userForm.permissionsBeyondHint') }}</p>
     <p v-if="isFiltering && groups.length > 0" class="text-xs text-muted-foreground">
       {{ t('adminFeature.userForm.filteredNotice') }}
     </p>

@@ -22,6 +22,7 @@ describe('UploadSessionService', () => {
   let storage: Record<string, any>;
   let upload: Record<string, any>;
   let library: Record<string, any>;
+  let books: Record<string, any>;
   let bookDockIngest: Record<string, any>;
   let libraryDocks: Record<string, any>;
   let receiver: Record<string, any>;
@@ -115,6 +116,7 @@ describe('UploadSessionService', () => {
       findEditableLibraryIds: vi.fn(() => [1]),
       verifyAccessLevel: vi.fn(() => undefined),
     };
+    books = { verifyBookAccess: vi.fn(() => undefined) };
     bookDockIngest = { ingestUpload: vi.fn(() => 31) };
     receiver = {
       admit: vi.fn(() => undefined),
@@ -138,6 +140,7 @@ describe('UploadSessionService', () => {
           token.name === 'LibraryDockService' ? libraryDocks : token.name === 'RequestUploadReceiver' ? receiver : bookDockIngest,
         ),
       } as any,
+      books as any,
     );
   });
 
@@ -425,7 +428,9 @@ describe('UploadSessionService', () => {
     const row = rows.get(response.id);
     await writeFile(row.stagingPath, content);
     rows.set(response.id, { ...row, receivedBytes: content.length });
-    library.verifyAccessLevel.mockRejectedValue(new ForbiddenException('Insufficient library access level'));
+    const refusal = new ForbiddenException('Insufficient library access level');
+    library.verifyAccessLevel.mockRejectedValue(refusal);
+    books.verifyBookAccess.mockRejectedValue(refusal);
 
     await expect(service.complete(response.id, user)).rejects.toBeInstanceOf(ForbiddenException);
     expect(rows.get(response.id)).toMatchObject({ status: 'receiving' });

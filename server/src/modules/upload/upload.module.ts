@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 
 import { AppSettingsModule } from '../app-settings/app-settings.module';
+import { BookModule } from '../book/book.module';
 import { BookCoverStoreModule } from '../book-cover-store/book-cover-store.module';
 import { BookMetadataFetchModule } from '../book-metadata-fetch/book-metadata-fetch.module';
 import { FileWriteModule } from '../file-write/file-write.module';
@@ -25,6 +26,7 @@ import { UploadSessionService } from './upload-session.service';
   imports: [
     AppSettingsModule,
     BookCoverStoreModule,
+    BookModule,
     LibraryModule,
     MetadataModule,
     BookMetadataFetchModule,

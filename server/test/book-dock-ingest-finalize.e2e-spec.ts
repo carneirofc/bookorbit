@@ -1361,7 +1361,8 @@ describe('Book Dock ingest + finalize (e2e)', () => {
       const viewerFile = await dockPdf(folderLibrary, 'join-viewer', original, uploader.userId);
 
       const viewerOffer = await post<BookDockFinalizePreviewResult>('finalize/preview', uploader.accessToken, { fileIds: [viewerFile.id] });
-      expect(viewerOffer.items[0]).toMatchObject({ status: 'ready', canJoinBook: false });
+      expect(viewerOffer).toMatchObject({ ready: 0, blocked: 1 });
+      expect(viewerOffer.items[0]).toMatchObject({ status: 'access_denied' });
       expect(viewerOffer.items[0]).not.toHaveProperty('suggestedJoinBook');
 
       const asViewer = (target: number) => ({ fileIds: [viewerFile.id], overrides: [{ fileId: viewerFile.id, joinBook: { bookId: target } }] });
@@ -2184,18 +2185,26 @@ describe('Book Dock ingest + finalize (e2e)', () => {
     expect(noAccessBody.results[0]?.message).toContain('No access to this library');
     expect(await getBookDockRow(context, bookDockRow.id)).toBeDefined();
 
-    await grantLibraryAccess(context, withPermissionUser.userId, destination.libraryId);
+    const finalizeAsUploader = () =>
+      context.app.inject({
+        method: 'POST',
+        url: '/api/v1/book-dock/finalize',
+        headers: authHeader(withPermissionUser.accessToken),
+        payload: {
+          fileIds: [bookDockRow.id],
+          defaultLibraryId: destination.libraryId,
+          defaultFolderId: destination.libraryFolderId,
+        },
+      });
 
-    const withAccessFinalize = await context.app.inject({
-      method: 'POST',
-      url: '/api/v1/book-dock/finalize',
-      headers: authHeader(withPermissionUser.accessToken),
-      payload: {
-        fileIds: [bookDockRow.id],
-        defaultLibraryId: destination.libraryId,
-        defaultFolderId: destination.libraryFolderId,
-      },
-    });
+    await grantLibraryAccess(context, withPermissionUser.userId, destination.libraryId, 'viewer');
+    const viewerBody = (await finalizeAsUploader()).json() as BookDockFinalizeResult;
+    expect(viewerBody).toMatchObject({ total: 1, succeeded: 0, failed: 1 });
+    expect(viewerBody.results[0]?.message).toContain('Insufficient library access level');
+    expect(await readdir(destination.folderPath)).toEqual([]);
+
+    await grantLibraryAccess(context, withPermissionUser.userId, destination.libraryId, 'editor');
+    const withAccessFinalize = await finalizeAsUploader();
 
     expect(withAccessFinalize.statusCode).toBe(201);
     expect(withAccessFinalize.json()).toMatchObject({ total: 1, succeeded: 1, failed: 0 });

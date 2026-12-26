@@ -445,6 +445,21 @@ describe('IndexerConfigService', () => {
     expect(repo.update).toHaveBeenCalledWith(9, { enabled: false });
   });
 
+  it('never sends the stored credential to another server than the one it was saved for', async () => {
+    const { service, repo } = makeService();
+    const elsewhere = 'http://203.0.113.99:9117';
+
+    await expect(service.update(9, { baseUrl: elsewhere })).rejects.toMatchObject({
+      response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+    });
+    expect(repo.update).not.toHaveBeenCalled();
+
+    await service.update(9, { baseUrl: `${indexerRow().baseUrl}/other` });
+    await service.update(9, { baseUrl: elsewhere, credential: 'typed again' });
+    await service.update(9, { baseUrl: elsewhere, credential: '' });
+    expect(repo.update).toHaveBeenCalledTimes(3);
+  });
+
   it('clears the credential when the form sends an empty one', async () => {
     const { service, repo } = makeService();
 
@@ -488,7 +503,7 @@ describe('IndexerConfigService', () => {
   it('drops the adapter session when the connection details change', async () => {
     const { service, adapter } = makeService();
 
-    await service.update(9, { baseUrl: 'http://203.0.113.11:9117' });
+    await service.update(9, { baseUrl: 'http://203.0.113.10:9117/api' });
     expect(adapter.forget).toHaveBeenCalledWith(9);
 
     adapter.forget.mockClear();
@@ -522,7 +537,7 @@ describe('IndexerConfigService', () => {
     });
 
     await service.update(9, { credential: 'a-new-session' });
-    await service.update(9, { baseUrl: 'http://203.0.113.11:9117' });
+    await service.update(9, { baseUrl: 'http://203.0.113.10:9117/api' });
     await service.update(9, { allowPrivateAddress: true });
     expect(forget.mock.calls).toEqual([[9], [9], [9]]);
 

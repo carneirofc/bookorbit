@@ -70,6 +70,7 @@ const SAVE_ERROR_KEYS: Record<string, string> = {
   INDEXER_MANAGER_URL_PRIVATE: 'settings.system.requests.managers.errors.urlPrivate',
   REQUEST_ENCRYPTION_KEY_MISSING: 'settings.system.requests.errors.encryptionKeyMissing',
   REQUEST_ENCRYPTION_KEY_CHANGED: 'settings.system.requests.errors.encryptionKeyChanged',
+  REQUEST_CREDENTIAL_ADDRESS_CHANGED: 'settings.system.requests.errors.credentialAddressChanged',
 }
 
 async function describeFailure(res: Response, fallbackKey: string): Promise<string> {

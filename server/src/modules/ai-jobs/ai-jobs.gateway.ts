@@ -102,7 +102,7 @@ export class AiJobsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     try {
       const user = await this.authenticator.authenticateSocket(client);
       if (apiKeyCredentialOf(user)) throw new ForbiddenException('API keys cannot follow AI jobs');
-      // Read once at connect: a permission taken away mid session is caught by the token version.
+      // Read once at connect: a permission taken away mid session is caught by the authenticator's re-check.
       const manages = managesAiJobs(user);
       if (!manages && !this.registry.list().some((feature) => mayRun(user, feature))) {
         throw new ForbiddenException('Missing permission to see AI jobs');

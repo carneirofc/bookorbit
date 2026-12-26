@@ -97,6 +97,14 @@ function makeService() {
   };
 }
 
+function entitiesInUse(strategy: EntityStrategy, usage: Record<string, { everywhere: number; inScope: number }>) {
+  vi.mocked(strategy.findEntityById).mockImplementation((id) => Promise.resolve(usage[id] ? { id, name: `Name ${id}` } : null));
+  vi.mocked(strategy.getBookCount).mockImplementation((id, scope) => Promise.resolve(scope ? usage[id]!.inScope : usage[id]!.everywhere));
+}
+
+const SHARED = { everywhere: 3, inScope: 1 };
+const HIDDEN = { everywhere: 2, inScope: 0 };
+
 const mockUser: RequestUser = { id: 1, username: 'test', isSuperuser: false, permissions: [], contentFilters: EMPTY_CONTENT_FILTER_RULES };
 
 describe('EntityManagerService', () => {
@@ -872,14 +880,16 @@ describe('EntityManagerService', () => {
 
   describe('dismissPair', () => {
     it('inserts first-class dismissed pair', async () => {
-      const { service, repo } = makeService();
+      const { service, repo, strategies } = makeService();
+      entitiesInUse(strategies.author, { 1: SHARED, 2: SHARED });
       await service.dismissPair('author', mockUser, 1, 2, 'not same');
 
       expect(repo.insertDismissedPair).toHaveBeenCalledWith('author', 1, 2, 'not same', 1);
     });
 
     it('inserts inline dismissed pair', async () => {
-      const { service, repo } = makeService();
+      const { service, repo, strategies } = makeService();
+      entitiesInUse(strategies.publisher, { 'Pub A': SHARED, 'Pub B': SHARED });
       await service.dismissPair('publisher', mockUser, 'Pub A', 'Pub B', 'different');
 
       expect(repo.insertInlineDismissedPair).toHaveBeenCalledWith('publisher', 'Pub A', 'Pub B', 'different', 1);
@@ -888,21 +898,71 @@ describe('EntityManagerService', () => {
 
   describe('undismissPair', () => {
     it('deletes first-class dismissed pair', async () => {
-      const { service, repo } = makeService();
+      const { service, repo, strategies } = makeService();
+      entitiesInUse(strategies.genre, { 1: SHARED, 2: { everywhere: 0, inScope: 0 } });
       await service.undismissPair('genre', mockUser, 1, 2);
 
       expect(repo.deleteDismissedPair).toHaveBeenCalledWith('genre', 1, 2);
     });
 
     it('deletes inline dismissed pair', async () => {
-      const { service, repo } = makeService();
+      const { service, repo, strategies } = makeService();
+      entitiesInUse(strategies.language, { en: SHARED, eng: SHARED });
       await service.undismissPair('language', mockUser, 'en', 'eng');
 
       expect(repo.deleteInlineDismissedPair).toHaveBeenCalledWith('language', 'en', 'eng');
     });
   });
 
+  describe('dismissals outside the libraries the user edits', () => {
+    it.each([
+      ['only in a library the user cannot edit', { 1: SHARED, 2: HIDDEN }],
+      ['unknown', { 1: SHARED }],
+    ])('answers not found and writes nothing when one side is %s', async (_label, usage) => {
+      const { service, repo, libraryService, strategies } = makeService();
+      libraryService.findEditableLibraryIds.mockResolvedValue([1]);
+      entitiesInUse(strategies.author, usage);
+      entitiesInUse(strategies.publisher, usage);
+
+      for (const type of ['author', 'publisher'] as const) {
+        await expect(service.dismissPair(type, mockUser, 1, 2)).rejects.toThrow(NotFoundException);
+        await expect(service.undismissPair(type, mockUser, 2, 1)).rejects.toThrow(NotFoundException);
+      }
+
+      expect(strategies.author.getBookCount).toHaveBeenCalledWith(1, { libraryIds: [1], contentFilters: EMPTY_CONTENT_FILTER_RULES });
+      for (const write of [repo.insertDismissedPair, repo.deleteDismissedPair, repo.insertInlineDismissedPair, repo.deleteInlineDismissedPair]) {
+        expect(write).not.toHaveBeenCalled();
+      }
+    });
+
+    it('lets a superuser change and list any pair', async () => {
+      const { service, repo } = makeService();
+      const admin = { ...mockUser, isSuperuser: true };
+
+      await service.dismissPair('author', admin, 1, 2);
+      await service.undismissPair('author', admin, 1, 2);
+      await service.getDismissedPairs('author', admin);
+      await service.getDismissedPairs('publisher', admin);
+
+      expect(repo.insertDismissedPair).toHaveBeenCalled();
+      expect(repo.deleteDismissedPair).toHaveBeenCalled();
+      expect(repo.findDismissedPairs).toHaveBeenCalledWith('author', undefined);
+      expect(repo.findInlineDismissedPairs).toHaveBeenCalledWith('publisher', undefined);
+    });
+  });
+
   describe('getDismissedPairs', () => {
+    it('asks only for pairs within the libraries and restrictions of the user', async () => {
+      const { service, repo } = makeService();
+      const scope = { libraryIds: [1, 2], contentFilters: EMPTY_CONTENT_FILTER_RULES };
+
+      await service.getDismissedPairs('genre', mockUser);
+      await service.getDismissedPairs('publisher', mockUser);
+
+      expect(repo.findDismissedPairs).toHaveBeenCalledWith('genre', scope);
+      expect(repo.findInlineDismissedPairs).toHaveBeenCalledWith('publisher', scope);
+    });
+
     it('returns enriched dismissed pairs for first-class entities', async () => {
       const { service, repo, strategies } = makeService();
       repo.findDismissedPairs.mockResolvedValue([{ id: 1, entityIdA: 10, entityIdB: 20, reason: 'test', dismissedAt: new Date('2024-01-01') }]);

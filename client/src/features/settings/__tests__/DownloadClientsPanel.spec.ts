@@ -570,6 +570,18 @@ describe('DownloadClientsPanel', () => {
     expect(toastMock.error).not.toHaveBeenCalled()
   })
 
+  it('asks for the credential again when a client moves to another server', async () => {
+    const wrapper = await mountPanel([client({ name: 'My SABnzbd', adapterType: 'sabnzbd', username: null })])
+    await clickInPanel(wrapper, 'Edit My SABnzbd')
+    typeInto('#download-client-url', 'http://elsewhere.example:8080')
+    apiMock.mockResolvedValue(response({ errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED', message: 'refused' }, false))
+    clickInSheet('Save')
+    await flushPromises()
+
+    expect(sheet().querySelector('#download-client-password-error')?.textContent).toContain('Enter it again')
+    expect(toastMock.error).not.toHaveBeenCalled()
+  })
+
   /**
    * The mapping declares the directory the import may read out of, so the server refuses a client
    * without one. Saying so under the section beats letting the round trip come back with a 400.

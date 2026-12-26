@@ -422,7 +422,11 @@ describe('OPDS auth and catalog (e2e)', { timeout: 120_000 }, () => {
 
     it('rejects token auth on non-image routes with Basic challenge', async () => {
       const jwtSecret = ctx.app.get(ConfigService).getOrThrow<string>('auth.jwtSecret');
-      const token = createCoverToken(owner.userId, jwtSecret);
+      const [account] = await ctx.db
+        .select({ id: schema.users.id, tokenVersion: schema.users.tokenVersion })
+        .from(schema.users)
+        .where(eq(schema.users.id, owner.userId));
+      const token = createCoverToken(account!, jwtSecret);
 
       const response = await opdsGet(`/api/v1/opds/catalog?t=${token}`);
       expectError(response, 401, 'Basic authentication required');

@@ -67,6 +67,7 @@ const SAVE_ERROR_KEYS: Record<string, string> = {
   INDEXER_SETTINGS_INVALID: 'settings.system.requests.indexers.errors.invalidSettings',
   REQUEST_ENCRYPTION_KEY_MISSING: 'settings.system.requests.errors.encryptionKeyMissing',
   REQUEST_ENCRYPTION_KEY_CHANGED: 'settings.system.requests.errors.encryptionKeyChanged',
+  REQUEST_CREDENTIAL_ADDRESS_CHANGED: 'settings.system.requests.errors.credentialAddressChanged',
 }
 
 /** Which box a rejection belongs under. Anything unmapped stays a toast, rather than nowhere. */
@@ -77,6 +78,7 @@ const SAVE_ERROR_FIELDS: Record<string, FieldKey> = {
   INDEXER_CREDENTIAL_REQUIRED: 'credential',
   REQUEST_ENCRYPTION_KEY_MISSING: 'credential',
   REQUEST_ENCRYPTION_KEY_CHANGED: 'credential',
+  REQUEST_CREDENTIAL_ADDRESS_CHANGED: 'credential',
 }
 
 /** Compiled in rather than loaded from disk, which is what separates a source from a plugin one. */

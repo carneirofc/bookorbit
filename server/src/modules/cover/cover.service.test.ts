@@ -102,10 +102,9 @@ function createMutationService(options?: { assertFieldsUnlocked?: ReturnType<typ
   };
 
   const service = new CoverService(
-    { findLibraryIdByBookId: vi.fn().mockResolvedValue(7) } as never,
+    { verifyBookAccess: vi.fn().mockResolvedValue(undefined) } as never,
     { assertFieldsUnlocked } as never,
     fileWriteService as never,
-    { verifyAccess: vi.fn().mockResolvedValue(undefined), verifyAccessLevel: vi.fn().mockResolvedValue(undefined) } as never,
     options?.providerRegistry ?? ({ select: vi.fn().mockReturnValue([]) } as unknown as CoverProviderRegistry),
     scoreService as never,
     coverStore as never,

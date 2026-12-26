@@ -229,6 +229,23 @@ describe('MetadataHttpProviderService', () => {
     expect(catalog.active().map((provider) => provider.key)).toEqual(['pack-3000-a']);
   });
 
+  it('never sends the saved header to another server than the one it was saved for', async () => {
+    const { service, client, rows } = setup();
+    const { id } = await service.create({ baseUrl: 'http://fantlab/', authorization: 'Bearer x' }, null);
+    client.getInfo.mockClear();
+
+    await expect(service.update(id, { baseUrl: 'http://elsewhere/' })).rejects.toMatchObject({
+      response: { errorCode: 'REQUEST_CREDENTIAL_ADDRESS_CHANGED' },
+    });
+    expect(client.getInfo).not.toHaveBeenCalled();
+    expect(rows()[0]).toMatchObject({ baseUrl: 'http://fantlab/' });
+
+    await service.update(id, { baseUrl: 'http://fantlab/api/' });
+    expect(client.getInfo).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: 'Bearer x' }));
+    await service.update(id, { baseUrl: 'http://elsewhere/', authorization: null });
+    expect(client.getInfo).toHaveBeenLastCalledWith(expect.objectContaining({ baseUrl: 'http://elsewhere/', authorization: null }));
+  });
+
   it('flags a provider whose saved header no longer decrypts, keeps it out of searches and will not enable it', async () => {
     const { service, secrets, catalog } = setup();
     const { id } = await service.create({ baseUrl: 'http://fantlab/', authorization: 'Bearer x' }, null);

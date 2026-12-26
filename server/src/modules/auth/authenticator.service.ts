@@ -4,9 +4,10 @@ import { JwtService } from '@nestjs/jwt';
 import type { AuthenticationMethod } from '@bookorbit/types';
 import type { Socket } from 'socket.io';
 
-import type { RequestUser } from '../../common/types/request-user';
+import { apiKeyCredentialOf, type RequestUser } from '../../common/types/request-user';
 import { resolveClientAddress } from '../../common/utils/client-address.utils';
 import { isPublicDemoVisitor } from '../../common/utils/public-demo';
+import { SocketSessionWatch, type SocketAccessCheck, type SocketSession } from '../../common/utils/ws-session-watch';
 import { authConfig } from '../../config/config';
 import { ApiKeyAuthenticator } from '../api-key/api-key.authenticator';
 import { isApiKeyShaped } from '../api-key/api-key-token';
@@ -26,6 +27,8 @@ export interface AccessTokenPayload {
  */
 @Injectable()
 export class AuthenticatorService {
+  private readonly socketSessions = new SocketSessionWatch();
+
   constructor(
     private readonly jwtService: JwtService,
     private readonly authService: AuthService,
@@ -42,8 +45,7 @@ export class AuthenticatorService {
    * which `rejectSocketConnection` recognises by name, so a sleeping tab knows to re-authenticate.
    */
   async authenticateAccessToken(token: string): Promise<RequestUser> {
-    const payload = this.jwtService.verify<AccessTokenPayload>(token, { algorithms: ['HS256'] });
-    return this.authenticatePayload(payload);
+    return this.authenticatePayload(this.verifyAccessToken(token));
   }
 
   /** A verified access token's claims, checked against the live session and user. */
@@ -53,15 +55,37 @@ export class AuthenticatorService {
     return user;
   }
 
-  async authenticateSocket(client: Socket): Promise<RequestUser> {
+  async authenticateSocket(client: Socket, stillAllowed?: SocketAccessCheck): Promise<RequestUser> {
     const token: unknown = client.handshake.auth?.token;
     if (typeof token !== 'string' || token.length === 0) throw new UnauthorizedException('No token provided');
     const { address, headers } = client.handshake;
-    const user = isApiKeyShaped(token)
-      ? await this.authenticateApiKey(token, resolveClientAddress(address, headers, this.auth.trustProxy) || null)
-      : await this.authenticateAccessToken(token);
+    const { user, session } = isApiKeyShaped(token)
+      ? await this.openApiKeySession(token, resolveClientAddress(address, headers, this.auth.trustProxy) || null)
+      : await this.openTokenSession(token);
     // A public demo visitor works over HTTP alone. A refusal, not an auth failure, so the client does not retry.
     if (isPublicDemoVisitor(this.auth, user)) throw new ForbiddenException('Not available in the public demo');
+    this.socketSessions.add(client, user, session, stillAllowed);
     return user;
+  }
+
+  private verifyAccessToken(token: string): AccessTokenPayload {
+    return this.jwtService.verify<AccessTokenPayload>(token, { algorithms: ['HS256'] });
+  }
+
+  private async openTokenSession(token: string): Promise<{ user: RequestUser; session: SocketSession }> {
+    const { sub, ver, sid, amr } = this.verifyAccessToken(token);
+    const resolveUser = () => this.authenticatePayload({ sub, ver, sid, amr });
+    return { user: await resolveUser(), session: { key: `session:${sid}:${sub}:${ver}:${amr}`, resolveUser } };
+  }
+
+  private async openApiKeySession(token: string, address: string | null): Promise<{ user: RequestUser; session: SocketSession }> {
+    const user = await this.authenticateApiKey(token, address);
+    const keyId = apiKeyCredentialOf(user)?.keyId;
+    const resolveUser = async () => {
+      const actor = keyId === undefined ? null : await this.apiKeys.actorForStoredKey(keyId, user.id);
+      if (!actor) throw new UnauthorizedException('API key no longer valid');
+      return actor;
+    };
+    return { user, session: { key: `api-key:${keyId}`, resolveUser } };
   }
 }

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { CoverSearchResult, type CoverMedium } from '@bookorbit/types';
 import type { BookCoverSource } from '../book-cover-store/book-cover-store.repository';
 
@@ -6,11 +6,10 @@ import type { RequestUser } from '../../common/types/request-user';
 import { sniffImageType } from '../../common/image-content-type';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { safeFetchFollowingRedirects } from '../../common/utils/safe-fetch';
-import { BookReadService } from '../book/book-read.service';
+import { BookService } from '../book/book.service';
 import { BookCoverStore } from '../book-cover-store/book-cover-store.service';
 import { BookMetadataLockService } from '../book-metadata-lock/book-metadata-lock.service';
 import { FileWriteService } from '../file-write/file-write.service';
-import { LibraryService } from '../library/library.service';
 import { MetadataScoreService } from '../metadata-score/metadata-score.service';
 import { COVER_PROXY_MAX_IMAGE_BYTES, COVER_PROXY_MAX_REDIRECTS, COVER_PROXY_TIMEOUT_MS, COVER_PROXY_USER_AGENT } from './constants';
 import { CoverProviderRegistry } from './provider-registry';
@@ -29,10 +28,9 @@ export class CoverService {
   private readonly logger = new Logger(CoverService.name);
 
   constructor(
-    private readonly bookReadService: BookReadService,
+    private readonly bookService: BookService,
     private readonly bookMetadataLockService: BookMetadataLockService,
     private readonly fileWriteService: FileWriteService,
-    private readonly libraryService: LibraryService,
     private readonly providerRegistry: CoverProviderRegistry,
     private readonly metadataScoreService: MetadataScoreService,
     private readonly coverStore: BookCoverStore,
@@ -101,7 +99,7 @@ export class CoverService {
 
     try {
       if (!mimeType.startsWith('image/')) throw new BadRequestException('File must be an image');
-      await this.verifyAccess(bookId, user);
+      await this.bookService.verifyBookAccess(bookId, user, 'editor');
       const medium = requestedMedium ?? (await this.unspecifiedWriteMedium(bookId));
       await this.bookMetadataLockService.assertFieldsUnlocked(bookId, [this.lockField(medium)]);
       await this.coverStore.saveCustom(bookId, medium, buffer);
@@ -125,7 +123,7 @@ export class CoverService {
     );
 
     try {
-      await this.verifyAccess(bookId, user);
+      await this.bookService.verifyBookAccess(bookId, user, 'editor');
       const medium = requestedMedium ?? (await this.unspecifiedWriteMedium(bookId));
       await this.bookMetadataLockService.assertFieldsUnlocked(bookId, [this.lockField(medium)]);
       const buffer = await this.fetchRemoteImage(url);
@@ -148,7 +146,7 @@ export class CoverService {
     this.logger.log(`[cover.delete] [start] bookId=${bookId} userId=${user.id} - cover deletion started`);
 
     try {
-      await this.verifyAccess(bookId, user);
+      await this.bookService.verifyBookAccess(bookId, user, 'editor');
       const medium = requestedMedium ?? (await this.coverStore.faceMediumFor(bookId));
       await this.bookMetadataLockService.assertFieldsUnlocked(bookId, [this.lockField(medium)]);
       const coverSource = await this.coverStore.revert(bookId, medium);
@@ -212,12 +210,6 @@ export class CoverService {
       });
     }
     return deduped;
-  }
-
-  private async verifyAccess(bookId: number, user: RequestUser): Promise<void> {
-    const libraryId = await this.bookReadService.findLibraryIdByBookId(bookId);
-    if (libraryId === null) throw new NotFoundException(`Book ${bookId} not found`);
-    await this.libraryService.verifyAccessLevel(user, libraryId, 'editor');
   }
 
   /**

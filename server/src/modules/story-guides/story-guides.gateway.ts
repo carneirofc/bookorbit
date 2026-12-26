@@ -168,7 +168,7 @@ export class StoryGuidesGateway implements OnGatewayConnection, OnGatewayDisconn
     try {
       const user = await this.authenticator.authenticateSocket(client);
       if (apiKeyCredentialOf(user)) throw new ForbiddenException('API keys cannot follow story guides');
-      // Read once at connect: a permission taken away mid session is caught by the token version.
+      // Read once at connect: a permission taken away mid session is caught by the authenticator's re-check.
       if (!user.isSuperuser && !user.permissions.includes(Permission.LibraryGenerateStoryGuide)) {
         throw new ForbiddenException('Missing permission: library_generate_story_guide');
       }

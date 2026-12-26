@@ -213,6 +213,15 @@ describe('ApiKeyService management', () => {
     await expect(service.assertCanManageKeysOf(user({ id: 3, isSuperuser: true }), 1)).resolves.toMatchObject({ id: 1 });
   });
 
+  it('keeps a manager from issuing a key for an account that holds more than they do', async () => {
+    const { service } = setup(user({ id: 4, permissions: [Permission.ApiKeys, Permission.ManageAppSettings] }));
+    const manager = user({ id: 2, permissions: [Permission.ManageUsers, Permission.ApiKeys] });
+
+    await expect(service.assertCanIssueKeyFor(manager, 4)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.assertCanManageKeysOf(manager, 4)).resolves.toMatchObject({ id: 4 });
+    await expect(service.assertCanIssueKeyFor(user({ id: 3, isSuperuser: true }), 4)).resolves.toBeUndefined();
+  });
+
   it('lets an administrator reach a suspended person keys, but issue none to them', async () => {
     const { service, authService, users } = setup(user({ id: 4, active: false, permissions: [Permission.ApiKeys] }));
     authService.findActingUser.mockResolvedValue(null);

@@ -10,9 +10,11 @@ import type {
   BookDockFinalizePreviewItem,
   BookDockFinalizePreviewResult,
 } from '@bookorbit/types'
+import { Permission } from '@bookorbit/types'
 
 import { api } from '@/lib/api'
 import { useBookDestination } from '@/features/library/composables/useBookDestination'
+import { useLibraryPermissions } from '@/features/library/composables/useLibraryPermissions'
 import BookDestinationFields from '@/features/library/components/BookDestinationFields.vue'
 import { useBookDockFinalize } from '../composables/useBookDockFinalize'
 import { joinErrorMessageKey, useBookDockJoinChoices, type BookDockJoinChoice } from '../composables/useBookDockJoinChoices'
@@ -38,7 +40,11 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
-const destination = useBookDestination({ defaultToFirstLibrary: true })
+const { hasLibraryPermission } = useLibraryPermissions()
+const destination = useBookDestination({
+  defaultToFirstLibrary: true,
+  filterLibrary: (library) => hasLibraryPermission(Permission.LibraryUpload, library.id, 'editor'),
+})
 const { libraryId: defaultLibraryId, folderId: defaultFolderId, hasDestination, fetchLibraries, refreshLibraries } = destination
 const { result, loading, error, finalize, reset } = useBookDockFinalize()
 const joinChoices = useBookDockJoinChoices()

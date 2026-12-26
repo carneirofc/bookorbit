@@ -34,6 +34,15 @@ import { appConfig } from '../../config/config';
 import { BOOK_COVER_CHANGED, BookCoverEventsService } from '../book-cover-store/book-cover-events.service';
 import { AuthenticatorService } from '../auth/authenticator.service';
 
+const LIBRARY_ROOM_PREFIX = 'library:';
+const CONTENT_FILTERED_ROOM = 'content-filtered';
+
+function hasContentFilters({ isSuperuser, contentFilters }: RequestUser): boolean {
+  if (isSuperuser) return false;
+  const { includeTagIds, excludeTagIds, includeGenreIds, excludeGenreIds } = contentFilters;
+  return [includeTagIds, excludeTagIds, includeGenreIds, excludeGenreIds].some((ids) => ids.length > 0);
+}
+
 @WebSocketGateway({ namespace: '/scan', cors: { credentials: true } })
 export class ScanGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect, OnModuleInit, OnModuleDestroy {
   @WebSocketServer() server: Server;
@@ -84,9 +93,9 @@ export class ScanGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   private async authenticate(client: Socket): Promise<RequestUser | null> {
     try {
-      const user = await this.authenticator.authenticateSocket(client);
+      const user = await this.authenticator.authenticateSocket(client, (current) => this.canSeeJoinedLibraries(client, current));
       (client.data as Record<string, unknown>).user = user;
-      await client.join(`user:${user.id}`);
+      await client.join(hasContentFilters(user) ? [`user:${user.id}`, CONTENT_FILTERED_ROOM] : `user:${user.id}`);
       this.logger.debug(`[scanner.ws_connection] [start] userId=${user.id} socketId=${client.id} - websocket connected`);
       return user;
     } catch (err) {
@@ -96,6 +105,13 @@ export class ScanGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       rejectSocketConnection(client, err);
       return null;
     }
+  }
+
+  private async canSeeJoinedLibraries(client: Socket, user: RequestUser): Promise<boolean> {
+    const joined = [...client.rooms]
+      .filter((room) => room.startsWith(LIBRARY_ROOM_PREFIX))
+      .map((room) => Number(room.slice(LIBRARY_ROOM_PREFIX.length)));
+    return (await this.libraryScope.filterVisible(user, joined)).length === joined.length;
   }
 
   handleDisconnect(client: Socket): void {
@@ -204,7 +220,7 @@ export class ScanGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   }
 
   emitBooksAdded(event: ScanBooksAddedEvent): void {
-    this.server?.to(`library:${event.libraryId}`).emit('scan:books:added', event);
+    this.server?.to(`library:${event.libraryId}`).except(CONTENT_FILTERED_ROOM).emit('scan:books:added', event);
   }
 
   /** Carries no book data: each client reads again what it shows, under its own access. */

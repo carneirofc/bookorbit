@@ -32,7 +32,7 @@ export class UserApiKeyController {
     description: (req, body) => `Issued API key '${(body as CreatedApiKey).key.name}' for user #${req.params['id']}`,
   })
   async create(@CurrentUser() actor: RequestUser, @Param('id', ParseIntPipe) userId: number, @Body() dto: CreateApiKeyDto): Promise<CreatedApiKey> {
-    await this.apiKeys.assertCanManageKeysOf(actor, userId);
+    await this.apiKeys.assertCanIssueKeyFor(actor, userId);
     return this.apiKeys.create(userId, dto, actor);
   }
 
